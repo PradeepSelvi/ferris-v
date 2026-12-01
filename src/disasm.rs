@@ -1,0 +1,192 @@
+//! Human-readable RV32IMA + Zicsr + Privileged instruction disassembler.
+
+use crate::decode;
+
+const ABI_REGS: [&str; 32] = [
+    "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1", "a0", "a1", "a2", "a3", "a4",
+    "a5", "a6", "a7", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "t3", "t4",
+    "t5", "t6",
+];
+
+#[inline]
+fn reg_name(idx: u32) -> &'static str {
+    ABI_REGS[(idx & 0x1F) as usize]
+}
+
+fn csr_name(csr: u32) -> Option<&'static str> {
+    match csr {
+        0x300 => Some("mstatus"),
+        0x301 => Some("misa"),
+        0x304 => Some("mie"),
+        0x305 => Some("mtvec"),
+        0x320 => Some("mcountinhibit"),
+        0x340 => Some("mscratch"),
+        0x341 => Some("mepc"),
+        0x342 => Some("mcause"),
+        0x343 => Some("mtval"),
+        0x344 => Some("mip"),
+        0xB00 => Some("mcycle"),
+        0xB02 => Some("minstret"),
+        0xB80 => Some("mcycleh"),
+        0xB82 => Some("minstreth"),
+        0xC00 => Some("cycle"),
+        0xC01 => Some("time"),
+        0xC02 => Some("instret"),
+        0xC80 => Some("cycleh"),
+        0xC81 => Some("timeh"),
+        0xC82 => Some("instreth"),
+        0xF11 => Some("mvendorid"),
+        0xF12 => Some("marchid"),
+        0xF13 => Some("mimpid"),
+        0xF14 => Some("mhartid"),
+        _ => None,
+    }
+}
+
+/// Disassembles a 32-bit RV32IMA instruction at `pc` into assembly text.
+pub fn disassemble(ir: u32, pc: u32) -> String {
+    let op = decode::opcode(ir);
+    let rd = decode::rd(ir);
+    let f3 = decode::funct3(ir);
+    let rs1 = decode::rs1(ir);
+    let rs2 = decode::rs2(ir);
+    let f7 = decode::funct7(ir);
+
+    match op {
+        0x37 => format!("lui {}, {:#x}", reg_name(rd), decode::imm_u(ir) >> 12),
+        0x17 => format!("auipc {}, {:#x}", reg_name(rd), decode::imm_u(ir) >> 12),
+        0x6F => {
+            let target = pc.wrapping_add(decode::imm_j(ir));
+            format!("jal {}, {target:#010x}", reg_name(rd))
+        }
+        0x67 if f3 == 0 => {
+            let imm = decode::imm_i(ir) as i32;
+            format!("jalr {}, {}({})", reg_name(rd), imm, reg_name(rs1))
+        }
+        0x63 => {
+            let mnem = match f3 {
+                0x0 => "beq",
+                0x1 => "bne",
+                0x4 => "blt",
+                0x5 => "bge",
+                0x6 => "bltu",
+                0x7 => "bgeu",
+                _ => return format!(".word {ir:#010x}"),
+            };
+            let target = pc.wrapping_add(decode::imm_b(ir));
+            format!("{mnem} {}, {}, {target:#010x}", reg_name(rs1), reg_name(rs2))
+        }
+        0x03 => {
+            let mnem = match f3 {
+                0x0 => "lb",
+                0x1 => "lh",
+                0x2 => "lw",
+                0x4 => "lbu",
+                0x5 => "lhu",
+                _ => return format!(".word {ir:#010x}"),
+            };
+            let imm = decode::imm_i(ir) as i32;
+            format!("{mnem} {}, {}({})", reg_name(rd), imm, reg_name(rs1))
+        }
+        0x23 => {
+            let mnem = match f3 {
+                0x0 => "sb",
+                0x1 => "sh",
+                0x2 => "sw",
+                _ => return format!(".word {ir:#010x}"),
+            };
+            let imm = decode::imm_s(ir) as i32;
+            format!("{mnem} {}, {}({})", reg_name(rs2), imm, reg_name(rs1))
+        }
+        0x13 => {
+            let imm = decode::imm_i(ir) as i32;
+            match f3 {
+                0x0 => format!("addi {}, {}, {}", reg_name(rd), reg_name(rs1), imm),
+                0x2 => format!("slti {}, {}, {}", reg_name(rd), reg_name(rs1), imm),
+                0x3 => format!("sltiu {}, {}, {}", reg_name(rd), reg_name(rs1), imm),
+                0x4 => format!("xori {}, {}, {}", reg_name(rd), reg_name(rs1), imm),
+                0x6 => format!("ori {}, {}, {}", reg_name(rd), reg_name(rs1), imm),
+                0x7 => format!("andi {}, {}, {}", reg_name(rd), reg_name(rs1), imm),
+                0x1 if f7 == 0x00 => format!("slli {}, {}, {}", reg_name(rd), reg_name(rs1), rs2),
+                0x5 if f7 == 0x00 => format!("srli {}, {}, {}", reg_name(rd), reg_name(rs1), rs2),
+                0x5 if f7 == 0x20 => format!("srai {}, {}, {}", reg_name(rd), reg_name(rs1), rs2),
+                _ => format!(".word {ir:#010x}"),
+            }
+        }
+        0x33 => {
+            let mnem = match (f7, f3) {
+                (0x00, 0x0) => "add",
+                (0x20, 0x0) => "sub",
+                (0x00, 0x1) => "sll",
+                (0x00, 0x2) => "slt",
+                (0x00, 0x3) => "sltu",
+                (0x00, 0x4) => "xor",
+                (0x00, 0x5) => "srl",
+                (0x20, 0x5) => "sra",
+                (0x00, 0x6) => "or",
+                (0x00, 0x7) => "and",
+                (0x01, 0x0) => "mul",
+                (0x01, 0x1) => "mulh",
+                (0x01, 0x2) => "mulhsu",
+                (0x01, 0x3) => "mulhu",
+                (0x01, 0x4) => "div",
+                (0x01, 0x5) => "divu",
+                (0x01, 0x6) => "rem",
+                (0x01, 0x7) => "remu",
+                _ => return format!(".word {ir:#010x}"),
+            };
+            format!("{mnem} {}, {}, {}", reg_name(rd), reg_name(rs1), reg_name(rs2))
+        }
+        0x0F => match f3 {
+            0x0 => "fence".to_string(),
+            0x1 => "fence.i".to_string(),
+            _ => format!(".word {ir:#010x}"),
+        },
+        0x2F if f3 == 0x2 => {
+            let f5 = decode::funct5(ir);
+            if f5 == 0x02 && rs2 == 0 {
+                return format!("lr.w {}, ({})", reg_name(rd), reg_name(rs1));
+            }
+            let mnem = match f5 {
+                0x03 => "sc.w",
+                0x01 => "amoswap.w",
+                0x00 => "amoadd.w",
+                0x04 => "amoxor.w",
+                0x0C => "amoand.w",
+                0x08 => "amoor.w",
+                0x10 => "amomin.w",
+                0x14 => "amomax.w",
+                0x18 => "amominu.w",
+                0x1C => "amomaxu.w",
+                _ => return format!(".word {ir:#010x}"),
+            };
+            format!("{mnem} {}, {}, ({})", reg_name(rd), reg_name(rs2), reg_name(rs1))
+        }
+        0x73 => {
+            if f3 == 0 {
+                return match ir {
+                    0x0000_0073 => "ecall".to_string(),
+                    0x0010_0073 => "ebreak".to_string(),
+                    0x3020_0073 => "mret".to_string(),
+                    0x1050_0073 => "wfi".to_string(),
+                    _ => format!(".word {ir:#010x}"),
+                };
+            }
+            let csr = decode::csr_addr(ir);
+            let csr_str = csr_name(csr)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{csr:#05x}"));
+            let (mnem, src) = match f3 {
+                0x1 => ("csrrw", reg_name(rs1).to_string()),
+                0x2 => ("csrrs", reg_name(rs1).to_string()),
+                0x3 => ("csrrc", reg_name(rs1).to_string()),
+                0x5 => ("csrrwi", rs1.to_string()),
+                0x6 => ("csrrsi", rs1.to_string()),
+                0x7 => ("csrrci", rs1.to_string()),
+                _ => return format!(".word {ir:#010x}"),
+            };
+            format!("{mnem} {}, {csr_str}, {src}", reg_name(rd))
+        }
+        _ => format!(".word {ir:#010x}"),
+    }
+}

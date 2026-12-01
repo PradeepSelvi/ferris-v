@@ -1,11 +1,17 @@
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+use std::thread;
 
 use rv32ima_rs::bus::{Bus, CLINT_BASE, RAM_BASE, SYSCON_BASE, SYSCON_POWEROFF, SYSCON_REBOOT, UART_BASE};
 use rv32ima_rs::cpu::Cpu;
 use rv32ima_rs::csr::addr as csr_addr;
 use rv32ima_rs::decode;
+use rv32ima_rs::disasm;
 use rv32ima_rs::elf;
+use rv32ima_rs::gdb;
+use rv32ima_rs::rvc;
 use rv32ima_rs::uart::Uart8250;
 
 // --- Minimal RV32IMA Instruction Encoders for Self-Contained Tests ---
@@ -321,11 +327,14 @@ fn uart_dlab_and_nonblocking_rx_and_syscon_reboot() {
 
     assert_eq!(*tx_buf.lock().unwrap(), b"Hi");
 
-    // LSR before RX
+    // LSR & IIR before RX
+    assert_eq!(bus.read8(UART_BASE + 0x02).unwrap(), 0x01);
     assert_eq!(bus.read8(UART_BASE + 0x05).unwrap(), 0x60);
     tx.send(b'Z').unwrap();
+    assert_eq!(bus.read8(UART_BASE + 0x02).unwrap(), 0x04);
     assert_eq!(bus.read8(UART_BASE + 0x05).unwrap(), 0x61);
     assert_eq!(bus.read8(UART_BASE).unwrap(), b'Z');
+    assert_eq!(bus.read8(UART_BASE + 0x02).unwrap(), 0x01);
     assert_eq!(bus.read8(UART_BASE + 0x05).unwrap(), 0x60);
 
     // SYSCON reboot & poweroff
@@ -431,4 +440,222 @@ fn elf32_loader_and_tohost_termination() {
     cpu.pc = info.entry;
     cpu.run_steps(10);
     assert_eq!(cpu.bus.tohost_value, Some(1));
+}
+
+#[test]
+fn umode_mret_ecall_and_strict_alignment_flag() {
+    // Drop from M-mode into U-mode via MRET, run ECALL (cause 8), trap back to M-mode, poweroff.
+    let prog = [
+        enc_u(RAM_BASE, 1, 0x37),                // 0x00: x1 = RAM_BASE
+        enc_i(0x20, 1, 0, 2, 0x13),              // 0x04: x2 = trap handler (0x8000_0020)
+        enc_csr(csr_addr::MTVEC, 2, 1, 0),       // 0x08: mtvec = 0x8000_0020
+        enc_i(0x14, 1, 0, 2, 0x13),              // 0x0C: x2 = U-mode entry (0x8000_0014)
+        enc_csr(csr_addr::MEPC, 2, 1, 0),        // 0x10: mepc = 0x8000_0014
+        enc_csr(csr_addr::MSTATUS, 0, 1, 0),     // 0x14? Wait: MRET is at 0x14, U-mode at 0x18!
+        0, 0,
+        0, 0, 0, 0,
+    ];
+    let mut fixed = prog.to_vec();
+    fixed[3] = enc_i(0x1C, 1, 0, 2, 0x13);       // 0x0C: x2 = U-mode entry (0x8000_001C)
+    fixed[4] = enc_csr(csr_addr::MEPC, 2, 1, 0); // 0x10: mepc = 0x8000_001C
+    fixed[5] = enc_csr(csr_addr::MSTATUS, 0, 1, 0); // 0x14: mstatus = 0 (MPP=0 -> U-mode)
+    fixed[6] = 0x3020_0073;                      // 0x18: MRET -> U-mode at 0x8000_001C
+    fixed[7] = 0x0000_0073;                      // 0x1C: ECALL from U-mode -> mcause 8
+    // 0x20: M-mode trap handler
+    fixed[8] = enc_csr(csr_addr::MCAUSE, 0, 2, 10); // 0x20: x10 = mcause (8)
+    fixed[9] = enc_u(SYSCON_BASE, 11, 0x37);        // 0x24
+    fixed[10] = enc_u(0x5000, 12, 0x37);            // 0x28
+    fixed[11] = enc_i(0x555, 12, 0, 12, 0x13);      // 0x2C
+    fixed.push(enc_s(0, 12, 11, 2, 0x23));          // 0x30: SW 0x5555 -> SYSCON_BASE
+
+    let (mut cpu, _) = make_cpu(&fixed);
+    cpu.run_steps(50);
+
+    assert!(cpu.halted);
+    assert_eq!(cpu.reg(10), 8);
+
+    // Check strict_align vs unaligned RAM behavior
+    let uart = Uart8250::new_headless(None, None);
+    let mut bus = Bus::with_ram_size(4096, uart);
+    bus.write32(RAM_BASE + 1, 0x1122_3344).unwrap();
+    assert_eq!(bus.read32(RAM_BASE + 1).unwrap(), 0x1122_3344);
+    bus.strict_align = true;
+    assert!(bus.read32(RAM_BASE + 1).is_err());
+    assert!(bus.write16(RAM_BASE + 1, 0x1234).is_err());
+}
+
+#[test]
+fn disassembler_formats_rv32ima_instructions() {
+    assert_eq!(disasm::disassemble(enc_u(0x1234_5000, 10, 0x37), RAM_BASE), "lui a0, 0x12345");
+    assert_eq!(disasm::disassemble(enc_i(-5, 2, 0, 10, 0x13), RAM_BASE), "addi a0, sp, -5");
+    assert_eq!(disasm::disassemble(enc_r(0x01, 6, 5, 0, 10, 0x33), RAM_BASE), "mul a0, t0, t1");
+    assert_eq!(disasm::disassemble(enc_amo(0x02, 0, 5, 10), RAM_BASE), "lr.w a0, (t0)");
+    assert_eq!(disasm::disassemble(enc_csr(csr_addr::MSTATUS, 5, 1, 10), RAM_BASE), "csrrw a0, mstatus, t0");
+    assert_eq!(disasm::disassemble(0x0000_0073, RAM_BASE), "ecall");
+    assert_eq!(disasm::disassemble(0x3020_0073, RAM_BASE), "mret");
+    assert_eq!(disasm::disassemble(0x0000_100F, RAM_BASE), "fence.i");
+    assert_eq!(disasm::disassemble(0x0000_0000, RAM_BASE), ".word 0x00000000");
+}
+
+#[test]
+fn decode_cache_invalidates_on_ram_write_and_fence_i() {
+    let target_pc = RAM_BASE + 0x20;
+    let new_inst = enc_i(99, 0, 0, 10, 0x13); // ADDI x10, x0, 99
+    let prog = [
+        enc_u(RAM_BASE, 1, 0x37),                // 0x00: x1 = RAM_BASE
+        enc_j(0x20 - 0x04, 0),                   // 0x04: jump to 0x20 (warms decode cache)
+        0, 0, 0, 0, 0, 0,                        // 0x08..0x1C
+        enc_i(11, 0, 0, 10, 0x13),               // 0x20: ADDI x10, x0, 11 (patched later!)
+        enc_i(1, 10, 0, 11, 0x13),               // 0x24: ADDI x11, x10, 1 (returns 12 or 100)
+        enc_b(8, 12, 11, 0x0),                   // 0x28: if x11 == x12 (100), exit to 0x30
+        // Patch 0x20 with new_inst, run fence.i, and jump back to 0x20
+        enc_u(new_inst & 0xFFFF_F000, 3, 0x37),  // 0x2C: load upper of new_inst? Wait: put in data word!
+        0, 0, 0, 0,
+    ];
+    let mut fixed = prog.to_vec();
+    // Place new_inst at RAM_BASE + 0x60 and x12 = 100
+    while fixed.len() <= 0x60 / 4 {
+        fixed.push(0);
+    }
+    fixed[0x2C / 4] = enc_i(100, 0, 0, 12, 0x13);     // 0x2C: x12 = 100
+    fixed[0x30 / 4] = enc_i(0x60, 1, 2, 4, 0x03);     // 0x30: LW x4, 0x60(x1)
+    fixed[0x34 / 4] = enc_s(0x20, 4, 1, 2, 0x23);     // 0x34: SW x4, 0x20(x1) -> overwrites 0x20!
+    fixed[0x38 / 4] = 0x0000_100F;                    // 0x38: FENCE.I
+    fixed[0x3C / 4] = enc_j(-(0x3C - 0x20), 0);       // 0x3C: JAL x0, 0x20
+    // Wait: 0x28 branches to +0x18 (0x40) when x11 == 100
+    fixed[0x28 / 4] = enc_b(0x18, 12, 11, 0x0);       // 0x28: BEQ x11, x12, +0x18 (0x40)
+    fixed[0x40 / 4] = enc_u(SYSCON_BASE, 13, 0x37);   // 0x40
+    fixed[0x44 / 4] = enc_u(0x5000, 14, 0x37);        // 0x44
+    fixed[0x48 / 4] = enc_i(0x555, 14, 0, 14, 0x13);  // 0x48
+    fixed[0x4C / 4] = enc_s(0, 14, 13, 2, 0x23);      // 0x4C: poweroff
+    fixed[0x60 / 4] = new_inst;
+
+    let (mut cpu, _) = make_cpu(&fixed);
+    cpu.run_steps(100);
+
+    assert!(cpu.halted);
+    assert_eq!(cpu.reg(10), 99);
+    assert_eq!(cpu.reg(11), 100);
+    assert_eq!(cpu.bus.read32(target_pc).unwrap(), new_inst);
+}
+
+fn gdb_send(stream: &mut TcpStream, cmd: &str) -> String {
+    let csum: u8 = cmd.bytes().fold(0u8, |a, b| a.wrapping_add(b));
+    let pkt = format!("${cmd}#{csum:02x}");
+    stream.write_all(pkt.as_bytes()).unwrap();
+    stream.flush().unwrap();
+
+    let mut b = [0u8; 1];
+    // Read '+' ack
+    loop {
+        stream.read_exact(&mut b).unwrap();
+        if b[0] == b'+' {
+            break;
+        }
+    }
+    // Read '$...#xx'
+    loop {
+        stream.read_exact(&mut b).unwrap();
+        if b[0] == b'$' {
+            break;
+        }
+    }
+    let mut payload = Vec::new();
+    loop {
+        stream.read_exact(&mut b).unwrap();
+        if b[0] == b'#' {
+            break;
+        }
+        payload.push(b[0]);
+    }
+    let mut cbuf = [0u8; 2];
+    stream.read_exact(&mut cbuf).unwrap();
+    stream.write_all(b"+").unwrap();
+    stream.flush().unwrap();
+    String::from_utf8(payload).unwrap()
+}
+
+#[test]
+fn gdb_rsp_breakpoints_step_and_memory() {
+    let prog = [
+        enc_i(42, 0, 0, 10, 0x13),               // 0x00: ADDI a0, x0, 42
+        enc_i(8, 10, 0, 10, 0x13),               // 0x04: ADDI a0, a0, 8 => 50
+        enc_u(SYSCON_BASE, 11, 0x37),            // 0x08
+        enc_u(0x5000, 12, 0x37),                 // 0x0C
+        enc_i(0x555, 12, 0, 12, 0x13),           // 0x10
+        enc_s(0, 12, 11, 2, 0x23),               // 0x14: poweroff
+    ];
+    let (mut cpu, _) = make_cpu(&prog);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server_thread = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        gdb::serve_stream(&mut cpu, stream).unwrap();
+        cpu
+    });
+
+    let mut client = TcpStream::connect(addr).unwrap();
+    assert_eq!(gdb_send(&mut client, "?"), "S05");
+    assert!(gdb_send(&mut client, "qSupported").contains("qXfer:features:read+"));
+    assert!(gdb_send(&mut client, "qXfer:features:read:target.xml:0,1000").contains("riscv:rv32"));
+    assert_eq!(gdb_send(&mut client, &format!("Z0,{:x},4", RAM_BASE + 4)), "OK");
+    assert_eq!(gdb_send(&mut client, "c"), "S05");
+    // Stopped before 0x8000_0004: a0 (reg 10 = 0x0a) should be 42 (0x2a -> "2a000000")
+    assert_eq!(gdb_send(&mut client, "pa"), "2a000000");
+    // Step 1 instruction (0x8000_0004): a0 becomes 50 (0x32 -> "32000000")
+    assert_eq!(gdb_send(&mut client, "s"), "S05");
+    assert_eq!(gdb_send(&mut client, "pa"), "32000000");
+    // Read instruction bytes at RAM_BASE
+    let mem_hex = gdb_send(&mut client, &format!("m{:x},4", RAM_BASE));
+    assert_eq!(mem_hex.len(), 8);
+    // Remove breakpoint and continue to SYSCON poweroff
+    assert_eq!(gdb_send(&mut client, &format!("z0,{:x},4", RAM_BASE + 4)), "OK");
+    assert_eq!(gdb_send(&mut client, "c"), "W00");
+    let csum: u8 = b'k'.wrapping_add(0);
+    let _ = client.write_all(format!("$k#{csum:02x}").as_bytes());
+    drop(client);
+
+    let final_cpu = server_thread.join().unwrap();
+    assert!(final_cpu.halted);
+    assert_eq!(final_cpu.reg(10), 50);
+}
+
+#[test]
+fn rvc_compressed_execution_and_cross_boundary_32bit_fetch() {
+    // Mix 16-bit C instructions with a 32-bit instruction at a 2-byte aligned address (pc % 4 == 2).
+    // 0x00: c.li a0, 10        (0x4529)
+    // 0x02: addi a0, a0, 5     (32-bit across 0x02..0x06: 0x0055_0513)
+    // 0x06: c.addi a0, 7       (0x051d) => a0 = 22
+    // 0x08: c.jal +4 (0x0c)    (0x2011) => ra = 0x8000_000A, jump to 0x8000_000C
+    // 0x0A: c.addi a0, 1       (0x0505) (skipped)
+    // 0x0C: c.addi a0, 3       (0x050d) => a0 = 25
+    // 0x0E: c.nop              (0x0001)
+    // 0x10..0x20: SYSCON poweroff
+    assert!(rvc::expand(0x0000).is_none()); // C.ADDI4SPN nzimm=0 is illegal
+
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&0x4529u16.to_le_bytes()); // C.LI a0, 10
+    bytes.extend_from_slice(&enc_i(5, 10, 0, 10, 0x13).to_le_bytes()); // ADDI a0, a0, 5 (at +2!)
+    bytes.extend_from_slice(&0x051Du16.to_le_bytes()); // C.ADDI a0, 7
+    bytes.extend_from_slice(&0x2011u16.to_le_bytes()); // C.JAL +4 (to +0x0C)
+    bytes.extend_from_slice(&0x0505u16.to_le_bytes()); // C.ADDI a0, 1 (skipped)
+    bytes.extend_from_slice(&0x050Du16.to_le_bytes()); // C.ADDI a0, 3
+    bytes.extend_from_slice(&0x0001u16.to_le_bytes()); // C.NOP
+    bytes.extend_from_slice(&enc_u(SYSCON_BASE, 11, 0x37).to_le_bytes());
+    bytes.extend_from_slice(&enc_u(0x5000, 12, 0x37).to_le_bytes());
+    bytes.extend_from_slice(&enc_i(0x555, 12, 0, 12, 0x13).to_le_bytes());
+    bytes.extend_from_slice(&enc_s(0, 12, 11, 2, 0x23).to_le_bytes());
+
+    let uart = Uart8250::new_headless(None, None);
+    let mut bus = Bus::with_ram_size(64 * 1024, uart);
+    bus.load_bytes(RAM_BASE, &bytes).unwrap();
+    let mut cpu = Cpu::new(bus);
+    cpu.set_enable_c(true);
+    cpu.run_steps(50);
+
+    assert!(cpu.halted);
+    assert_eq!(cpu.reg(10), 25);
+    assert_eq!(cpu.reg(1), RAM_BASE + 0x0A);
 }

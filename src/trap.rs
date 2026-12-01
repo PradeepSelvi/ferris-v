@@ -12,6 +12,7 @@ pub enum Trap {
     LoadAccessFault(u32),              // cause 5, mtval = bad addr
     StoreAddressMisaligned(u32),       // cause 6, mtval = bad addr
     StoreAccessFault(u32),             // cause 7, mtval = bad addr
+    EnvironmentCallFromUMode,          // cause 8, mtval = 0
     EnvironmentCallFromMMode,          // cause 11, mtval = 0
 
     // Asynchronous Interrupts (mcause MSB = 1)
@@ -32,6 +33,7 @@ impl Trap {
             Trap::LoadAccessFault(_) => 5,
             Trap::StoreAddressMisaligned(_) => 6,
             Trap::StoreAccessFault(_) => 7,
+            Trap::EnvironmentCallFromUMode => 8,
             Trap::EnvironmentCallFromMMode => 11,
             Trap::MachineSoftwareInterrupt => 0x8000_0003,
             Trap::MachineTimerInterrupt => 0x8000_0007,
@@ -50,7 +52,8 @@ impl Trap {
             | Trap::LoadAccessFault(v)
             | Trap::StoreAddressMisaligned(v)
             | Trap::StoreAccessFault(v) => v,
-            Trap::EnvironmentCallFromMMode
+            Trap::EnvironmentCallFromUMode
+            | Trap::EnvironmentCallFromMMode
             | Trap::MachineSoftwareInterrupt
             | Trap::MachineTimerInterrupt => 0,
         }
