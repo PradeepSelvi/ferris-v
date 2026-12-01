@@ -9,6 +9,7 @@ const VIRTIO_VENDOR_QEMU: u32 = 0x554D_4551; // "QEMU"
 
 const VIRTIO_F_VERSION_1: u32 = 1; // bit 32 (word 1 bit 0)
 const VIRTIO_BLK_F_BLK_SIZE: u32 = 1 << 6; // bit 6 (word 0 bit 6)
+const VIRTIO_BLK_F_FLUSH: u32 = 1 << 9; // bit 9 (word 0 bit 9)
 const QUEUE_MAX: u32 = 128;
 
 const VRING_DESC_F_NEXT: u16 = 1;
@@ -16,6 +17,7 @@ const VRING_DESC_F_WRITE: u16 = 2;
 
 const VIRTIO_BLK_T_IN: u32 = 0;
 const VIRTIO_BLK_T_OUT: u32 = 1;
+const VIRTIO_BLK_T_FLUSH: u32 = 4;
 const VIRTIO_BLK_T_GET_ID: u32 = 8;
 
 const VIRTIO_BLK_S_OK: u8 = 0;
@@ -116,7 +118,7 @@ impl VirtioBlk {
             0x008 => VIRTIO_DEVICE_BLK,
             0x00C => VIRTIO_VENDOR_QEMU,
             0x010 => match self.device_features_sel {
-                0 => VIRTIO_BLK_F_BLK_SIZE,
+                0 => VIRTIO_BLK_F_BLK_SIZE | VIRTIO_BLK_F_FLUSH,
                 1 => VIRTIO_F_VERSION_1,
                 _ => 0,
             },
@@ -275,19 +277,22 @@ impl VirtioBlk {
                 let mut offset = (sector as usize).saturating_mul(512);
                 let mut ok = true;
                 for (pa, len, is_write) in data_descs {
-                    if !is_write || offset + len > self.disk.len() {
+                    let Some(end) = offset.checked_add(len) else {
+                        ok = false;
+                        break;
+                    };
+                    if !is_write || end > self.disk.len() {
                         ok = false;
                         break;
                     }
-                    if !write_slice(ram, pa, &self.disk[offset..offset + len]) {
+                    if !write_slice(ram, pa, &self.disk[offset..end]) {
                         ok = false;
                         break;
                     }
-                    offset += len;
+                    offset = end;
                     total_written += len as u32;
                 }
                 if ok {
-                    self.dirty = true;
                     VIRTIO_BLK_S_OK
                 } else {
                     VIRTIO_BLK_S_IOERR
@@ -297,17 +302,21 @@ impl VirtioBlk {
                 let mut offset = (sector as usize).saturating_mul(512);
                 let mut ok = true;
                 for (pa, len, is_write) in data_descs {
-                    if is_write || offset + len > self.disk.len() {
+                    let Some(end) = offset.checked_add(len) else {
+                        ok = false;
+                        break;
+                    };
+                    if is_write || end > self.disk.len() {
                         ok = false;
                         break;
                     }
                     if let Some(src) = read_slice(ram, pa, len) {
-                        self.disk[offset..offset + len].copy_from_slice(src);
+                        self.disk[offset..end].copy_from_slice(src);
                     } else {
                         ok = false;
                         break;
                     }
-                    offset += len;
+                    offset = end;
                 }
                 if ok {
                     self.dirty = true;
@@ -316,6 +325,7 @@ impl VirtioBlk {
                     VIRTIO_BLK_S_IOERR
                 }
             }
+            VIRTIO_BLK_T_FLUSH => VIRTIO_BLK_S_OK,
             VIRTIO_BLK_T_GET_ID => {
                 if let Some((pa, len, true)) = data_descs.first().copied() {
                     let id = b"rv32ima-virtblk\0";

@@ -101,7 +101,15 @@ pub fn serve_stream(cpu: &mut Cpu, mut stream: TcpStream) -> io::Result<()> {
                     let mut out = String::with_capacity(len * 2);
                     let mut fault = false;
                     for i in 0..len {
-                        match cpu.bus.read8(addr.wrapping_add(i as u32)) {
+                        let va = addr.wrapping_add(i as u32);
+                        let Some(pa) =
+                            cpu.mmu
+                                .peek_translate(va, cpu.priv_mode, cpu.csr.satp, &cpu.bus.ram)
+                        else {
+                            fault = true;
+                            break;
+                        };
+                        match cpu.bus.read8(pa) {
                             Ok(b) => {
                                 out.push_str(&format!("{b:02x}"));
                             }
@@ -135,9 +143,19 @@ pub fn serve_stream(cpu: &mut Cpu, mut stream: TcpStream) -> io::Result<()> {
                             let mut ok = true;
                             for i in 0..len {
                                 let byte_str = &data_hex[i * 2..i * 2 + 2];
+                                let va = addr.wrapping_add(i as u32);
+                                let Some(pa) = cpu.mmu.peek_translate(
+                                    va,
+                                    cpu.priv_mode,
+                                    cpu.csr.satp,
+                                    &cpu.bus.ram,
+                                ) else {
+                                    ok = false;
+                                    break;
+                                };
                                 match u8::from_str_radix(byte_str, 16) {
                                     Ok(b) => {
-                                        if cpu.bus.write8(addr.wrapping_add(i as u32), b).is_err() {
+                                        if cpu.bus.write8(pa, b).is_err() {
                                             ok = false;
                                             break;
                                         }

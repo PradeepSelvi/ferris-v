@@ -524,14 +524,16 @@ fn main() -> ExitCode {
                 thread::sleep(Duration::from_millis(1));
                 let elapsed_us = before.elapsed().as_micros().max(1) as u64;
                 cpu.bus.clint.tick(elapsed_us);
+                cpu.bus.sync_irqs(true);
                 cpu.step();
+                total_steps += 1;
                 continue;
             }
 
-            // Execute in tight batches of 256 instructions for throughput.
+            // Execute in tight batches of 2048 instructions for throughput.
             let batch = match cfg.max_steps {
-                Some(limit) => (limit - total_steps).min(256),
-                None => 256,
+                Some(limit) => (limit - total_steps).min(2048),
+                None => 2048,
             };
             let ran = cpu.run_steps(batch);
             total_steps += ran;

@@ -107,7 +107,10 @@ pub enum DecodedOp {
     },
     Fence,
     FenceI,
-    SfenceVma,
+    SfenceVma {
+        rs1: u8,
+        rs2: u8,
+    },
     Amo {
         f5: u8,
         rd: u8,
@@ -151,6 +154,7 @@ pub struct Cpu {
     pub cache_enabled: bool,
     pub enable_c: bool,
     pub trace: bool,
+    poll_tick: u8,
     decode_cache: Vec<CachedInst>,
 }
 
@@ -178,6 +182,7 @@ impl Cpu {
             cache_enabled: true,
             enable_c: false,
             trace: false,
+            poll_tick: 255,
             decode_cache: vec![
                 CachedInst {
                     ir: 0,
@@ -227,13 +232,9 @@ impl Cpu {
         )
     }
 
-    /// Synchronizes CLINT and PLIC interrupt lines into `csr.mip` and returns the
-    /// highest-priority pending, enabled, and globally deliverable interrupt.
+    /// Refreshes `csr.hw_mip` and `csr.mip` from CLINT and PLIC interrupt lines.
     #[inline]
-    fn check_pending_interrupt(&mut self) -> Option<Trap> {
-        if self.wfi || (self.instret & 0xFF) == 0 {
-            self.bus.sync_irqs(true);
-        }
+    fn refresh_hw_mip(&mut self) {
         let mut hw_mip = 0u32;
         if self.bus.clint.software_pending() {
             hw_mip |= MIP_MSIP;
@@ -247,10 +248,18 @@ impl Cpu {
         if self.bus.plic.seip() {
             hw_mip |= MIP_SEIP;
         }
+        self.csr.hw_mip = hw_mip;
+        self.csr.mip = hw_mip | self.csr.sw_mip;
+    }
 
-        // Preserve software-writable S-mode interrupt bits while refreshing hardware lines.
-        let sw_bits = self.csr.mip & (MIP_SSIP | MIP_STIP);
-        self.csr.mip = sw_bits | hw_mip;
+    /// Synchronizes CLINT and PLIC interrupt lines into `csr.mip` and returns the
+    /// highest-priority pending, enabled, and globally deliverable interrupt.
+    #[inline]
+    fn check_pending_interrupt(&mut self) -> Option<Trap> {
+        if self.poll_tick == 0 {
+            self.bus.sync_irqs(true);
+        }
+        self.refresh_hw_mip();
 
         let active = self.csr.mip & self.csr.mie;
         if active == 0 {
@@ -276,16 +285,54 @@ impl Cpu {
         None
     }
 
+    #[cold]
+    #[inline(never)]
+    fn trace_inst(&self, ir: u32, inst_len: u8) {
+        let dis = if inst_len == 2 {
+            if let Some(exp) = rvc::expand(ir as u16) {
+                format!("c: {}", disasm::disassemble(exp, self.pc))
+            } else {
+                format!(".half {ir:#06x}")
+            }
+        } else {
+            disasm::disassemble(ir, self.pc)
+        };
+        eprintln!("{:#010x}: [{ir:#010x}] {dis}", self.pc);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn handle_syscon_action(&mut self, action: SysconAction) {
+        match action {
+            SysconAction::PowerOff => self.halted = true,
+            SysconAction::Reboot => {
+                self.halted = true;
+                self.reboot_requested = true;
+            }
+        }
+    }
+
     /// Executes a single CPU cycle (interrupt check, translation, fetch/cache lookup, decode, execute).
-    #[inline]
+    #[inline(always)]
     pub fn step(&mut self) {
         if self.halted {
             return;
         }
 
-        if let Some(irq) = self.check_pending_interrupt() {
-            self.take_trap(irq, self.pc);
-            return;
+        self.poll_tick = self.poll_tick.wrapping_add(1);
+        let maybe_irq = self.wfi
+            || self.poll_tick == 0
+            || (self.csr.mie != 0
+                && (self.bus.clint.timer_pending()
+                    || self.bus.clint.software_pending()
+                    || self.bus.plic.meip()
+                    || self.bus.plic.seip()
+                    || self.csr.sw_mip != 0));
+        if maybe_irq {
+            if let Some(irq) = self.check_pending_interrupt() {
+                self.take_trap(irq, self.pc);
+                return;
+            }
         }
 
         if self.wfi {
@@ -293,8 +340,7 @@ impl Cpu {
             return;
         }
 
-        let err_mask = if self.enable_c { 0x1 } else { 0x3 };
-        if (self.pc & err_mask) != 0 {
+        if (self.pc & !self.csr.ialign_mask) != 0 {
             self.take_trap(Trap::InstructionAddressMisaligned(self.pc), self.pc);
             self.bus.clint.tick(1);
             return;
@@ -322,7 +368,8 @@ impl Cpu {
                     return;
                 }
             };
-            if self.cache_enabled {
+            if self.cache_enabled && !(self.enable_c && inst_len == 4 && (self.pc & 0xFFF) == 0xFFE)
+            {
                 self.decode_cache[slot] = CachedInst {
                     ir,
                     len: inst_len,
@@ -334,16 +381,7 @@ impl Cpu {
         };
 
         if self.trace {
-            let dis = if inst_len == 2 {
-                if let Some(exp) = rvc::expand(ir as u16) {
-                    format!("c: {}", disasm::disassemble(exp, self.pc))
-                } else {
-                    format!(".half {ir:#06x}")
-                }
-            } else {
-                disasm::disassemble(ir, self.pc)
-            };
-            eprintln!("{:#010x}: [{ir:#010x}] {dis}", self.pc);
+            self.trace_inst(ir, inst_len);
         }
 
         match self.execute_op(op, ir, inst_len as u32) {
@@ -361,13 +399,7 @@ impl Cpu {
         self.bus.clint.tick(1);
 
         if let Some(action) = self.bus.syscon_action {
-            match action {
-                SysconAction::PowerOff => self.halted = true,
-                SysconAction::Reboot => {
-                    self.halted = true;
-                    self.reboot_requested = true;
-                }
-            }
+            self.handle_syscon_action(action);
         }
     }
 
@@ -785,13 +817,23 @@ impl Cpu {
                 self.bus.invalidate_icache_all();
                 Ok(self.pc.wrapping_add(inst_len))
             }
-            DecodedOp::SfenceVma => {
+            DecodedOp::SfenceVma { rs1, rs2 } => {
                 if self.priv_mode < PRIV_SUPERVISOR
                     || (self.priv_mode == PRIV_SUPERVISOR && (self.csr.mstatus & MSTATUS_TVM) != 0)
                 {
                     return Err(Trap::IllegalInstruction(raw_ir));
                 }
-                self.mmu.flush_all();
+                let vaddr = if rs1 == 0 {
+                    None
+                } else {
+                    Some(self.reg(rs1 as u32))
+                };
+                let asid = if rs2 == 0 {
+                    None
+                } else {
+                    Some((self.reg(rs2 as u32) & 0x1FF) as u16)
+                };
+                self.mmu.flush_sfence(vaddr, asid);
                 Ok(self.pc.wrapping_add(inst_len))
             }
             DecodedOp::Amo { f5, rd, rs1, rs2 } => {
@@ -912,8 +954,21 @@ impl Cpu {
             return Err(Trap::IllegalInstruction(ir));
         }
 
+        if let Some(bit) = counter_enable_bit(csr_id) {
+            if self.priv_mode < PRIV_MACHINE && (self.csr.mcounteren & bit) == 0 {
+                return Err(Trap::IllegalInstruction(ir));
+            }
+            if self.priv_mode == PRIV_USER && (self.csr.scounteren & bit) == 0 {
+                return Err(Trap::IllegalInstruction(ir));
+            }
+        }
+
         let is_imm = (f3 & 0x4) != 0;
         let op = f3 & 0x3;
+
+        if csr_id == csr_addr::MIP || csr_id == csr_addr::SIP {
+            self.refresh_hw_mip();
+        }
 
         let old = self
             .csr
@@ -926,7 +981,7 @@ impl Cpu {
         match op {
             0x1 => {
                 self.csr
-                    .write(csr_id, src)
+                    .write_masked(csr_id, src, u32::MAX)
                     .map_err(|_| Trap::IllegalInstruction(ir))?;
                 wrote = true;
                 self.set_reg(rd, old);
@@ -934,7 +989,7 @@ impl Cpu {
             0x2 => {
                 if rs1 != 0 {
                     self.csr
-                        .write(csr_id, old | src)
+                        .write_masked(csr_id, old | src, src)
                         .map_err(|_| Trap::IllegalInstruction(ir))?;
                     wrote = true;
                 }
@@ -943,7 +998,7 @@ impl Cpu {
             0x3 => {
                 if rs1 != 0 {
                     self.csr
-                        .write(csr_id, old & !src)
+                        .write_masked(csr_id, old & !src, src)
                         .map_err(|_| Trap::IllegalInstruction(ir))?;
                     wrote = true;
                 }
@@ -953,10 +1008,26 @@ impl Cpu {
         }
 
         if wrote && csr_id == csr_addr::SATP {
-            self.mmu.flush_all();
+            let new_satp = self.csr.satp;
+            let mode_changed = ((old ^ new_satp) >> 31) != 0;
+            let old_asid = (old >> 22) & 0x1FF;
+            let new_asid = (new_satp >> 22) & 0x1FF;
+            if mode_changed || old_asid == new_asid {
+                self.mmu.flush_all();
+            }
         }
 
         Ok(())
+    }
+}
+
+#[inline]
+fn counter_enable_bit(csr_id: u32) -> Option<u32> {
+    match csr_id {
+        csr_addr::CYCLE | csr_addr::CYCLEH => Some(1 << 0),
+        csr_addr::TIME | csr_addr::TIMEH => Some(1 << 1),
+        csr_addr::INSTRET | csr_addr::INSTRETH => Some(1 << 2),
+        _ => None,
     }
 }
 
@@ -1102,7 +1173,7 @@ fn decode_op(ir: u32) -> DecodedOp {
         0x73 => {
             if f3 == 0 {
                 if (ir & 0xFE00_7FFF) == 0x1200_0073 {
-                    return DecodedOp::SfenceVma;
+                    return DecodedOp::SfenceVma { rs1, rs2 };
                 }
                 match ir {
                     0x0000_0073 => DecodedOp::Ecall,
