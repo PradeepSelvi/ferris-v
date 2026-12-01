@@ -10,6 +10,9 @@ pub const MSTATUS_MPP_M: u32 = 3 << 11;
 pub const MSTATUS_MPRV: u32 = 1 << 17;
 pub const MSTATUS_SUM: u32 = 1 << 18;
 pub const MSTATUS_MXR: u32 = 1 << 19;
+pub const MSTATUS_TVM: u32 = 1 << 20;
+pub const MSTATUS_TW: u32 = 1 << 21;
+pub const MSTATUS_TSR: u32 = 1 << 22;
 
 /// `sstatus` exposes the supervisor-visible subset of `mstatus`.
 pub const SSTATUS_MASK: u32 = MSTATUS_SIE
@@ -22,8 +25,14 @@ pub const SSTATUS_MASK: u32 = MSTATUS_SIE
     | MSTATUS_MXR;
 
 /// Writable `mstatus` bits across M/S/U modes.
-pub const MSTATUS_WRITE_MASK: u32 =
-    SSTATUS_MASK | MSTATUS_MIE | MSTATUS_MPIE | MSTATUS_MPP_MASK | MSTATUS_MPRV;
+pub const MSTATUS_WRITE_MASK: u32 = SSTATUS_MASK
+    | MSTATUS_MIE
+    | MSTATUS_MPIE
+    | MSTATUS_MPP_MASK
+    | MSTATUS_MPRV
+    | MSTATUS_TVM
+    | MSTATUS_TW
+    | MSTATUS_TSR;
 
 pub const MIE_SSIE: u32 = 1 << 1;
 pub const MIE_MSIE: u32 = 1 << 3;
@@ -67,6 +76,9 @@ pub mod addr {
     pub const MIE: u32 = 0x304;
     pub const MTVEC: u32 = 0x305;
     pub const MCOUNTEREN: u32 = 0x306;
+    pub const MENVCFG: u32 = 0x30A;
+    pub const MSTATUSH: u32 = 0x310;
+    pub const MENVCFGH: u32 = 0x31A;
     pub const MCOUNTINHIBIT: u32 = 0x320;
     pub const MSCRATCH: u32 = 0x340;
     pub const MEPC: u32 = 0x341;
@@ -90,6 +102,7 @@ pub mod addr {
     pub const MARCHID: u32 = 0xF12;
     pub const MIMPID: u32 = 0xF13;
     pub const MHARTID: u32 = 0xF14;
+    pub const MCONFIGPTR: u32 = 0xF15;
 }
 
 /// Error returned when writing to an unimplemented or read-only CSR.
@@ -193,7 +206,14 @@ impl CsrFile {
             addr::MINSTRET | addr::INSTRET => Some(instret as u32),
             addr::MINSTRETH | addr::INSTRETH => Some((instret >> 32) as u32),
 
-            addr::MVENDORID | addr::MARCHID | addr::MIMPID | addr::MHARTID => Some(0),
+            addr::MVENDORID
+            | addr::MARCHID
+            | addr::MIMPID
+            | addr::MHARTID
+            | addr::MCONFIGPTR
+            | addr::MSTATUSH
+            | addr::MENVCFG
+            | addr::MENVCFGH => Some(0),
             _ => None,
         }
     }
@@ -283,6 +303,7 @@ impl CsrFile {
                 self.mcounteren = val;
                 Ok(())
             }
+            addr::MSTATUSH | addr::MENVCFG | addr::MENVCFGH => Ok(()),
             addr::MCOUNTINHIBIT => {
                 self.mcountinhibit = val & 0x5;
                 Ok(())

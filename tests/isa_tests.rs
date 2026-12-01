@@ -5,11 +5,11 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use rv32ima_rs::bus::{
-    Bus, CLINT_BASE, PLIC_BASE, RAM_BASE, SYSCON_BASE, SYSCON_POWEROFF, SYSCON_REBOOT, UART_BASE,
-    VIRTIO_BASE,
+    Bus, MachineKind, CLINT_BASE, PLIC_BASE, RAM_BASE, SIFIVE_TEST_BASE, SYSCON_BASE,
+    SYSCON_POWEROFF, SYSCON_REBOOT, UART_BASE, VIRTIO_BASE, VIRT_CLINT_BASE,
 };
-use rv32ima_rs::cpu::Cpu;
-use rv32ima_rs::csr::addr as csr_addr;
+use rv32ima_rs::cpu::{Cpu, PRIV_SUPERVISOR};
+use rv32ima_rs::csr::{addr as csr_addr, MSTATUS_TSR, MSTATUS_TVM, MSTATUS_TW};
 use rv32ima_rs::decode;
 use rv32ima_rs::disasm;
 use rv32ima_rs::elf;
@@ -851,4 +851,108 @@ fn mcountinhibit_unaligned_icache_and_gdb_ebreak() {
     let _ = cli.write_all(b"$k#6b");
     drop(cli);
     let _ = srv.join().unwrap();
+}
+
+#[test]
+fn virt_machine_uart_plic_irq_and_virtio_subword_and_tvm_tw_tsr() {
+    // 1. Sub-word VirtIO config space reads + UART PLIC IRQ 10 + Virt machine CLINT/SiFive-test
+    let (tx, rx) = mpsc::channel();
+    let uart = Uart8250::new_headless(Some(rx), None);
+    let mut bus = Bus::with_ram_size(64 * 1024, uart);
+    bus.machine = MachineKind::Virt;
+    bus.virtio = VirtioBlk::with_disk(vec![0u8; 4096]);
+
+    // VirtIO config space 0x100 = 8 sectors -> read8/read16
+    assert_eq!(bus.read8(VIRTIO_BASE + 0x100).unwrap(), 8);
+    assert_eq!(bus.read16(VIRTIO_BASE + 0x100).unwrap(), 8);
+    // VirtIO block size at 0x114 = 512 (0x0200)
+    assert_eq!(bus.read16(VIRTIO_BASE + 0x114).unwrap(), 512);
+
+    // Enable PLIC IRQ 10 (UART) for S-mode context 1
+    bus.write32(PLIC_BASE + 10 * 4, 2).unwrap();
+    bus.write32(PLIC_BASE + 0x2080, 1 << 10).unwrap();
+    bus.write32(PLIC_BASE + 0x20_1000, 0).unwrap();
+    // Enable UART RDI (IER bit 0 = 1)
+    bus.write8(UART_BASE + 0x01, 0x01).unwrap();
+    assert!(!bus.plic.seip());
+
+    tx.send(b'A').unwrap();
+    bus.sync_irqs(true);
+    assert!(bus.plic.seip());
+    assert_eq!(bus.read32(PLIC_BASE + 0x20_1004).unwrap(), 10);
+    assert_eq!(bus.read8(UART_BASE).unwrap(), b'A');
+    bus.write32(PLIC_BASE + 0x20_1004, 10).unwrap();
+    assert!(!bus.plic.seip());
+
+    // Virt CLINT at 0x0200_0000 and SiFive test at 0x0010_0000
+    bus.write32(VIRT_CLINT_BASE + 0xBFF8, 1234).unwrap();
+    assert_eq!(bus.read32(VIRT_CLINT_BASE + 0xBFF8).unwrap(), 1234);
+    bus.write32(SIFIVE_TEST_BASE, SYSCON_POWEROFF).unwrap();
+    assert_eq!(
+        bus.syscon_action,
+        Some(rv32ima_rs::bus::SysconAction::PowerOff)
+    );
+
+    // 2. OpenSBI CSRs + TVM/TW/TSR traps from S-mode
+    let prog = [
+        enc_u(RAM_BASE, 1, 0x37),                // 0x00: x1 = RAM_BASE
+        enc_i(0x80, 1, 0, 2, 0x13),              // 0x04: x2 = trap_handler
+        enc_csr(csr_addr::MTVEC, 2, 1, 0),       // 0x08: mtvec = trap_handler
+        enc_csr(csr_addr::MSTATUSH, 0, 2, 10),   // 0x0C: x10 = mstatush (0)
+        enc_csr(csr_addr::MCONFIGPTR, 0, 2, 11), // 0x10: x11 = mconfigptr (0)
+        enc_i(0x30, 1, 0, 2, 0x13),              // 0x14: x2 = S-mode entry (0x8000_0030)
+        enc_csr(csr_addr::MEPC, 2, 1, 0),        // 0x18
+        // mstatus = MPP=1 (S-mode, 0x800) | TVM | TW | TSR (0x0070_0800)
+        enc_u(
+            (MSTATUS_TVM | MSTATUS_TW | MSTATUS_TSR) & 0xFFFF_F000,
+            2,
+            0x37,
+        ), // 0x1C
+        enc_u(0x1000, 3, 0x37),              // 0x20: x3 = 0x1000
+        enc_i(-0x800, 3, 0, 3, 0x13),        // 0x24: x3 = 0x800 (MPP=1)
+        enc_r(0x00, 3, 2, 6, 2, 0x33),       // 0x28: OR x2, x2, x3
+        enc_csr(csr_addr::MSTATUS, 2, 1, 0), // 0x2C
+        0x3020_0073,                         // 0x30? Wait: MRET at 0x30, S-mode at 0x34!
+        // 0x34: S-mode executes SFENCE.VMA (must trap with mcause=2 when TVM=1)
+        0x1200_0073,
+    ];
+    let mut fixed = prog.to_vec();
+    fixed[5] = enc_i(0x34, 1, 0, 2, 0x13); // mepc = 0x8000_0034
+    while fixed.len() <= 0x80 / 4 {
+        fixed.push(0);
+    }
+    // 0x80: M-mode trap handler records mcause -> x12 and powers off
+    fixed[0x80 / 4] = enc_csr(csr_addr::MCAUSE, 0, 2, 12);
+    fixed.push(enc_u(SYSCON_BASE, 13, 0x37));
+    fixed.push(enc_u(0x5000, 14, 0x37));
+    fixed.push(enc_i(0x555, 14, 0, 14, 0x13));
+    fixed.push(enc_s(0, 14, 13, 2, 0x23));
+
+    let (mut cpu, _) = make_cpu(&fixed);
+    cpu.run_steps(40);
+    assert!(cpu.halted);
+    assert_eq!(cpu.reg(10), 0);
+    assert_eq!(cpu.reg(11), 0);
+    assert_eq!(cpu.reg(12), 2); // IllegalInstruction from TVM=1 SFENCE.VMA in S-mode
+
+    // Also verify TW=1 and TSR=1 trap in S-mode
+    let mut cpu_tw = Cpu::new(Bus::with_ram_size(4096, Uart8250::new_headless(None, None)));
+    cpu_tw.priv_mode = PRIV_SUPERVISOR;
+    cpu_tw.csr.mstatus = MSTATUS_TW | MSTATUS_TSR;
+    cpu_tw
+        .bus
+        .load_bytes(RAM_BASE, &0x1050_0073u32.to_le_bytes())
+        .unwrap(); // WFI
+    cpu_tw.step();
+    assert_eq!(cpu_tw.csr.mcause, 2);
+
+    let mut cpu_tsr = Cpu::new(Bus::with_ram_size(4096, Uart8250::new_headless(None, None)));
+    cpu_tsr.priv_mode = PRIV_SUPERVISOR;
+    cpu_tsr.csr.mstatus = MSTATUS_TSR;
+    cpu_tsr
+        .bus
+        .load_bytes(RAM_BASE, &0x1020_0073u32.to_le_bytes())
+        .unwrap(); // SRET
+    cpu_tsr.step();
+    assert_eq!(cpu_tsr.csr.mcause, 2);
 }

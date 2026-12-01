@@ -4,7 +4,7 @@ use crate::bus::{Bus, SysconAction, ICACHE_MASK, ICACHE_SIZE, RAM_BASE};
 use crate::csr::{
     addr as csr_addr, CsrFile, MIP_MEIP, MIP_MSIP, MIP_MTIP, MIP_SEIP, MIP_SSIP, MIP_STIP,
     MISA_RV32IMA, MISA_RV32IMAC, MSTATUS_MIE, MSTATUS_MPIE, MSTATUS_MPP_MASK, MSTATUS_MPRV,
-    MSTATUS_SIE, MSTATUS_SPIE, MSTATUS_SPP,
+    MSTATUS_SIE, MSTATUS_SPIE, MSTATUS_SPP, MSTATUS_TSR, MSTATUS_TVM, MSTATUS_TW,
 };
 use crate::decode;
 use crate::disasm;
@@ -231,6 +231,9 @@ impl Cpu {
     /// highest-priority pending, enabled, and globally deliverable interrupt.
     #[inline]
     fn check_pending_interrupt(&mut self) -> Option<Trap> {
+        if self.wfi || (self.instret & 0xFF) == 0 {
+            self.bus.sync_irqs(true);
+        }
         let mut hw_mip = 0u32;
         if self.bus.clint.software_pending() {
             hw_mip |= MIP_MSIP;
@@ -783,7 +786,9 @@ impl Cpu {
                 Ok(self.pc.wrapping_add(inst_len))
             }
             DecodedOp::SfenceVma => {
-                if self.priv_mode < PRIV_SUPERVISOR {
+                if self.priv_mode < PRIV_SUPERVISOR
+                    || (self.priv_mode == PRIV_SUPERVISOR && (self.csr.mstatus & MSTATUS_TVM) != 0)
+                {
                     return Err(Trap::IllegalInstruction(raw_ir));
                 }
                 self.mmu.flush_all();
@@ -800,7 +805,9 @@ impl Cpu {
             },
             DecodedOp::Ebreak => Err(Trap::Breakpoint(self.pc)),
             DecodedOp::Sret => {
-                if self.priv_mode < PRIV_SUPERVISOR {
+                if self.priv_mode < PRIV_SUPERVISOR
+                    || (self.priv_mode == PRIV_SUPERVISOR && (self.csr.mstatus & MSTATUS_TSR) != 0)
+                {
                     return Err(Trap::IllegalInstruction(raw_ir));
                 }
                 self.sret();
@@ -814,7 +821,9 @@ impl Cpu {
                 Ok(self.pc)
             }
             DecodedOp::Wfi => {
-                if self.priv_mode < PRIV_SUPERVISOR {
+                if self.priv_mode < PRIV_SUPERVISOR
+                    || (self.priv_mode == PRIV_SUPERVISOR && (self.csr.mstatus & MSTATUS_TW) != 0)
+                {
                     return Err(Trap::IllegalInstruction(raw_ir));
                 }
                 self.wfi = true;
@@ -894,6 +903,12 @@ impl Cpu {
 
     fn execute_csr(&mut self, ir: u32, f3: u8, rd: u32, rs1: u32, csr_id: u32) -> Result<(), Trap> {
         if ((csr_id >> 8) & 0x3) > (self.priv_mode as u32) {
+            return Err(Trap::IllegalInstruction(ir));
+        }
+        if csr_id == csr_addr::SATP
+            && self.priv_mode == PRIV_SUPERVISOR
+            && (self.csr.mstatus & MSTATUS_TVM) != 0
+        {
             return Err(Trap::IllegalInstruction(ir));
         }
 
