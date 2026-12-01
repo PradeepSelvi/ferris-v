@@ -33,8 +33,8 @@ pub fn serve_stream(cpu: &mut Cpu, mut stream: TcpStream) -> io::Result<()> {
             send_packet(&mut stream, "S05")?;
         } else if packet == "g" {
             let mut out = String::with_capacity(33 * 8);
-            for i in 0..32 {
-                push_le_u32(&mut out, cpu.regs[i]);
+            for &reg in &cpu.regs {
+                push_le_u32(&mut out, reg);
             }
             push_le_u32(&mut out, cpu.pc);
             send_packet(&mut stream, &out)?;
@@ -328,8 +328,8 @@ fn parse_le_u32(hex: &str) -> Option<u32> {
         return None;
     }
     let mut bytes = [0u8; 4];
-    for i in 0..4 {
-        bytes[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    for (i, slot) in bytes.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
     }
     Some(u32::from_le_bytes(bytes))
 }
