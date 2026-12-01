@@ -96,6 +96,12 @@ impl Uart8250 {
         self.host_exit.load(Ordering::Relaxed)
     }
 
+    /// Returns `true` when an enabled UART interrupt source (RX data ready or TX empty) is active.
+    #[inline]
+    pub fn irq_pending(&self) -> bool {
+        ((self.ier & 0x01) != 0 && self.pending.is_some()) || ((self.ier & 0x02) != 0)
+    }
+
     /// Polls the background receiver channel if no byte is currently buffered.
     pub fn poll_rx(&mut self) {
         if self.pending.is_none() {

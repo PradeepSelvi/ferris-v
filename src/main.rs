@@ -7,17 +7,23 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rv32ima_rs::bus::{Bus, RAM_BASE, RAM_SIZE};
+use rv32ima_rs::bus::{Bus, MachineKind, RAM_BASE, RAM_SIZE};
 use rv32ima_rs::cpu::Cpu;
 use rv32ima_rs::elf;
 use rv32ima_rs::gdb;
 use rv32ima_rs::uart::Uart8250;
 use rv32ima_rs::virtio::VirtioBlk;
 
+const DEFAULT_VIRT_KERNEL_ADDR: u32 = 0x8040_0000;
+
 struct Config {
     image_path: String,
     dtb_path: Option<String>,
+    kernel_path: Option<String>,
+    kernel_addr: u32,
     disk_path: Option<String>,
+    disk_rw: bool,
+    machine: MachineKind,
     ram_size: usize,
     use_tohost: bool,
     max_steps: Option<u64>,
@@ -35,8 +41,12 @@ fn print_usage(bin: &str) {
         "Usage: {bin} <image_or_elf> [dtb_file] [OPTIONS]\n\
          \n\
          Options:\n\
+         \x20 --machine <kind>    Board profile: mini (default) or virt (OpenSBI/QEMU map)\n\
          \x20 --dtb <path>        Device Tree Blob path\n\
+         \x20 --kernel <path>     Secondary S-mode kernel Image loaded at --kernel-addr\n\
+         \x20 --kernel-addr <hex> Load address for --kernel (default: 0x80400000)\n\
          \x20 --disk <path>       Attach raw disk image via VirtIO-blk (0x1000_1000)\n\
+         \x20 --disk-rw           Persist VirtIO-blk writes back to --disk file on exit\n\
          \x20 --ram-mb <N>        RAM size in MiB (default: 64)\n\
          \x20 --tohost            Enable HTIF tohost termination for riscv-tests ELFs\n\
          \x20 --max-steps <N>     Stop after executing at most N instructions\n\
@@ -57,7 +67,11 @@ fn parse_args() -> Result<Config, i32> {
 
     let mut image_path: Option<String> = None;
     let mut dtb_path: Option<String> = None;
+    let mut kernel_path: Option<String> = None;
+    let mut kernel_addr = DEFAULT_VIRT_KERNEL_ADDR;
     let mut disk_path: Option<String> = None;
+    let mut disk_rw = false;
+    let mut machine = MachineKind::Mini;
     let mut ram_size = RAM_SIZE;
     let mut use_tohost = false;
     let mut max_steps = None;
@@ -76,6 +90,21 @@ fn parse_args() -> Result<Config, i32> {
                 print_usage(bin);
                 return Err(0);
             }
+            "--machine" => {
+                i += 1;
+                let kind = args.get(i).ok_or_else(|| {
+                    eprintln!("Error: --machine requires 'mini' or 'virt'");
+                    1
+                })?;
+                machine = match kind.as_str() {
+                    "mini" => MachineKind::Mini,
+                    "virt" => MachineKind::Virt,
+                    other => {
+                        eprintln!("Error: unknown machine '{other}' (expected 'mini' or 'virt')");
+                        return Err(1);
+                    }
+                };
+            }
             "--dtb" => {
                 i += 1;
                 let path = args.get(i).ok_or_else(|| {
@@ -84,6 +113,31 @@ fn parse_args() -> Result<Config, i32> {
                 })?;
                 dtb_path = Some(path.clone());
             }
+            "--kernel" => {
+                i += 1;
+                let path = args.get(i).ok_or_else(|| {
+                    eprintln!("Error: --kernel requires a file path");
+                    1
+                })?;
+                kernel_path = Some(path.clone());
+            }
+            "--kernel-addr" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    eprintln!("Error: --kernel-addr requires a hex or decimal address");
+                    1
+                })?;
+                let parsed =
+                    if let Some(hex) = val.strip_prefix("0x").or_else(|| val.strip_prefix("0X")) {
+                        u32::from_str_radix(hex, 16)
+                    } else {
+                        val.parse::<u32>()
+                    };
+                kernel_addr = parsed.map_err(|_| {
+                    eprintln!("Error: invalid --kernel-addr '{val}'");
+                    1
+                })?;
+            }
             "--disk" => {
                 i += 1;
                 let path = args.get(i).ok_or_else(|| {
@@ -91,6 +145,9 @@ fn parse_args() -> Result<Config, i32> {
                     1
                 })?;
                 disk_path = Some(path.clone());
+            }
+            "--disk-rw" => {
+                disk_rw = true;
             }
             "--ram-mb" => {
                 i += 1;
@@ -182,7 +239,11 @@ fn parse_args() -> Result<Config, i32> {
     Ok(Config {
         image_path,
         dtb_path,
+        kernel_path,
+        kernel_addr,
         disk_path,
+        disk_rw,
+        machine,
         ram_size,
         use_tohost,
         max_steps,
@@ -199,10 +260,12 @@ fn parse_args() -> Result<Config, i32> {
 fn load_machine(
     cfg: &Config,
     image_bytes: &[u8],
+    kernel_bytes: Option<&[u8]>,
     dtb_bytes: Option<&[u8]>,
     disk_bytes: Option<Vec<u8>>,
 ) -> Result<Cpu, String> {
     let mut bus = Bus::with_ram_size(cfg.ram_size, Uart8250::new());
+    bus.machine = cfg.machine;
     bus.strict_align = cfg.strict_align;
     if let Some(disk) = disk_bytes {
         bus.virtio = VirtioBlk::with_disk(disk);
@@ -221,6 +284,14 @@ fn load_machine(
     } else {
         cpu.bus.load_bytes(RAM_BASE, image_bytes)?;
         cpu.pc = RAM_BASE;
+    }
+
+    if let Some(kernel) = kernel_bytes {
+        if elf::is_elf(kernel) {
+            elf::load_elf(&mut cpu.bus, kernel)?;
+        } else {
+            cpu.bus.load_bytes(cfg.kernel_addr, kernel)?;
+        }
     }
 
     if let Some(dtb) = dtb_bytes {
@@ -379,7 +450,18 @@ fn main() -> ExitCode {
         None => None,
     };
 
-    let disk_bytes = match &cfg.disk_path {
+    let kernel_bytes = match &cfg.kernel_path {
+        Some(path) => match fs::read(path) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                eprintln!("Failed to read kernel '{path}': {e}");
+                return ExitCode::from(1);
+            }
+        },
+        None => None,
+    };
+
+    let mut disk_bytes = match &cfg.disk_path {
         Some(path) => match fs::read(path) {
             Ok(b) => Some(b),
             Err(e) => {
@@ -395,14 +477,19 @@ fn main() -> ExitCode {
     let run_start = Instant::now();
 
     loop {
-        let mut cpu =
-            match load_machine(&cfg, &image_bytes, dtb_bytes.as_deref(), disk_bytes.clone()) {
-                Ok(c) => c,
-                Err(e) => {
-                    eprintln!("Initialization error: {e}");
-                    return ExitCode::from(1);
-                }
-            };
+        let mut cpu = match load_machine(
+            &cfg,
+            &image_bytes,
+            kernel_bytes.as_deref(),
+            dtb_bytes.as_deref(),
+            disk_bytes.clone(),
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("Initialization error: {e}");
+                return ExitCode::from(1);
+            }
+        };
 
         if let Some(addr) = &cfg.gdb_addr {
             if let Err(e) = gdb::serve(&mut cpu, addr) {
@@ -469,6 +556,15 @@ fn main() -> ExitCode {
                 tohost >> 1
             );
             return ExitCode::from(1);
+        }
+
+        if cfg.disk_rw && cpu.bus.virtio.dirty {
+            if let Some(path) = &cfg.disk_path {
+                if let Err(e) = fs::write(path, cpu.bus.virtio.disk_bytes()) {
+                    eprintln!("Warning: failed to flush disk '{path}': {e}");
+                }
+            }
+            disk_bytes = Some(cpu.bus.virtio.disk_bytes().to_vec());
         }
 
         if cpu.reboot_requested {

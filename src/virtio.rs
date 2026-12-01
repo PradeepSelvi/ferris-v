@@ -8,6 +8,7 @@ const VIRTIO_DEVICE_BLK: u32 = 2;
 const VIRTIO_VENDOR_QEMU: u32 = 0x554D_4551; // "QEMU"
 
 const VIRTIO_F_VERSION_1: u32 = 1; // bit 32 (word 1 bit 0)
+const VIRTIO_BLK_F_BLK_SIZE: u32 = 1 << 6; // bit 6 (word 0 bit 6)
 const QUEUE_MAX: u32 = 128;
 
 const VRING_DESC_F_NEXT: u16 = 1;
@@ -25,6 +26,7 @@ const VIRTIO_BLK_S_UNSUPP: u8 = 2;
 pub struct VirtioBlk {
     disk: Vec<u8>,
     attached: bool,
+    pub dirty: bool,
     device_features_sel: u32,
     driver_features: [u32; 2],
     driver_features_sel: u32,
@@ -51,6 +53,7 @@ impl VirtioBlk {
         Self {
             disk: Vec::new(),
             attached: false,
+            dirty: false,
             device_features_sel: 0,
             driver_features: [0; 2],
             driver_features_sel: 0,
@@ -85,6 +88,18 @@ impl VirtioBlk {
         &self.disk
     }
 
+    /// Reads an 8-bit VirtIO-MMIO register/config byte at `offset`.
+    pub fn read8(&self, offset: u32) -> u8 {
+        let word = self.read32(offset & !3);
+        ((word >> ((offset & 3) * 8)) & 0xFF) as u8
+    }
+
+    /// Reads a 16-bit VirtIO-MMIO register/config halfword at `offset`.
+    pub fn read16(&self, offset: u32) -> u16 {
+        let word = self.read32(offset & !3);
+        ((word >> ((offset & 2) * 8)) & 0xFFFF) as u16
+    }
+
     /// Reads a 32-bit VirtIO-MMIO register at `offset`.
     pub fn read32(&self, offset: u32) -> u32 {
         if !self.attached {
@@ -100,13 +115,11 @@ impl VirtioBlk {
             0x004 => VIRTIO_VERSION,
             0x008 => VIRTIO_DEVICE_BLK,
             0x00C => VIRTIO_VENDOR_QEMU,
-            0x010 => {
-                if self.device_features_sel == 1 {
-                    VIRTIO_F_VERSION_1
-                } else {
-                    0
-                }
-            }
+            0x010 => match self.device_features_sel {
+                0 => VIRTIO_BLK_F_BLK_SIZE,
+                1 => VIRTIO_F_VERSION_1,
+                _ => 0,
+            },
             0x034 => {
                 if self.queue_sel == 0 {
                     QUEUE_MAX
@@ -120,6 +133,7 @@ impl VirtioBlk {
             0x0FC => 0,
             0x100 => (self.disk.len() as u64 / 512) as u32,
             0x104 => ((self.disk.len() as u64 / 512) >> 32) as u32,
+            0x114 => 512,
             _ => 0,
         }
     }
@@ -273,6 +287,7 @@ impl VirtioBlk {
                     total_written += len as u32;
                 }
                 if ok {
+                    self.dirty = true;
                     VIRTIO_BLK_S_OK
                 } else {
                     VIRTIO_BLK_S_IOERR
@@ -295,6 +310,7 @@ impl VirtioBlk {
                     offset += len;
                 }
                 if ok {
+                    self.dirty = true;
                     VIRTIO_BLK_S_OK
                 } else {
                     VIRTIO_BLK_S_IOERR

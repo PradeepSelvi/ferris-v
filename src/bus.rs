@@ -1,4 +1,4 @@
-//! Physical memory bus routing RAM, 8250 UART, CLINT, SYSCON, and optional HTIF `tohost`.
+//! Physical memory bus routing RAM, PLIC, 8250 UART, VirtIO-blk, CLINT, SYSCON/SiFive-test, and `tohost`.
 
 use crate::clint::Clint;
 use crate::plic::Plic;
@@ -8,6 +8,12 @@ use crate::virtio::VirtioBlk;
 
 pub const RAM_BASE: u32 = 0x8000_0000;
 pub const RAM_SIZE: usize = 64 * 1024 * 1024;
+
+pub const SIFIVE_TEST_BASE: u32 = 0x0010_0000;
+pub const SIFIVE_TEST_END: u32 = 0x0010_0FFF;
+
+pub const VIRT_CLINT_BASE: u32 = 0x0200_0000;
+pub const VIRT_CLINT_END: u32 = 0x0200_FFFF;
 
 pub const PLIC_BASE: u32 = 0x0C00_0000;
 pub const PLIC_END: u32 = 0x0FFF_FFFF;
@@ -26,11 +32,20 @@ pub const SYSCON_END: u32 = 0x1110_0FFF;
 
 pub const SYSCON_POWEROFF: u32 = 0x5555;
 pub const SYSCON_REBOOT: u32 = 0x7777;
+pub const SIFIVE_TEST_FAIL: u32 = 0x3333;
 
 pub const ICACHE_SIZE: usize = 32768;
 pub const ICACHE_MASK: usize = ICACHE_SIZE - 1;
 
-/// System controller power/reset action triggered via `SYSCON_BASE`.
+/// Board memory-map profile (`Mini` = `mini-rv32ima`, `Virt` = QEMU-virt layout for OpenSBI).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MachineKind {
+    #[default]
+    Mini,
+    Virt,
+}
+
+/// System controller power/reset action triggered via `SYSCON_BASE` or `SIFIVE_TEST_BASE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SysconAction {
     PowerOff,
@@ -44,6 +59,7 @@ pub struct Bus {
     pub clint: Clint,
     pub plic: Plic,
     pub virtio: VirtioBlk,
+    pub machine: MachineKind,
     pub syscon_action: Option<SysconAction>,
     pub tohost_addr: Option<u32>,
     pub tohost_value: Option<u32>,
@@ -71,12 +87,23 @@ impl Bus {
             clint: Clint::new(),
             plic: Plic::new(),
             virtio: VirtioBlk::empty(),
+            machine: MachineKind::Mini,
             syscon_action: None,
             tohost_addr: None,
             tohost_value: None,
             strict_align: false,
             icache_tags: vec![u32::MAX; ICACHE_SIZE],
         }
+    }
+
+    /// Synchronizes external device interrupt lines into the PLIC.
+    #[inline]
+    pub fn sync_irqs(&mut self, poll_uart: bool) {
+        if poll_uart {
+            self.uart.poll_rx();
+        }
+        self.plic.set_source(1, self.virtio.irq_pending());
+        self.plic.set_source(10, self.uart.irq_pending());
     }
 
     /// Invalidates all decoded instruction cache entries.
@@ -136,6 +163,32 @@ impl Bus {
         }
     }
 
+    #[inline(always)]
+    fn clint_offset(&self, addr: u32) -> Option<u32> {
+        match self.machine {
+            MachineKind::Mini if (CLINT_BASE..=CLINT_END).contains(&addr) => {
+                Some(addr - CLINT_BASE)
+            }
+            MachineKind::Virt if (VIRT_CLINT_BASE..=VIRT_CLINT_END).contains(&addr) => {
+                Some(addr - VIRT_CLINT_BASE)
+            }
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    fn syscon_offset(&self, addr: u32) -> Option<u32> {
+        match self.machine {
+            MachineKind::Mini if (SYSCON_BASE..=SYSCON_END).contains(&addr) => {
+                Some(addr - SYSCON_BASE)
+            }
+            MachineKind::Virt if (SIFIVE_TEST_BASE..=SIFIVE_TEST_END).contains(&addr) => {
+                Some(addr - SIFIVE_TEST_BASE)
+            }
+            _ => None,
+        }
+    }
+
     /// Fetches a 16-bit halfword instruction parcel from physical memory (for RV32C).
     #[inline(always)]
     pub fn fetch16(&self, addr: u32) -> Result<u16, Trap> {
@@ -169,10 +222,24 @@ impl Bus {
         if let Some(off) = self.ram_offset(addr, 1) {
             return Ok(self.ram[off]);
         }
+        if let Some(off) = self.clint_offset(addr) {
+            return Ok(self.clint.read8(off));
+        }
+        if self.syscon_offset(addr).is_some() {
+            return Ok(0);
+        }
         match addr {
-            UART_BASE..=UART_END => Ok(self.uart.read8(addr - UART_BASE)),
-            CLINT_BASE..=CLINT_END => Ok(self.clint.read8(addr - CLINT_BASE)),
-            SYSCON_BASE..=SYSCON_END => Ok(0),
+            PLIC_BASE..=PLIC_END => {
+                let off = addr - PLIC_BASE;
+                let word = self.plic.read32(off & !3);
+                Ok(((word >> ((off & 3) * 8)) & 0xFF) as u8)
+            }
+            UART_BASE..=UART_END => {
+                let val = self.uart.read8(addr - UART_BASE);
+                self.sync_irqs(false);
+                Ok(val)
+            }
+            VIRTIO_BASE..=VIRTIO_END => Ok(self.virtio.read8(addr - VIRTIO_BASE)),
             _ => Err(Trap::LoadAccessFault(addr)),
         }
     }
@@ -190,14 +257,26 @@ impl Bus {
         if addr & 0x1 != 0 {
             return Err(Trap::LoadAddressMisaligned(addr));
         }
+        if let Some(off) = self.clint_offset(addr) {
+            let lo = self.clint.read8(off) as u16;
+            let hi = self.clint.read8(off + 1) as u16;
+            return Ok(lo | (hi << 8));
+        }
+        if self.syscon_offset(addr).is_some() {
+            return Ok(0);
+        }
         match addr {
-            UART_BASE..=UART_END => Ok(self.uart.read8(addr - UART_BASE) as u16),
-            CLINT_BASE..=CLINT_END => {
-                let lo = self.clint.read8(addr - CLINT_BASE) as u16;
-                let hi = self.clint.read8(addr - CLINT_BASE + 1) as u16;
-                Ok(lo | (hi << 8))
+            PLIC_BASE..=PLIC_END => {
+                let off = addr - PLIC_BASE;
+                let word = self.plic.read32(off & !3);
+                Ok(((word >> ((off & 2) * 8)) & 0xFFFF) as u16)
             }
-            SYSCON_BASE..=SYSCON_END => Ok(0),
+            UART_BASE..=UART_END => {
+                let val = self.uart.read8(addr - UART_BASE) as u16;
+                self.sync_irqs(false);
+                Ok(val)
+            }
+            VIRTIO_BASE..=VIRTIO_END => Ok(self.virtio.read16(addr - VIRTIO_BASE)),
             _ => Err(Trap::LoadAccessFault(addr)),
         }
     }
@@ -216,12 +295,24 @@ impl Bus {
         if addr & 0x3 != 0 {
             return Err(Trap::LoadAddressMisaligned(addr));
         }
+        if let Some(off) = self.clint_offset(addr) {
+            return Ok(self.clint.read32(off));
+        }
+        if self.syscon_offset(addr).is_some() {
+            return Ok(0);
+        }
         match addr {
-            PLIC_BASE..=PLIC_END => Ok(self.plic.read32(addr - PLIC_BASE)),
-            UART_BASE..=UART_END => Ok(self.uart.read8(addr - UART_BASE) as u32),
+            PLIC_BASE..=PLIC_END => {
+                let val = self.plic.read32(addr - PLIC_BASE);
+                self.sync_irqs(false);
+                Ok(val)
+            }
+            UART_BASE..=UART_END => {
+                let val = self.uart.read8(addr - UART_BASE) as u32;
+                self.sync_irqs(false);
+                Ok(val)
+            }
             VIRTIO_BASE..=VIRTIO_END => Ok(self.virtio.read32(addr - VIRTIO_BASE)),
-            CLINT_BASE..=CLINT_END => Ok(self.clint.read32(addr - CLINT_BASE)),
-            SYSCON_BASE..=SYSCON_END => Ok(0),
             _ => Err(Trap::LoadAccessFault(addr)),
         }
     }
@@ -233,16 +324,21 @@ impl Bus {
             self.invalidate_icache_addr(addr, 1);
             return Ok(());
         }
+        if let Some(off) = self.clint_offset(addr) {
+            self.clint.write8(off, val);
+            return Ok(());
+        }
+        if self.syscon_offset(addr).is_some() {
+            return Ok(());
+        }
         match addr {
+            PLIC_BASE..=PLIC_END => Ok(()),
             UART_BASE..=UART_END => {
                 self.uart.write8(addr - UART_BASE, val);
+                self.sync_irqs(false);
                 Ok(())
             }
-            CLINT_BASE..=CLINT_END => {
-                self.clint.write8(addr - CLINT_BASE, val);
-                Ok(())
-            }
-            SYSCON_BASE..=SYSCON_END => Ok(()),
+            VIRTIO_BASE..=VIRTIO_END => Ok(()),
             _ => Err(Trap::StoreAccessFault(addr)),
         }
     }
@@ -260,20 +356,23 @@ impl Bus {
         if addr & 0x1 != 0 {
             return Err(Trap::StoreAddressMisaligned(addr));
         }
+        if let Some(off) = self.clint_offset(addr) {
+            self.clint.write8(off, val as u8);
+            self.clint.write8(off + 1, (val >> 8) as u8);
+            return Ok(());
+        }
+        if let Some(off) = self.syscon_offset(addr) {
+            self.handle_syscon(off, val as u32);
+            return Ok(());
+        }
         match addr {
+            PLIC_BASE..=PLIC_END => Ok(()),
             UART_BASE..=UART_END => {
                 self.uart.write8(addr - UART_BASE, val as u8);
+                self.sync_irqs(false);
                 Ok(())
             }
-            CLINT_BASE..=CLINT_END => {
-                self.clint.write8(addr - CLINT_BASE, val as u8);
-                self.clint.write8(addr - CLINT_BASE + 1, (val >> 8) as u8);
-                Ok(())
-            }
-            SYSCON_BASE..=SYSCON_END => {
-                self.handle_syscon(addr - SYSCON_BASE, val as u32);
-                Ok(())
-            }
+            VIRTIO_BASE..=VIRTIO_END => Ok(()),
             _ => Err(Trap::StoreAccessFault(addr)),
         }
     }
@@ -295,14 +394,23 @@ impl Bus {
         if addr & 0x3 != 0 {
             return Err(Trap::StoreAddressMisaligned(addr));
         }
+        if let Some(off) = self.clint_offset(addr) {
+            self.clint.write32(off, val);
+            return Ok(());
+        }
+        if let Some(off) = self.syscon_offset(addr) {
+            self.handle_syscon(off, val);
+            return Ok(());
+        }
         match addr {
             PLIC_BASE..=PLIC_END => {
                 self.plic.write32(addr - PLIC_BASE, val);
-                self.plic.set_source(1, self.virtio.irq_pending());
+                self.sync_irqs(false);
                 Ok(())
             }
             UART_BASE..=UART_END => {
                 self.uart.write8(addr - UART_BASE, val as u8);
+                self.sync_irqs(false);
                 Ok(())
             }
             VIRTIO_BASE..=VIRTIO_END => {
@@ -311,15 +419,7 @@ impl Bus {
                 if off == 0x050 {
                     self.invalidate_icache_all();
                 }
-                self.plic.set_source(1, self.virtio.irq_pending());
-                Ok(())
-            }
-            CLINT_BASE..=CLINT_END => {
-                self.clint.write32(addr - CLINT_BASE, val);
-                Ok(())
-            }
-            SYSCON_BASE..=SYSCON_END => {
-                self.handle_syscon(addr - SYSCON_BASE, val);
+                self.sync_irqs(false);
                 Ok(())
             }
             _ => Err(Trap::StoreAccessFault(addr)),
@@ -328,8 +428,11 @@ impl Bus {
 
     fn handle_syscon(&mut self, offset: u32, val: u32) {
         if offset == 0 {
-            match val {
-                SYSCON_POWEROFF => self.syscon_action = Some(SysconAction::PowerOff),
+            let code = val & 0xFFFF;
+            match code {
+                SYSCON_POWEROFF | SIFIVE_TEST_FAIL => {
+                    self.syscon_action = Some(SysconAction::PowerOff);
+                }
                 SYSCON_REBOOT => self.syscon_action = Some(SysconAction::Reboot),
                 _ => {}
             }

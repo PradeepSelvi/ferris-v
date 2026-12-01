@@ -1,17 +1,14 @@
 # `rv32ima-rs`
 
-A zero-dependency RISC-V `RV32IMA/IMAC` (`M`/`S`/`U`-mode + `Sv32` MMU) emulator written in Rust, passing the physical and virtual-memory `riscv-tests` suites and booting `nommu` Linux interactively.
+A zero-dependency RISC-V `RV32IMA/IMAC` (`M`/`S`/`U`-mode + `Sv32` MMU) emulator written in Rust, passing the physical and virtual-memory `riscv-tests` suites, booting OpenSBI v1.9, and booting `nommu` Linux interactively.
 
 ## Features
 
-- **ISA & Privilege Support:** `RV32I`, `M` (multiply/divide/remainder), `A` (`LR.W`/`SC.W`/`AMO*.W`), `Zicsr`, `Zifencei`, optional `C` compressed 16-bit instructions (`--ext-c`), Machine/Supervisor/User privilege modes, `medeleg`/`mideleg`, `SRET`/`MRET`/`WFI`/`SFENCE.VMA`, and `Sv32` virtual memory with a 1,024-entry TLB.
-- **Peripherals & Bus:**
-  - `0x8000_0000` — 64 MiB RAM (configurable via `--ram-mb`)
-  - `0x0C00_0000` — PLIC (32 sources, M-mode & S-mode contexts)
-  - `0x1000_0000` — 8250/16550 UART (`LCR.DLAB`, `IIR`, `LSR`, non-blocking `stdin` thread, `Ctrl+A x` host exit chord)
-  - `0x1000_1000` — VirtIO-MMIO v2 block device (`--disk <path>`, wired to PLIC IRQ 1)
-  - `0x1100_0000` — CLINT (`msip`, `mtime`, `mtimecmp`)
-  - `0x1110_0000` — SYSCON (`0x5555` poweroff, `0x7777` reboot)
+- **ISA & Privilege Support:** `RV32I`, `M` (multiply/divide/remainder), `A` (`LR.W`/`SC.W`/`AMO*.W`), `Zicsr`, `Zifencei`, optional `C` compressed 16-bit instructions (`--ext-c`), Machine/Supervisor/User privilege modes, `medeleg`/`mideleg`, `mstatus.TVM`/`TW`/`TSR`, `SRET`/`MRET`/`WFI`/`SFENCE.VMA`, and `Sv32` virtual memory with a 1,024-entry TLB.
+- **Machine Profiles (`--machine mini|virt`):**
+  - `mini` (`mini-rv32ima` layout): `CLINT` at `0x1100_0000`, `SYSCON` at `0x1110_0000`
+  - `virt` (QEMU-virt / OpenSBI layout): `SiFive Test` at `0x0010_0000`, `CLINT` at `0x0200_0000`
+  - Shared peripherals: `RAM` at `0x8000_0000` (64 MiB default), `PLIC` at `0x0C00_0000` (VirtIO IRQ 1, UART IRQ 10), `UART` at `0x1000_0000` (`Ctrl+A x` host exit chord), `VirtIO-blk` at `0x1000_1000` (`--disk <path>`, `--disk-rw`).
 - **Performance & Tooling:**
   - Direct-mapped `DecodedOp` instruction cache (`32768` physical-address-tagged slots) with automatic invalidation on RAM writes, VirtIO DMA, and `FENCE.I`.
   - ELF32 little-endian loader with `tohost` symbol detection (`--tohost`).
@@ -27,6 +24,12 @@ Boot a `nommu` Linux `Image` + `minimal.dtb`:
 
 ```bash
 cargo run --release -- Image minimal.dtb
+```
+
+Boot OpenSBI on the `virt` profile with an S-mode kernel payload:
+
+```bash
+cargo run --release -- fw_jump.bin --machine virt --ext-c --dtb virt.dtb --kernel Image
 ```
 
 Run `riscv-tests` ELF binaries (physical `-p-` and virtual-memory `-v-`):
@@ -47,8 +50,12 @@ cargo run --release -- program.elf --gdb 127.0.0.1:1234
 
 | Flag | Description |
 | :--- | :--- |
+| `--machine <kind>` | Board profile: `mini` (default) or `virt` (OpenSBI/QEMU layout) |
 | `--dtb <path>` | Load a Device Tree Blob near top of RAM (`a0 = 0`, `a1 = dtb_addr`) |
+| `--kernel <path>` | Secondary S-mode kernel `Image` loaded at `--kernel-addr` |
+| `--kernel-addr <hex>` | Load address for `--kernel` (default: `0x80400000`) |
 | `--disk <path>` | Attach raw disk image via VirtIO-blk (`0x1000_1000`) |
+| `--disk-rw` | Persist VirtIO-blk writes back to `--disk` file on exit |
 | `--ram-mb <N>` | RAM size in MiB (default: `64`) |
 | `--tohost` | Watch ELF `tohost` symbol and exit `0` on `1` |
 | `--max-steps <N>` | Stop after executing at most `N` instructions |
