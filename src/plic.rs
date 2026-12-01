@@ -8,6 +8,8 @@ pub struct Plic {
     claimed: u32,
     enable: [u32; 2],
     threshold: [u32; 2],
+    meip_cached: bool,
+    seip_cached: bool,
 }
 
 impl Default for Plic {
@@ -25,7 +27,15 @@ impl Plic {
             claimed: 0,
             enable: [0; 2],
             threshold: [0; 2],
+            meip_cached: false,
+            seip_cached: false,
         }
+    }
+
+    #[inline]
+    fn refresh_cache(&mut self) {
+        self.meip_cached = self.best_irq(0) != 0;
+        self.seip_cached = self.best_irq(1) != 0;
     }
 
     /// Sets or clears a level-triggered interrupt source (`id` in `1..=31`).
@@ -35,23 +45,28 @@ impl Plic {
             return;
         }
         let bit = 1u32 << id;
+        let old = (self.pending & bit) != 0;
         if asserted && (self.claimed & bit) == 0 {
-            self.pending |= bit;
-        } else if !asserted {
+            if !old {
+                self.pending |= bit;
+                self.refresh_cache();
+            }
+        } else if !asserted && old {
             self.pending &= !bit;
+            self.refresh_cache();
         }
     }
 
     /// Returns `true` if context 0 (M-mode) has an active pending external interrupt.
-    #[inline]
+    #[inline(always)]
     pub fn meip(&self) -> bool {
-        self.best_irq(0) != 0
+        self.meip_cached
     }
 
     /// Returns `true` if context 1 (S-mode) has an active pending external interrupt.
-    #[inline]
+    #[inline(always)]
     pub fn seip(&self) -> bool {
-        self.best_irq(1) != 0
+        self.seip_cached
     }
 
     fn best_irq(&self, ctx: usize) -> u32 {
@@ -101,8 +116,9 @@ impl Plic {
             0x20_0004 => self.complete(val),
             0x20_1000 => self.threshold[1] = val & 0x7,
             0x20_1004 => self.complete(val),
-            _ => {}
+            _ => return,
         }
+        self.refresh_cache();
     }
 
     fn claim(&mut self, ctx: usize) -> u32 {
@@ -111,6 +127,7 @@ impl Plic {
             let bit = 1u32 << id;
             self.pending &= !bit;
             self.claimed |= bit;
+            self.refresh_cache();
         }
         id
     }

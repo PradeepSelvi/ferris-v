@@ -9,6 +9,7 @@ const PTE_R: u32 = 1 << 1;
 const PTE_W: u32 = 1 << 2;
 const PTE_X: u32 = 1 << 3;
 const PTE_U: u32 = 1 << 4;
+const PTE_G: u32 = 1 << 5;
 const PTE_A: u32 = 1 << 6;
 const PTE_D: u32 = 1 << 7;
 
@@ -60,11 +61,46 @@ impl Mmu {
         }
     }
 
-    /// Flushes all TLB entries (`SFENCE.VMA` or `satp` switch).
+    /// Flushes all TLB entries (`SFENCE.VMA x0, x0` or `satp` mode change).
     #[inline]
     pub fn flush_all(&mut self) {
         for entry in &mut self.tlb {
             entry.valid = false;
+        }
+    }
+
+    /// Selectively flushes TLB entries matching `vaddr` and/or `asid` for `SFENCE.VMA rs1, rs2`.
+    #[inline]
+    pub fn flush_sfence(&mut self, vaddr: Option<u32>, asid: Option<u16>) {
+        match (vaddr, asid) {
+            (None, None) => self.flush_all(),
+            (Some(va), None) => {
+                let vpn = va >> 12;
+                for entry in &mut self.tlb {
+                    if entry.valid && entry.vpn == vpn {
+                        entry.valid = false;
+                    }
+                }
+            }
+            (None, Some(a)) => {
+                for entry in &mut self.tlb {
+                    if entry.valid && entry.asid == a && (entry.pte_flags as u32 & PTE_G) == 0 {
+                        entry.valid = false;
+                    }
+                }
+            }
+            (Some(va), Some(a)) => {
+                let vpn = va >> 12;
+                for entry in &mut self.tlb {
+                    if entry.valid
+                        && entry.vpn == vpn
+                        && entry.asid == a
+                        && (entry.pte_flags as u32 & PTE_G) == 0
+                    {
+                        entry.valid = false;
+                    }
+                }
+            }
         }
     }
 
@@ -104,7 +140,7 @@ impl Mmu {
         let cached = self.tlb[idx];
         if cached.valid
             && cached.vpn == vpn
-            && cached.asid == asid
+            && (cached.asid == asid || (cached.pte_flags as u32 & PTE_G) != 0)
             && check_perm(cached.pte_flags as u32, access, eff_priv, mstatus)
             && (access != AccessType::Store || (cached.pte_flags as u32 & PTE_D) != 0)
         {
@@ -122,43 +158,10 @@ impl Mmu {
             AccessType::Store => Trap::StoreAccessFault(va),
         };
 
-        // Level 1 lookup
-        let root_ppn = satp & 0x3F_FFFF;
-        let vpn1 = (va >> 22) & 0x3FF;
-        let pte1_pa = match root_ppn
-            .checked_shl(12)
-            .and_then(|b| b.checked_add(vpn1 * 4))
-        {
-            Some(pa) => pa,
-            None => return Err(access_fault()),
-        };
-        let pte1 = read_ram_u32(ram, pte1_pa).ok_or_else(access_fault)?;
-        if (pte1 & PTE_V) == 0 || ((pte1 & PTE_R) == 0 && (pte1 & PTE_W) != 0) {
-            return Err(page_fault());
-        }
-
-        let (pte_pa, mut pte, is_superpage) = if (pte1 & (PTE_R | PTE_W | PTE_X)) != 0 {
-            // 4 MiB superpage: PPN[0] (bits 19:10) must be zero.
-            if ((pte1 >> 10) & 0x3FF) != 0 {
-                return Err(page_fault());
-            }
-            (pte1_pa, pte1, true)
-        } else {
-            // Level 0 lookup
-            let l0_ppn = (pte1 >> 10) & 0x3F_FFFF;
-            let vpn0 = (va >> 12) & 0x3FF;
-            let pte0_pa = match l0_ppn.checked_shl(12).and_then(|b| b.checked_add(vpn0 * 4)) {
-                Some(pa) => pa,
-                None => return Err(access_fault()),
-            };
-            let pte0 = read_ram_u32(ram, pte0_pa).ok_or_else(access_fault)?;
-            if (pte0 & PTE_V) == 0
-                || ((pte0 & PTE_R) == 0 && (pte0 & PTE_W) != 0)
-                || (pte0 & (PTE_R | PTE_W | PTE_X)) == 0
-            {
-                return Err(page_fault());
-            }
-            (pte0_pa, pte0, false)
+        let (pte_pa, mut pte, is_superpage) = match walk_pte(va, satp, ram) {
+            Ok(res) => res,
+            Err(true) => return Err(access_fault()),
+            Err(false) => return Err(page_fault()),
         };
 
         if !check_perm(pte, access, eff_priv, mstatus) {
@@ -183,11 +186,7 @@ impl Mmu {
             return Err(access_fault());
         }
 
-        let ppn_base = if is_superpage {
-            ((pte >> 20) << 22) | (((va >> 12) & 0x3FF) << 12)
-        } else {
-            (pte >> 10) << 12
-        };
+        let ppn_base = leaf_ppn_base(va, pte, is_superpage);
 
         self.tlb[idx] = TlbEntry {
             vpn,
@@ -198,6 +197,64 @@ impl Mmu {
         };
 
         Ok(ppn_base | (va & 0xFFF))
+    }
+
+    /// Non-mutating Sv32 translation for debugger inspection (`gdb.rs`).
+    pub fn peek_translate(&self, va: u32, priv_mode: u8, satp: u32, ram: &[u8]) -> Option<u32> {
+        if (satp >> 31) == 0 || priv_mode >= 3 {
+            return Some(va);
+        }
+        let (_, pte, is_superpage) = walk_pte(va, satp, ram).ok()?;
+        if (pte >> 30) != 0 {
+            return None;
+        }
+        Some(leaf_ppn_base(va, pte, is_superpage) | (va & 0xFFF))
+    }
+}
+
+#[inline]
+fn leaf_ppn_base(va: u32, pte: u32, is_superpage: bool) -> u32 {
+    if is_superpage {
+        ((pte >> 20) << 22) | (((va >> 12) & 0x3FF) << 12)
+    } else {
+        (pte >> 10) << 12
+    }
+}
+
+/// Walks the Sv32 L1/L0 page table for `va`. Returns `Err(true)` for access fault, `Err(false)` for page fault.
+fn walk_pte(va: u32, satp: u32, ram: &[u8]) -> Result<(u32, u32, bool), bool> {
+    let root_ppn = satp & 0x3F_FFFF;
+    let vpn1 = (va >> 22) & 0x3FF;
+    let pte1_pa = root_ppn
+        .checked_shl(12)
+        .and_then(|b| b.checked_add(vpn1 * 4))
+        .ok_or(true)?;
+    let pte1 = read_ram_u32(ram, pte1_pa).ok_or(true)?;
+    if (pte1 & PTE_V) == 0 || ((pte1 & PTE_R) == 0 && (pte1 & PTE_W) != 0) {
+        return Err(false);
+    }
+
+    if (pte1 & (PTE_R | PTE_W | PTE_X)) != 0 {
+        // 4 MiB superpage: PPN[0] (bits 19:10) must be zero.
+        if ((pte1 >> 10) & 0x3FF) != 0 {
+            return Err(false);
+        }
+        Ok((pte1_pa, pte1, true))
+    } else {
+        let l0_ppn = (pte1 >> 10) & 0x3F_FFFF;
+        let vpn0 = (va >> 12) & 0x3FF;
+        let pte0_pa = l0_ppn
+            .checked_shl(12)
+            .and_then(|b| b.checked_add(vpn0 * 4))
+            .ok_or(true)?;
+        let pte0 = read_ram_u32(ram, pte0_pa).ok_or(true)?;
+        if (pte0 & PTE_V) == 0
+            || ((pte0 & PTE_R) == 0 && (pte0 & PTE_W) != 0)
+            || (pte0 & (PTE_R | PTE_W | PTE_X)) == 0
+        {
+            return Err(false);
+        }
+        Ok((pte0_pa, pte0, false))
     }
 }
 

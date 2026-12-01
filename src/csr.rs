@@ -125,6 +125,8 @@ pub struct CsrFile {
     pub mcause: u32,
     pub mtval: u32,
     pub mip: u32,
+    pub hw_mip: u32,
+    pub sw_mip: u32,
 
     pub stvec: u32,
     pub scounteren: u32,
@@ -160,6 +162,8 @@ impl CsrFile {
             mcause: 0,
             mtval: 0,
             mip: 0,
+            hw_mip: 0,
+            sw_mip: 0,
             stvec: 0,
             scounteren: 0,
             sscratch: 0,
@@ -218,13 +222,43 @@ impl CsrFile {
         }
     }
 
-    /// Writes a CSR by 12-bit address, returning `Err(CsrWriteError)` for unimplemented or read-only CSRs.
+    /// Reads `csr`, applies write/set/clear semantics, and updates `self`.
+    /// For `MIP`/`SIP`, bit set/clear only modifies the bits named in `set_mask`/`clear_mask`
+    /// so external `hw_mip` lines (e.g. PLIC `SEIP`) are never latched into `sw_mip`.
     pub fn write(&mut self, csr: u32, val: u32) -> Result<(), CsrWriteError> {
+        self.write_masked(csr, val, u32::MAX)
+    }
+
+    /// Performs a masked CSR update (`new_sw = (old_sw & !write_mask) | (val & write_mask)`).
+    pub fn write_masked(
+        &mut self,
+        csr: u32,
+        val: u32,
+        write_mask: u32,
+    ) -> Result<(), CsrWriteError> {
         // RISC-V spec: CSR[11:10] == 2'b11 encodes read-only CSRs.
         if (csr & 0xC00) == 0xC00 {
             return Err(CsrWriteError);
         }
 
+        match csr {
+            addr::SIP => {
+                let mask = self.mideleg & MIP_SSIP & write_mask;
+                self.sw_mip = (self.sw_mip & !mask) | (val & mask);
+                self.mip = self.hw_mip | self.sw_mip;
+                Ok(())
+            }
+            addr::MIP => {
+                let mask = MIP_SW_WRITABLE & write_mask;
+                self.sw_mip = (self.sw_mip & !mask) | (val & mask);
+                self.mip = self.hw_mip | self.sw_mip;
+                Ok(())
+            }
+            _ => self.write_unmasked(csr, val),
+        }
+    }
+
+    fn write_unmasked(&mut self, csr: u32, val: u32) -> Result<(), CsrWriteError> {
         match csr {
             addr::SSTATUS => {
                 self.mstatus = (self.mstatus & !SSTATUS_MASK) | (val & SSTATUS_MASK);
@@ -259,11 +293,6 @@ impl CsrFile {
             }
             addr::STVAL => {
                 self.stval = val;
-                Ok(())
-            }
-            addr::SIP => {
-                let mask = self.mideleg & MIP_SSIP;
-                self.mip = (self.mip & !mask) | (val & mask);
                 Ok(())
             }
             addr::SATP => {
@@ -322,10 +351,6 @@ impl CsrFile {
             }
             addr::MTVAL => {
                 self.mtval = val;
-                Ok(())
-            }
-            addr::MIP => {
-                self.mip = (self.mip & !MIP_SW_WRITABLE) | (val & MIP_SW_WRITABLE);
                 Ok(())
             }
             addr::MCYCLE | addr::MINSTRET | addr::MCYCLEH | addr::MINSTRETH => Ok(()),

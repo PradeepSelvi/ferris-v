@@ -8,12 +8,13 @@ use rv32ima_rs::bus::{
     Bus, MachineKind, CLINT_BASE, PLIC_BASE, RAM_BASE, SIFIVE_TEST_BASE, SYSCON_BASE,
     SYSCON_POWEROFF, SYSCON_REBOOT, UART_BASE, VIRTIO_BASE, VIRT_CLINT_BASE,
 };
-use rv32ima_rs::cpu::{Cpu, PRIV_SUPERVISOR};
-use rv32ima_rs::csr::{addr as csr_addr, MSTATUS_TSR, MSTATUS_TVM, MSTATUS_TW};
+use rv32ima_rs::cpu::{Cpu, PRIV_SUPERVISOR, PRIV_USER};
+use rv32ima_rs::csr::{addr as csr_addr, MIP_SEIP, MSTATUS_TSR, MSTATUS_TVM, MSTATUS_TW};
 use rv32ima_rs::decode;
 use rv32ima_rs::disasm;
 use rv32ima_rs::elf;
 use rv32ima_rs::gdb;
+use rv32ima_rs::mmu::{AccessType, Mmu};
 use rv32ima_rs::rvc;
 use rv32ima_rs::uart::Uart8250;
 use rv32ima_rs::virtio::VirtioBlk;
@@ -764,6 +765,7 @@ fn plic_and_virtio_blk_read_write_roundtrip() {
     bus.write32(VIRTIO_BASE + 0x050, 0).unwrap(); // QueueNotify
 
     assert_eq!(bus.read8(status).unwrap(), 0); // VIRTIO_BLK_S_OK
+    assert!(!bus.virtio.dirty); // Read must not mark disk dirty
     assert_eq!(bus.read32(buf).unwrap(), u32::from_le_bytes(*b"BOOT"));
     assert_eq!(bus.read16(used + 2).unwrap(), 1);
     assert!(bus.plic.seip());
@@ -781,6 +783,7 @@ fn plic_and_virtio_blk_read_write_roundtrip() {
     bus.write16(avail + 2, 2).unwrap();
     bus.write32(VIRTIO_BASE + 0x050, 0).unwrap();
     assert_eq!(bus.read8(status).unwrap(), 0);
+    assert!(bus.virtio.dirty);
     assert_eq!(
         &bus.virtio.disk_bytes()[1024..1028],
         &0xCAFE_BABEu32.to_le_bytes()
@@ -955,4 +958,272 @@ fn virt_machine_uart_plic_irq_and_virtio_subword_and_tvm_tw_tsr() {
         .unwrap(); // SRET
     cpu_tsr.step();
     assert_eq!(cpu_tsr.csr.mcause, 2);
+}
+
+#[test]
+fn virtio_flush_and_mip_seip_or_and_counteren_traps() {
+    // 1. VirtIO-blk advertises VIRTIO_BLK_F_FLUSH (bit 9) and handles VIRTIO_BLK_T_FLUSH (4)
+    let mut bus = Bus::with_ram_size(1024 * 1024, Uart8250::new_headless(None, None));
+    bus.virtio = VirtioBlk::with_disk(vec![0u8; 4096]);
+    bus.write32(VIRTIO_BASE + 0x014, 0).unwrap();
+    assert_ne!(bus.read32(VIRTIO_BASE + 0x010).unwrap() & (1 << 9), 0);
+
+    let desc = RAM_BASE + 0x1000;
+    let avail = RAM_BASE + 0x2000;
+    let used = RAM_BASE + 0x3000;
+    let hdr = RAM_BASE + 0x4000;
+    let status = RAM_BASE + 0x6000;
+    bus.write32(VIRTIO_BASE + 0x030, 0).unwrap();
+    bus.write32(VIRTIO_BASE + 0x038, 4).unwrap();
+    bus.write32(VIRTIO_BASE + 0x080, desc).unwrap();
+    bus.write32(VIRTIO_BASE + 0x090, avail).unwrap();
+    bus.write32(VIRTIO_BASE + 0x0A0, used).unwrap();
+    bus.write32(VIRTIO_BASE + 0x044, 1).unwrap();
+    bus.write32(hdr, 4).unwrap(); // VIRTIO_BLK_T_FLUSH
+    bus.write32(desc, hdr).unwrap();
+    bus.write32(desc + 8, 16).unwrap();
+    bus.write16(desc + 12, 1).unwrap(); // NEXT=1
+    bus.write16(desc + 14, 1).unwrap();
+    bus.write32(desc + 16, status).unwrap();
+    bus.write32(desc + 24, 1).unwrap();
+    bus.write16(desc + 28, 2).unwrap(); // WRITE=2
+    bus.write16(avail + 4, 0).unwrap();
+    bus.write16(avail + 2, 1).unwrap();
+    bus.write8(status, 0xFF).unwrap();
+    bus.write32(VIRTIO_BASE + 0x050, 0).unwrap();
+    assert_eq!(bus.read8(status).unwrap(), 0);
+    assert!(!bus.virtio.dirty);
+
+    // 2. M-mode software MIP_SEIP survives check_pending_interrupt even when PLIC seip=false
+    let prog = [enc_i(0, 0, 0, 0, 0x13); 4]; // NOPs
+    let (mut cpu, _) = make_cpu(&prog);
+    cpu.csr.write(csr_addr::MIP, MIP_SEIP).unwrap();
+    cpu.step();
+    assert_ne!(cpu.csr.mip & MIP_SEIP, 0);
+    cpu.csr.write(csr_addr::MIP, 0).unwrap();
+    cpu.step();
+    assert_eq!(cpu.csr.mip & MIP_SEIP, 0);
+
+    // 3. MCOUNTEREN / SCOUNTEREN gating for TIME/CYCLE/INSTRET
+    let mut cpu_cnt = Cpu::new(Bus::with_ram_size(4096, Uart8250::new_headless(None, None)));
+    cpu_cnt.priv_mode = PRIV_SUPERVISOR;
+    cpu_cnt
+        .bus
+        .load_bytes(
+            RAM_BASE,
+            &enc_csr(csr_addr::TIME, 0, 2, 10).to_le_bytes(), // CSRRS x10, time, x0
+        )
+        .unwrap();
+    cpu_cnt.step();
+    assert_eq!(cpu_cnt.csr.mcause, 2); // Trap when mcounteren.TM == 0
+
+    cpu_cnt.pc = RAM_BASE;
+    cpu_cnt.csr.mcause = 0;
+    cpu_cnt.priv_mode = PRIV_SUPERVISOR;
+    cpu_cnt.csr.mcounteren = 0x7;
+    cpu_cnt.bus.clint.mtime = 42;
+    cpu_cnt.step();
+    assert_eq!(cpu_cnt.csr.mcause, 0);
+    assert_eq!(cpu_cnt.reg(10), 42);
+
+    cpu_cnt.pc = RAM_BASE;
+    cpu_cnt.priv_mode = PRIV_USER;
+    cpu_cnt.csr.scounteren = 0; // Blocked in U-mode
+    cpu_cnt.step();
+    assert_eq!(cpu_cnt.csr.mcause, 2);
+}
+
+#[test]
+fn sv32_global_pte_sfence_cross_page_rvc_and_gdb_virt_mem() {
+    // Verify PTE_G survives across ASIDs, targeted SFENCE.VMA works, cross-page 32-bit RVC fetch
+    // isn't stale after remap, and GDB `m`/`M` packets resolve Sv32 virtual addresses.
+    let mut bus = Bus::with_ram_size(64 * 1024, Uart8250::new_headless(None, None));
+    let l1_asid1 = RAM_BASE + 0x8000;
+    let l1_asid2 = RAM_BASE + 0x9000;
+    let l0_code = RAM_BASE + 0xA000;
+    let page_p0 = RAM_BASE + 0x2000;
+    let page_p1_a = RAM_BASE + 0x3000;
+    let page_p1_b = RAM_BASE + 0x4000;
+    let page_shared = RAM_BASE + 0x5000;
+    let page_priv1 = RAM_BASE + 0x6000;
+    let page_priv2 = RAM_BASE + 0x7000;
+
+    let make_pte = |pa: u32, flags: u32| -> u32 { ((pa >> 12) << 10) | flags };
+    // Map VA 0x0000_0000 .. 0x0000_1FFF via L0 at l0_code:
+    // page 0 (0x0000) -> page_p0, page 1 (0x1000) -> page_p1_a
+    // page 2 (0x2000) -> global shared (PTE_G = 1<<5), page 3 (0x3000) -> private per-ASID
+    let pte_rwx_ad = 0xCF; // V|R|W|X|A|D
+    let pte_global = 0xEF; // V|R|W|X|G|A|D
+    bus.write32(l0_code, make_pte(page_p0, pte_rwx_ad)).unwrap();
+    bus.write32(l0_code + 4, make_pte(page_p1_a, pte_rwx_ad))
+        .unwrap();
+    bus.write32(l0_code + 8, make_pte(page_shared, pte_global))
+        .unwrap();
+    bus.write32(l0_code + 12, make_pte(page_priv1, pte_rwx_ad))
+        .unwrap();
+    bus.write32(l1_asid1, make_pte(l0_code, 0x01)).unwrap();
+
+    // ASID 2 uses same global page 2 + different L0 for private page 3
+    let l0_asid2 = RAM_BASE + 0xB000;
+    bus.write32(l0_asid2 + 8, make_pte(page_shared, pte_global))
+        .unwrap();
+    bus.write32(l0_asid2 + 12, make_pte(page_priv2, pte_rwx_ad))
+        .unwrap();
+    bus.write32(l1_asid2, make_pte(l0_asid2, 0x01)).unwrap();
+
+    bus.write32(page_priv1, 0x1111_1111).unwrap();
+    bus.write32(page_priv2, 0x2222_2222).unwrap();
+    bus.write32(page_shared, 0x5555_5555).unwrap();
+
+    let satp1 = (1u32 << 31) | (1u32 << 22) | (l1_asid1 >> 12);
+    let satp2 = (1u32 << 31) | (2u32 << 22) | (l1_asid2 >> 12);
+    let mut mmu = Mmu::new();
+    let pa1 = mmu
+        .translate(
+            0x3000,
+            AccessType::Load,
+            PRIV_SUPERVISOR,
+            0,
+            satp1,
+            &mut bus.ram,
+        )
+        .unwrap();
+    assert_eq!(pa1, page_priv1);
+    let pa_g1 = mmu
+        .translate(
+            0x2000,
+            AccessType::Load,
+            PRIV_SUPERVISOR,
+            0,
+            satp1,
+            &mut bus.ram,
+        )
+        .unwrap();
+    assert_eq!(pa_g1, page_shared);
+    // Switching ASID 1 -> 2 resolves ASID 2 private page while keeping global hit intact
+    let pa2 = mmu
+        .translate(
+            0x3000,
+            AccessType::Load,
+            PRIV_SUPERVISOR,
+            0,
+            satp2,
+            &mut bus.ram,
+        )
+        .unwrap();
+    assert_eq!(pa2, page_priv2);
+    // SFENCE.VMA vaddr=0x3000, asid=1 leaves global 0x2000 & ASID 2 intact
+    mmu.flush_sfence(Some(0x3000), Some(1));
+    assert_eq!(
+        mmu.peek_translate(0x2000, PRIV_SUPERVISOR, satp2, &bus.ram),
+        Some(page_shared)
+    );
+
+    // Cross-page 32-bit RVC fetch at VA 0x0FFE (spanning page_p0+0xFFE and page_p1_{a,b}+0x000):
+    // First pass: ADDI x10, x0, 11 at 0x0FFE, then remaps page 1 to page_p1_b (ADDI x10, x0, 77),
+    // executes SFENCE.VMA x0, x0 -> must NOT execute stale cached ADDI 11!
+    let insn_a = enc_i(11, 0, 0, 10, 0x13);
+    let insn_b = enc_i(77, 0, 0, 10, 0x13);
+    // Lower halfword identical (both ADDI rd=10 rs1=0), upper halfword differs!
+    assert_eq!(insn_a & 0xFFFF, insn_b & 0xFFFF);
+    bus.write16(page_p0 + 0xFFE, (insn_a & 0xFFFF) as u16)
+        .unwrap();
+    bus.write16(page_p1_a, (insn_a >> 16) as u16).unwrap();
+    bus.write16(page_p1_b, (insn_b >> 16) as u16).unwrap();
+
+    let mut cpu = Cpu::new(bus);
+    cpu.set_enable_c(true);
+    cpu.priv_mode = PRIV_SUPERVISOR;
+    cpu.csr.satp = satp1;
+    cpu.pc = 0x0FFE;
+    cpu.step();
+    assert_eq!(cpu.reg(10), 11);
+
+    // Remap VA 0x1000 -> page_p1_b and flush TLB
+    cpu.bus
+        .write32(l0_code + 4, make_pte(page_p1_b, pte_rwx_ad))
+        .unwrap();
+    cpu.mmu.flush_all();
+    cpu.pc = 0x0FFE;
+    cpu.step();
+    assert_eq!(cpu.reg(10), 77);
+
+    // GDB RSP virtual read/write (`m` / `M`) through Sv32 (`0x2004` -> `page_shared + 4`)
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        gdb::serve_stream(&mut cpu, stream)
+    });
+    let mut cli = TcpStream::connect(addr).unwrap();
+    let send_pkt = |s: &mut TcpStream, body: &str| {
+        let csum: u8 = body.bytes().fold(0u8, |a, b| a.wrapping_add(b));
+        let pkt = format!("${body}#{csum:02x}");
+        s.write_all(pkt.as_bytes()).unwrap();
+    };
+    let recv_pkt = |s: &mut TcpStream| -> String {
+        let mut b = [0u8; 1];
+        let mut out = String::new();
+        while s.read(&mut b).unwrap() == 1 {
+            if b[0] == b'$' {
+                out.clear();
+                while s.read(&mut b).unwrap() == 1 && b[0] != b'#' {
+                    out.push(b[0] as char);
+                }
+                let mut cs = [0u8; 2];
+                s.read_exact(&mut cs).unwrap();
+                return out;
+            }
+        }
+        out
+    };
+    send_pkt(&mut cli, "M2004,4:78563412");
+    assert_eq!(recv_pkt(&mut cli), "OK");
+    send_pkt(&mut cli, "m2004,4");
+    assert_eq!(recv_pkt(&mut cli), "78563412");
+    send_pkt(&mut cli, "k");
+    drop(cli);
+    srv.join().unwrap().unwrap();
+}
+
+#[test]
+fn mip_csrrc_does_not_latch_hw_seip_and_uart_thre_ack() {
+    // 1. Verify NS16550A THRE interrupt fires on IER bit 1 enable and clears on IIR read
+    let mut bus = Bus::with_ram_size(4096, Uart8250::new_headless(None, None));
+    bus.machine = MachineKind::Virt;
+    bus.write32(PLIC_BASE + 10 * 4, 1).unwrap();
+    bus.write32(PLIC_BASE + 0x2080, 1 << 10).unwrap();
+    bus.write32(PLIC_BASE + 0x20_1000, 0).unwrap();
+    assert!(!bus.uart.irq_pending());
+    bus.write8(UART_BASE + 1, 0x02).unwrap(); // Enable THRI (0 -> 1 edge)
+    assert!(bus.uart.irq_pending());
+    assert!(bus.plic.seip());
+    assert_eq!(bus.read8(UART_BASE + 2).unwrap(), 0x02); // Reading IIR clears THRE pending
+    assert!(!bus.uart.irq_pending());
+    assert!(!bus.plic.seip());
+    // Writing THR while THRI enabled re-arms THRE
+    bus.write8(UART_BASE, b'X').unwrap();
+    assert!(bus.uart.irq_pending());
+    assert_eq!(bus.read8(UART_BASE + 2).unwrap(), 0x02);
+    assert!(!bus.uart.irq_pending());
+
+    // 2. Verify CSRRC/CSRRS on MIP while PLIC SEIP is asserted does NOT copy SEIP into sw_mip
+    let mut cpu = Cpu::new(bus);
+    cpu.bus.write8(UART_BASE, b'Y').unwrap(); // Re-arm PLIC SEIP
+    assert!(cpu.bus.plic.seip());
+    let prog = [
+        enc_i(0x20, 0, 0, 1, 0x13),       // ADDI x1, x0, 0x20 (MIP_STIP)
+        enc_csr(csr_addr::MIP, 1, 3, 10), // CSRRC x10, mip, x1
+        enc_csr(csr_addr::MIP, 0, 2, 11), // CSRRS x11, mip, x0
+    ];
+    for (i, w) in prog.iter().enumerate() {
+        cpu.bus.write32(RAM_BASE + (i as u32) * 4, *w).unwrap();
+    }
+    cpu.step();
+    cpu.step();
+    assert_ne!(cpu.reg(10) & MIP_SEIP, 0); // Observed hw PLIC SEIP during CSRRC read
+    assert_eq!(cpu.csr.sw_mip & MIP_SEIP, 0); // Must NOT be latched into sw_mip
+    assert_eq!(cpu.bus.read8(UART_BASE + 2).unwrap(), 0x02);
+    cpu.step();
+    assert_eq!(cpu.reg(11) & MIP_SEIP, 0);
 }

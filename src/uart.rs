@@ -13,6 +13,7 @@ pub struct Uart8250 {
     tx_sink: Option<Arc<Mutex<Vec<u8>>>>,
     host_exit: Arc<AtomicBool>,
     ier: u8,
+    thre_ipending: bool,
     lcr: u8,
     mcr: u8,
     scr: u8,
@@ -82,6 +83,7 @@ impl Uart8250 {
             tx_sink,
             host_exit,
             ier: 0,
+            thre_ipending: false,
             lcr: 0,
             mcr: 0,
             scr: 0,
@@ -99,7 +101,8 @@ impl Uart8250 {
     /// Returns `true` when an enabled UART interrupt source (RX data ready or TX empty) is active.
     #[inline]
     pub fn irq_pending(&self) -> bool {
-        ((self.ier & 0x01) != 0 && self.pending.is_some()) || ((self.ier & 0x02) != 0)
+        ((self.ier & 0x01) != 0 && self.pending.is_some())
+            || ((self.ier & 0x02) != 0 && self.thre_ipending)
     }
 
     /// Polls the background receiver channel if no byte is currently buffered.
@@ -133,12 +136,13 @@ impl Uart8250 {
                 }
             }
             0x02 => {
-                // IIR: report Received Data Available (0x04) when RX has data so
-                // irq=0 polled 8250 drivers enter serial8250_rx_chars.
+                // IIR: prioritize Received Data Available (0x04), then THRE (0x02).
+                // Reading IIR when reporting THRE acknowledges and clears thre_ipending.
                 self.poll_rx();
                 if self.pending.is_some() {
                     0x04
-                } else if (self.ier & 0x02) != 0 {
+                } else if (self.ier & 0x02) != 0 && self.thre_ipending {
+                    self.thre_ipending = false;
                     0x02
                 } else {
                     0x01
@@ -164,20 +168,29 @@ impl Uart8250 {
             0x00 => {
                 if dlab {
                     self.dll = val;
-                } else if let Some(sink) = &self.tx_sink {
-                    if let Ok(mut buf) = sink.lock() {
-                        buf.push(val);
-                    }
                 } else {
-                    let mut out = io::stdout();
-                    let _ = out.write_all(&[val]);
-                    let _ = out.flush();
+                    if let Some(sink) = &self.tx_sink {
+                        if let Ok(mut buf) = sink.lock() {
+                            buf.push(val);
+                        }
+                    } else {
+                        let mut out = io::stdout();
+                        let _ = out.write_all(&[val]);
+                        let _ = out.flush();
+                    }
+                    // Byte transmitted immediately; raise THRE interrupt if THRI is enabled.
+                    self.thre_ipending = (self.ier & 0x02) != 0;
                 }
             }
             0x01 => {
                 if dlab {
                     self.dlm = val;
                 } else {
+                    if (val & 0x02) != 0 && (self.ier & 0x02) == 0 {
+                        self.thre_ipending = true;
+                    } else if (val & 0x02) == 0 {
+                        self.thre_ipending = false;
+                    }
                     self.ier = val;
                 }
             }
