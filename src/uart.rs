@@ -90,7 +90,18 @@ impl Uart8250 {
                     self.ier
                 }
             }
-            0x02 => 0x01, // IIR: bit 0 = 1 means no interrupt pending
+            0x02 => {
+                // IIR: report Received Data Available (0x04) when RX has data so
+                // irq=0 polled 8250 drivers enter serial8250_rx_chars.
+                self.poll_rx();
+                if self.pending.is_some() {
+                    0x04
+                } else if (self.ier & 0x02) != 0 {
+                    0x02
+                } else {
+                    0x01
+                }
+            }
             0x03 => self.lcr,
             0x04 => self.mcr,
             0x05 => {

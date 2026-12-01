@@ -5,11 +5,12 @@ use std::fs;
 use std::io::{self, IsTerminal};
 use std::process::ExitCode;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rv32ima_rs::bus::{Bus, RAM_BASE, RAM_SIZE};
 use rv32ima_rs::cpu::Cpu;
 use rv32ima_rs::elf;
+use rv32ima_rs::gdb;
 use rv32ima_rs::uart::Uart8250;
 
 struct Config {
@@ -19,6 +20,12 @@ struct Config {
     use_tohost: bool,
     max_steps: Option<u64>,
     no_raw: bool,
+    strict_align: bool,
+    no_cache: bool,
+    enable_c: bool,
+    trace: bool,
+    stats: bool,
+    gdb_addr: Option<String>,
 }
 
 fn print_usage(bin: &str) {
@@ -30,6 +37,12 @@ fn print_usage(bin: &str) {
          \x20 --ram-mb <N>        RAM size in MiB (default: 64)\n\
          \x20 --tohost            Enable HTIF tohost termination for riscv-tests ELFs\n\
          \x20 --max-steps <N>     Stop after executing at most N instructions\n\
+         \x20 --strict-align      Trap on unaligned RAM loads/stores\n\
+         \x20 --no-cache          Disable decoded instruction cache\n\
+         \x20 --ext-c             Enable RV32C 16-bit compressed instructions (RV32IMAC)\n\
+         \x20 --trace             Print disassembled instruction trace to stderr\n\
+         \x20 --stats             Print instruction count and MIPS summary on exit\n\
+         \x20 --gdb <host:port>   Wait for GDB RSP client before running\n\
          \x20 --no-raw            Disable raw terminal mode on interactive stdin\n\
          \x20 -h, --help          Show this help message"
     );
@@ -45,6 +58,12 @@ fn parse_args() -> Result<Config, i32> {
     let mut use_tohost = false;
     let mut max_steps = None;
     let mut no_raw = false;
+    let mut strict_align = false;
+    let mut no_cache = false;
+    let mut enable_c = false;
+    let mut trace = false;
+    let mut stats = false;
+    let mut gdb_addr: Option<String> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -95,6 +114,34 @@ fn parse_args() -> Result<Config, i32> {
             "--no-raw" => {
                 no_raw = true;
             }
+            "--strict-align" => {
+                strict_align = true;
+            }
+            "--no-cache" => {
+                no_cache = true;
+            }
+            "--ext-c" => {
+                enable_c = true;
+            }
+            "--trace" => {
+                trace = true;
+            }
+            "--stats" => {
+                stats = true;
+            }
+            "--gdb" => {
+                i += 1;
+                let addr = args.get(i).ok_or_else(|| {
+                    eprintln!("Error: --gdb requires <host:port> or <port>");
+                    1
+                })?;
+                let normalized = if addr.contains(':') {
+                    addr.clone()
+                } else {
+                    format!("127.0.0.1:{addr}")
+                };
+                gdb_addr = Some(normalized);
+            }
             arg if arg.starts_with('-') => {
                 eprintln!("Error: unknown option '{arg}'");
                 print_usage(bin);
@@ -127,12 +174,22 @@ fn parse_args() -> Result<Config, i32> {
         use_tohost,
         max_steps,
         no_raw,
+        strict_align,
+        no_cache,
+        enable_c,
+        trace,
+        stats,
+        gdb_addr,
     })
 }
 
 fn load_machine(cfg: &Config, image_bytes: &[u8], dtb_bytes: Option<&[u8]>) -> Result<Cpu, String> {
-    let bus = Bus::with_ram_size(cfg.ram_size, Uart8250::new());
+    let mut bus = Bus::with_ram_size(cfg.ram_size, Uart8250::new());
+    bus.strict_align = cfg.strict_align;
     let mut cpu = Cpu::new(bus);
+    cpu.cache_enabled = !cfg.no_cache;
+    cpu.set_enable_c(cfg.enable_c);
+    cpu.trace = cfg.trace;
 
     if elf::is_elf(image_bytes) {
         let info = elf::load_elf(&mut cpu.bus, image_bytes)?;
@@ -272,7 +329,8 @@ fn main() -> ExitCode {
         None => None,
     };
 
-    let _raw_guard = RawTerminalGuard::enter(cfg.no_raw || cfg.use_tohost);
+    let _raw_guard = RawTerminalGuard::enter(cfg.no_raw || cfg.use_tohost || cfg.gdb_addr.is_some());
+    let run_start = Instant::now();
 
     loop {
         let mut cpu = match load_machine(&cfg, &image_bytes, dtb_bytes.as_deref()) {
@@ -282,6 +340,23 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
         };
+
+        if let Some(addr) = &cfg.gdb_addr {
+            if let Err(e) = gdb::serve(&mut cpu, addr) {
+                eprintln!("GDB server error: {e}");
+                return ExitCode::from(1);
+            }
+            if cfg.stats {
+                let secs = run_start.elapsed().as_secs_f64().max(1e-9);
+                eprintln!(
+                    "Stats: {} instructions in {:.3}s ({:.2} MIPS)",
+                    cpu.instret,
+                    secs,
+                    (cpu.instret as f64 / 1e6) / secs
+                );
+            }
+            break;
+        }
 
         let mut total_steps = 0u64;
         loop {
@@ -295,12 +370,11 @@ fn main() -> ExitCode {
             }
 
             if cpu.wfi {
-                // Fast-forward timer slightly during idle WFI while polling UART gently.
-                cpu.bus.clint.tick(64);
+                let before = Instant::now();
+                thread::sleep(Duration::from_millis(1));
+                let elapsed_us = before.elapsed().as_micros().max(1) as u64;
+                cpu.bus.clint.tick(elapsed_us);
                 cpu.step();
-                if cpu.wfi {
-                    thread::sleep(Duration::from_micros(200));
-                }
                 continue;
             }
 
@@ -311,6 +385,16 @@ fn main() -> ExitCode {
             };
             let ran = cpu.run_steps(batch);
             total_steps += ran;
+        }
+
+        if cfg.stats {
+            let secs = run_start.elapsed().as_secs_f64().max(1e-9);
+            eprintln!(
+                "Stats: {} instructions in {:.3}s ({:.2} MIPS)",
+                cpu.instret,
+                secs,
+                (cpu.instret as f64 / 1e6) / secs
+            );
         }
 
         if let Some(tohost) = cpu.bus.tohost_value {

@@ -19,6 +19,9 @@ pub const SYSCON_END: u32 = 0x1110_0FFF;
 pub const SYSCON_POWEROFF: u32 = 0x5555;
 pub const SYSCON_REBOOT: u32 = 0x7777;
 
+pub const ICACHE_SIZE: usize = 32768;
+pub const ICACHE_MASK: usize = ICACHE_SIZE - 1;
+
 /// System controller power/reset action triggered via `SYSCON_BASE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SysconAction {
@@ -34,6 +37,8 @@ pub struct Bus {
     pub syscon_action: Option<SysconAction>,
     pub tohost_addr: Option<u32>,
     pub tohost_value: Option<u32>,
+    pub strict_align: bool,
+    pub icache_tags: Vec<u32>,
 }
 
 impl Default for Bus {
@@ -57,6 +62,26 @@ impl Bus {
             syscon_action: None,
             tohost_addr: None,
             tohost_value: None,
+            strict_align: false,
+            icache_tags: vec![u32::MAX; ICACHE_SIZE],
+        }
+    }
+
+    /// Invalidates all decoded instruction cache entries.
+    #[inline]
+    pub fn invalidate_icache_all(&mut self) {
+        self.icache_tags.fill(u32::MAX);
+    }
+
+    /// Invalidates decoded instruction cache slot(s) overlapping `[addr, addr + size)`
+    /// as well as a preceding halfword slot for 32-bit instructions aligned at `addr - 2`.
+    #[inline(always)]
+    fn invalidate_icache_addr(&mut self, addr: u32, size: u32) {
+        self.icache_tags[((addr >> 1) as usize) & ICACHE_MASK] = u32::MAX;
+        self.icache_tags[((addr.wrapping_sub(2) >> 1) as usize) & ICACHE_MASK] = u32::MAX;
+        if size > 1 {
+            self.icache_tags[((addr.wrapping_add(size - 1) >> 1) as usize) & ICACHE_MASK] =
+                u32::MAX;
         }
     }
 
@@ -77,6 +102,7 @@ impl Bus {
             ));
         }
         self.ram[start..end].copy_from_slice(data);
+        self.invalidate_icache_all();
         Ok(())
     }
 
@@ -93,6 +119,20 @@ impl Bus {
         } else {
             None
         }
+    }
+
+    /// Fetches a 16-bit halfword instruction parcel from physical memory (for RV32C).
+    #[inline(always)]
+    pub fn fetch16(&self, addr: u32) -> Result<u16, Trap> {
+        if addr & 0x1 != 0 {
+            return Err(Trap::InstructionAddressMisaligned(addr));
+        }
+        if let Some(off) = self.ram_offset(addr, 2) {
+            return Ok(u16::from_le_bytes(
+                self.ram[off..off + 2].try_into().unwrap(),
+            ));
+        }
+        Err(Trap::InstructionAccessFault(addr))
     }
 
     /// Fetches a 32-bit aligned instruction from physical memory.
@@ -124,13 +164,16 @@ impl Bus {
 
     /// Reads a little-endian 16-bit value from RAM or MMIO.
     pub fn read16(&mut self, addr: u32) -> Result<u16, Trap> {
-        if addr & 0x1 != 0 {
+        if self.strict_align && (addr & 0x1 != 0) {
             return Err(Trap::LoadAddressMisaligned(addr));
         }
         if let Some(off) = self.ram_offset(addr, 2) {
             return Ok(u16::from_le_bytes(
                 self.ram[off..off + 2].try_into().unwrap(),
             ));
+        }
+        if addr & 0x1 != 0 {
+            return Err(Trap::LoadAddressMisaligned(addr));
         }
         match addr {
             UART_BASE..=UART_END => Ok(self.uart.read8(addr - UART_BASE) as u16),
@@ -147,13 +190,16 @@ impl Bus {
     /// Reads a little-endian 32-bit value from RAM or MMIO.
     #[inline(always)]
     pub fn read32(&mut self, addr: u32) -> Result<u32, Trap> {
-        if addr & 0x3 != 0 {
+        if self.strict_align && (addr & 0x3 != 0) {
             return Err(Trap::LoadAddressMisaligned(addr));
         }
         if let Some(off) = self.ram_offset(addr, 4) {
             return Ok(u32::from_le_bytes(
                 self.ram[off..off + 4].try_into().unwrap(),
             ));
+        }
+        if addr & 0x3 != 0 {
+            return Err(Trap::LoadAddressMisaligned(addr));
         }
         match addr {
             UART_BASE..=UART_END => Ok(self.uart.read8(addr - UART_BASE) as u32),
@@ -167,6 +213,7 @@ impl Bus {
     pub fn write8(&mut self, addr: u32, val: u8) -> Result<(), Trap> {
         if let Some(off) = self.ram_offset(addr, 1) {
             self.ram[off] = val;
+            self.invalidate_icache_addr(addr, 1);
             return Ok(());
         }
         match addr {
@@ -185,12 +232,16 @@ impl Bus {
 
     /// Writes a little-endian 16-bit value to RAM or MMIO.
     pub fn write16(&mut self, addr: u32, val: u16) -> Result<(), Trap> {
-        if addr & 0x1 != 0 {
+        if self.strict_align && (addr & 0x1 != 0) {
             return Err(Trap::StoreAddressMisaligned(addr));
         }
         if let Some(off) = self.ram_offset(addr, 2) {
             self.ram[off..off + 2].copy_from_slice(&val.to_le_bytes());
+            self.invalidate_icache_addr(addr, 2);
             return Ok(());
+        }
+        if addr & 0x1 != 0 {
+            return Err(Trap::StoreAddressMisaligned(addr));
         }
         match addr {
             UART_BASE..=UART_END => {
@@ -213,15 +264,19 @@ impl Bus {
     /// Writes a little-endian 32-bit value to RAM or MMIO.
     #[inline(always)]
     pub fn write32(&mut self, addr: u32, val: u32) -> Result<(), Trap> {
-        if addr & 0x3 != 0 {
+        if self.strict_align && (addr & 0x3 != 0) {
             return Err(Trap::StoreAddressMisaligned(addr));
         }
         if let Some(off) = self.ram_offset(addr, 4) {
             self.ram[off..off + 4].copy_from_slice(&val.to_le_bytes());
+            self.invalidate_icache_addr(addr, 4);
             if self.tohost_addr == Some(addr) && val != 0 {
                 self.tohost_value = Some(val);
             }
             return Ok(());
+        }
+        if addr & 0x3 != 0 {
+            return Err(Trap::StoreAddressMisaligned(addr));
         }
         match addr {
             UART_BASE..=UART_END => {

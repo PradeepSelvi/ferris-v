@@ -10,8 +10,10 @@ pub const MIE_MTIE: u32 = 1 << 7;
 pub const MIP_MSIP: u32 = 1 << 3;
 pub const MIP_MTIP: u32 = 1 << 7;
 
-/// Architectural `misa` for RV32IMA: MXL=1 (32-bit), extensions A (bit 0), I (bit 8), M (bit 12).
-pub const MISA_RV32IMA: u32 = 0x4000_1101;
+/// Architectural `misa` for RV32IMA+U: MXL=1 (32-bit), extensions A (0), I (8), M (12), U (20).
+pub const MISA_RV32IMA: u32 = 0x4010_1101;
+/// Architectural `misa` with `C` (bit 2) enabled: RV32IMAC+U.
+pub const MISA_RV32IMAC: u32 = 0x4010_1105;
 
 pub mod addr {
     pub const MSTATUS: u32 = 0x300;
@@ -60,6 +62,7 @@ pub struct CsrFile {
     pub mcause: u32,
     pub mtval: u32,
     pub mip: u32,
+    pub ialign_mask: u32,
 }
 
 impl Default for CsrFile {
@@ -82,6 +85,7 @@ impl CsrFile {
             mcause: 0,
             mtval: 0,
             mip: 0,
+            ialign_mask: !0x3,
         }
     }
 
@@ -120,8 +124,9 @@ impl CsrFile {
 
         match csr {
             addr::MSTATUS => {
-                // M-mode only: preserve MIE (bit 3) and MPIE (bit 7), keep MPP = 3 (M-mode).
-                self.mstatus = (val & (MSTATUS_MIE | MSTATUS_MPIE)) | MSTATUS_MPP_M;
+                // Keep MIE (bit 3), MPIE (bit 7), and WARL MPP (bits 12:11: M=3 or U=0).
+                let mpp = if ((val >> 11) & 0x3) == 3 { MSTATUS_MPP_M } else { 0 };
+                self.mstatus = (val & (MSTATUS_MIE | MSTATUS_MPIE)) | mpp;
                 Ok(())
             }
             addr::MISA => {
@@ -148,8 +153,7 @@ impl CsrFile {
                 Ok(())
             }
             addr::MEPC => {
-                // IALIGN = 32 without C extension: low 2 bits are always 0.
-                self.mepc = val & !0x3;
+                self.mepc = val & self.ialign_mask;
                 Ok(())
             }
             addr::MCAUSE => {
