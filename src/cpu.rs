@@ -1,46 +1,130 @@
-//! RV32IMA+U CPU core with direct-mapped decoded instruction cache, Zicsr, and RV32A atomics.
+//! RV32IMA/IMAC (M/S/U-mode) CPU core with Sv32 MMU, direct-mapped decode cache, Zicsr, and RV32A.
 
-use crate::bus::{Bus, ICACHE_MASK, ICACHE_SIZE, RAM_BASE, SysconAction};
+use crate::bus::{Bus, SysconAction, ICACHE_MASK, ICACHE_SIZE, RAM_BASE};
 use crate::csr::{
-    CsrFile, MIP_MSIP, MIP_MTIP, MISA_RV32IMA, MISA_RV32IMAC, MSTATUS_MIE, MSTATUS_MPIE,
-    MSTATUS_MPP_MASK,
+    addr as csr_addr, CsrFile, MIP_MEIP, MIP_MSIP, MIP_MTIP, MIP_SEIP, MIP_SSIP, MIP_STIP,
+    MISA_RV32IMA, MISA_RV32IMAC, MSTATUS_MIE, MSTATUS_MPIE, MSTATUS_MPP_MASK, MSTATUS_MPRV,
+    MSTATUS_SIE, MSTATUS_SPIE, MSTATUS_SPP,
 };
 use crate::decode;
 use crate::disasm;
+use crate::mmu::{AccessType, Mmu};
 use crate::rvc;
 use crate::trap::Trap;
 
 pub const PRIV_USER: u8 = 0;
+pub const PRIV_SUPERVISOR: u8 = 1;
 pub const PRIV_MACHINE: u8 = 3;
 
 /// Pre-decoded instruction representation stored in the direct-mapped decode cache.
 #[derive(Debug, Clone, Copy)]
 pub enum DecodedOp {
-    Lui { rd: u8, imm: u32 },
-    Auipc { rd: u8, imm: u32 },
-    Jal { rd: u8, offset: u32 },
-    Jalr { rd: u8, rs1: u8, offset: u32 },
-    Branch { f3: u8, rs1: u8, rs2: u8, offset: u32 },
-    Load { f3: u8, rd: u8, rs1: u8, offset: u32 },
-    Store { f3: u8, rs1: u8, rs2: u8, offset: u32 },
-    Addi { rd: u8, rs1: u8, imm: u32 },
-    Slti { rd: u8, rs1: u8, imm: u32 },
-    Sltiu { rd: u8, rs1: u8, imm: u32 },
-    Xori { rd: u8, rs1: u8, imm: u32 },
-    Ori { rd: u8, rs1: u8, imm: u32 },
-    Andi { rd: u8, rs1: u8, imm: u32 },
-    Slli { rd: u8, rs1: u8, shamt: u8 },
-    Srli { rd: u8, rs1: u8, shamt: u8 },
-    Srai { rd: u8, rs1: u8, shamt: u8 },
-    Op { kind: u8, rd: u8, rs1: u8, rs2: u8 },
+    Lui {
+        rd: u8,
+        imm: u32,
+    },
+    Auipc {
+        rd: u8,
+        imm: u32,
+    },
+    Jal {
+        rd: u8,
+        offset: u32,
+    },
+    Jalr {
+        rd: u8,
+        rs1: u8,
+        offset: u32,
+    },
+    Branch {
+        f3: u8,
+        rs1: u8,
+        rs2: u8,
+        offset: u32,
+    },
+    Load {
+        f3: u8,
+        rd: u8,
+        rs1: u8,
+        offset: u32,
+    },
+    Store {
+        f3: u8,
+        rs1: u8,
+        rs2: u8,
+        offset: u32,
+    },
+    Addi {
+        rd: u8,
+        rs1: u8,
+        imm: u32,
+    },
+    Slti {
+        rd: u8,
+        rs1: u8,
+        imm: u32,
+    },
+    Sltiu {
+        rd: u8,
+        rs1: u8,
+        imm: u32,
+    },
+    Xori {
+        rd: u8,
+        rs1: u8,
+        imm: u32,
+    },
+    Ori {
+        rd: u8,
+        rs1: u8,
+        imm: u32,
+    },
+    Andi {
+        rd: u8,
+        rs1: u8,
+        imm: u32,
+    },
+    Slli {
+        rd: u8,
+        rs1: u8,
+        shamt: u8,
+    },
+    Srli {
+        rd: u8,
+        rs1: u8,
+        shamt: u8,
+    },
+    Srai {
+        rd: u8,
+        rs1: u8,
+        shamt: u8,
+    },
+    Op {
+        kind: u8,
+        rd: u8,
+        rs1: u8,
+        rs2: u8,
+    },
     Fence,
     FenceI,
-    Amo { f5: u8, rd: u8, rs1: u8, rs2: u8 },
+    SfenceVma,
+    Amo {
+        f5: u8,
+        rd: u8,
+        rs1: u8,
+        rs2: u8,
+    },
     Ecall,
     Ebreak,
+    Sret,
     Mret,
     Wfi,
-    Csr { op: u8, rd: u8, rs1: u8, csr: u16 },
+    Csr {
+        op: u8,
+        rd: u8,
+        rs1: u8,
+        csr: u16,
+    },
     Illegal,
 }
 
@@ -51,12 +135,13 @@ struct CachedInst {
     op: DecodedOp,
 }
 
-/// RV32IMA+U (optionally RV32IMAC) processor state.
+/// RV32IMA/IMAC processor state supporting M, S, and U privilege modes + Sv32 MMU.
 pub struct Cpu {
     pub regs: [u32; 32],
     pub pc: u32,
     pub csr: CsrFile,
     pub bus: Bus,
+    pub mmu: Mmu,
     pub priv_mode: u8,
     pub reservation: Option<u32>,
     pub wfi: bool,
@@ -83,6 +168,7 @@ impl Cpu {
             pc: RAM_BASE,
             csr: CsrFile::new(),
             bus,
+            mmu: Mmu::new(),
             priv_mode: PRIV_MACHINE,
             reservation: None,
             wfi: false,
@@ -125,44 +211,69 @@ impl Cpu {
         }
     }
 
-    /// Synchronizes CLINT interrupt lines into `csr.mip` and returns the highest-priority
-    /// pending & enabled interrupt, if any.
+    /// Translates `va` to a physical address if Sv32 is active for `access`.
+    #[inline(always)]
+    fn translate(&mut self, va: u32, access: AccessType) -> Result<u32, Trap> {
+        if !Mmu::is_active(access, self.priv_mode, self.csr.mstatus, self.csr.satp) {
+            return Ok(va);
+        }
+        self.mmu.translate(
+            va,
+            access,
+            self.priv_mode,
+            self.csr.mstatus,
+            self.csr.satp,
+            &mut self.bus.ram,
+        )
+    }
+
+    /// Synchronizes CLINT and PLIC interrupt lines into `csr.mip` and returns the
+    /// highest-priority pending, enabled, and globally deliverable interrupt.
     #[inline]
     fn check_pending_interrupt(&mut self) -> Option<Trap> {
-        let mut mip = 0u32;
+        let mut hw_mip = 0u32;
         if self.bus.clint.software_pending() {
-            mip |= MIP_MSIP;
+            hw_mip |= MIP_MSIP;
         }
         if self.bus.clint.timer_pending() {
-            mip |= MIP_MTIP;
+            hw_mip |= MIP_MTIP;
         }
-        self.csr.mip = mip;
+        if self.bus.plic.meip() {
+            hw_mip |= MIP_MEIP;
+        }
+        if self.bus.plic.seip() {
+            hw_mip |= MIP_SEIP;
+        }
 
-        let active = mip & self.csr.mie;
+        // Preserve software-writable S-mode interrupt bits while refreshing hardware lines.
+        let sw_bits = self.csr.mip & (MIP_SSIP | MIP_STIP);
+        self.csr.mip = sw_bits | hw_mip;
+
+        let active = self.csr.mip & self.csr.mie;
         if active == 0 {
             return None;
         }
 
-        // Any enabled pending interrupt wakes the core from WFI, even when MIE == 0.
+        // Any enabled pending interrupt wakes the core from WFI.
         self.wfi = false;
 
-        // Per RISC-V Privileged Spec: interrupts are always globally enabled when executing in U-mode.
-        let m_irqs_enabled =
-            self.priv_mode < PRIV_MACHINE || (self.csr.mstatus & MSTATUS_MIE) != 0;
-        if !m_irqs_enabled {
-            return None;
+        let m_pending = active & !self.csr.mideleg;
+        let m_enabled = self.priv_mode < PRIV_MACHINE || (self.csr.mstatus & MSTATUS_MIE) != 0;
+        if m_enabled && m_pending != 0 {
+            return pick_highest_irq(m_pending);
         }
 
-        if (active & MIP_MTIP) != 0 {
-            Some(Trap::MachineTimerInterrupt)
-        } else if (active & MIP_MSIP) != 0 {
-            Some(Trap::MachineSoftwareInterrupt)
-        } else {
-            None
+        let s_pending = active & self.csr.mideleg;
+        let s_enabled = self.priv_mode < PRIV_SUPERVISOR
+            || (self.priv_mode == PRIV_SUPERVISOR && (self.csr.mstatus & MSTATUS_SIE) != 0);
+        if s_enabled && s_pending != 0 {
+            return pick_highest_irq(s_pending);
         }
+
+        None
     }
 
-    /// Executes a single CPU cycle (interrupt check, fetch/cache lookup, decode, execute).
+    /// Executes a single CPU cycle (interrupt check, translation, fetch/cache lookup, decode, execute).
     #[inline]
     pub fn step(&mut self) {
         if self.halted {
@@ -179,12 +290,28 @@ impl Cpu {
             return;
         }
 
-        let slot = ((self.pc >> 1) as usize) & ICACHE_MASK;
-        let (ir, inst_len, op) = if self.cache_enabled && self.bus.icache_tags[slot] == self.pc {
+        let err_mask = if self.enable_c { 0x1 } else { 0x3 };
+        if (self.pc & err_mask) != 0 {
+            self.take_trap(Trap::InstructionAddressMisaligned(self.pc), self.pc);
+            self.bus.clint.tick(1);
+            return;
+        }
+
+        let fetch_pa = match self.translate(self.pc, AccessType::Fetch) {
+            Ok(pa) => pa,
+            Err(trap) => {
+                self.take_trap(trap, self.pc);
+                self.bus.clint.tick(1);
+                return;
+            }
+        };
+
+        let slot = ((fetch_pa >> 1) as usize) & ICACHE_MASK;
+        let (ir, inst_len, op) = if self.cache_enabled && self.bus.icache_tags[slot] == fetch_pa {
             let entry = self.decode_cache[slot];
             (entry.ir, entry.len, entry.op)
         } else {
-            let (ir, inst_len, op) = match self.fetch_and_decode(self.pc) {
+            let (ir, inst_len, op) = match self.fetch_and_decode(self.pc, fetch_pa) {
                 Ok(decoded) => decoded,
                 Err(trap) => {
                     self.take_trap(trap, self.pc);
@@ -198,7 +325,7 @@ impl Cpu {
                     len: inst_len,
                     op,
                 };
-                self.bus.icache_tags[slot] = self.pc;
+                self.bus.icache_tags[slot] = fetch_pa;
             }
             (ir, inst_len, op)
         };
@@ -225,7 +352,9 @@ impl Cpu {
             }
         }
 
-        self.instret = self.instret.wrapping_add(1);
+        if (self.csr.mcountinhibit & 0x4) == 0 {
+            self.instret = self.instret.wrapping_add(1);
+        }
         self.bus.clint.tick(1);
 
         if let Some(action) = self.bus.syscon_action {
@@ -240,12 +369,12 @@ impl Cpu {
     }
 
     #[inline]
-    fn fetch_and_decode(&self, pc: u32) -> Result<(u32, u8, DecodedOp), Trap> {
+    fn fetch_and_decode(&mut self, va: u32, pa: u32) -> Result<(u32, u8, DecodedOp), Trap> {
         if !self.enable_c {
-            let ir = self.bus.fetch32(pc)?;
+            let ir = self.bus.fetch32(pa)?;
             return Ok((ir, 4, decode_op(ir)));
         }
-        let lo = self.bus.fetch16(pc)?;
+        let lo = self.bus.fetch16(pa)?;
         if (lo & 0x3) != 0x3 {
             let op = match rvc::expand(lo) {
                 Some(expanded) => decode_op(expanded),
@@ -253,7 +382,14 @@ impl Cpu {
             };
             Ok((lo as u32, 2, op))
         } else {
-            let hi = self.bus.fetch16(pc.wrapping_add(2))?;
+            let hi_va = va.wrapping_add(2);
+            // If the 32-bit instruction straddles a 4 KiB page boundary, translate the upper halfword.
+            let hi_pa = if (va & 0xFFF) == 0xFFE {
+                self.translate(hi_va, AccessType::Fetch)?
+            } else {
+                pa.wrapping_add(2)
+            };
+            let hi = self.bus.fetch16(hi_pa)?;
             let ir = (lo as u32) | ((hi as u32) << 16);
             Ok((ir, 4, decode_op(ir)))
         }
@@ -269,27 +405,59 @@ impl Cpu {
         count
     }
 
-    /// Transitions into the M-mode trap handler for `trap` occurring at `current_pc`.
+    /// Transitions into M-mode or delegated S-mode trap handler for `trap` occurring at `current_pc`.
     pub fn take_trap(&mut self, trap: Trap, current_pc: u32) {
-        self.csr.mepc = current_pc & self.csr.ialign_mask;
         let cause = trap.mcause();
-        self.csr.mcause = cause;
-        self.csr.mtval = trap.mtval();
+        let cause_bit = 1u32 << (cause & 0x1F);
+        let delegated = self.priv_mode < PRIV_MACHINE
+            && if trap.is_interrupt() {
+                (self.csr.mideleg & cause_bit) != 0
+            } else {
+                (self.csr.medeleg & cause_bit) != 0
+            };
 
-        // Save MIE (bit 3) into MPIE (bit 7), clear MIE, save prior privilege into MPP (bits 12:11).
-        let mie = (self.csr.mstatus & MSTATUS_MIE) >> 3;
-        let mpp = (self.priv_mode as u32) & 0x3;
-        self.csr.mstatus = (self.csr.mstatus & !(MSTATUS_MPIE | MSTATUS_MIE | MSTATUS_MPP_MASK))
-            | (mie << 7)
-            | (mpp << 11);
-        self.priv_mode = PRIV_MACHINE;
+        if delegated {
+            self.csr.sepc = current_pc & self.csr.ialign_mask;
+            self.csr.scause = cause;
+            self.csr.stval = trap.mtval();
 
-        let base = self.csr.mtvec & !0x3;
-        if (self.csr.mtvec & 0x3) == 1 && trap.is_interrupt() {
-            let irq_num = cause & 0x7FFF_FFFF;
-            self.pc = base.wrapping_add(irq_num.wrapping_mul(4));
+            let sie = (self.csr.mstatus & MSTATUS_SIE) >> 1;
+            let spp = if self.priv_mode == PRIV_SUPERVISOR {
+                MSTATUS_SPP
+            } else {
+                0
+            };
+            self.csr.mstatus =
+                (self.csr.mstatus & !(MSTATUS_SPIE | MSTATUS_SIE | MSTATUS_SPP)) | (sie << 5) | spp;
+            self.priv_mode = PRIV_SUPERVISOR;
+
+            let base = self.csr.stvec & !0x3;
+            if (self.csr.stvec & 0x3) == 1 && trap.is_interrupt() {
+                let irq_num = cause & 0x7FFF_FFFF;
+                self.pc = base.wrapping_add(irq_num.wrapping_mul(4));
+            } else {
+                self.pc = base;
+            }
         } else {
-            self.pc = base;
+            self.csr.mepc = current_pc & self.csr.ialign_mask;
+            self.csr.mcause = cause;
+            self.csr.mtval = trap.mtval();
+
+            let mie = (self.csr.mstatus & MSTATUS_MIE) >> 3;
+            let mpp = (self.priv_mode as u32) & 0x3;
+            self.csr.mstatus = (self.csr.mstatus
+                & !(MSTATUS_MPIE | MSTATUS_MIE | MSTATUS_MPP_MASK))
+                | (mie << 7)
+                | (mpp << 11);
+            self.priv_mode = PRIV_MACHINE;
+
+            let base = self.csr.mtvec & !0x3;
+            if (self.csr.mtvec & 0x3) == 1 && trap.is_interrupt() {
+                let irq_num = cause & 0x7FFF_FFFF;
+                self.pc = base.wrapping_add(irq_num.wrapping_mul(4));
+            } else {
+                self.pc = base;
+            }
         }
 
         self.reservation = None;
@@ -300,16 +468,133 @@ impl Cpu {
     pub fn mret(&mut self) {
         let mpie = (self.csr.mstatus & MSTATUS_MPIE) >> 7;
         let mpp = ((self.csr.mstatus & MSTATUS_MPP_MASK) >> 11) as u8;
-        self.priv_mode = if mpp == PRIV_MACHINE {
-            PRIV_MACHINE
-        } else {
-            PRIV_USER
+        self.priv_mode = match mpp {
+            PRIV_MACHINE => PRIV_MACHINE,
+            PRIV_SUPERVISOR => PRIV_SUPERVISOR,
+            _ => PRIV_USER,
         };
-        // Per RISC-V Privileged Spec: MRET sets MPP = U-mode (0) when U-mode is implemented.
-        self.csr.mstatus = (self.csr.mstatus & !(MSTATUS_MIE | MSTATUS_MPP_MASK))
+        let mprv_clear = if self.priv_mode != PRIV_MACHINE {
+            MSTATUS_MPRV
+        } else {
+            0
+        };
+        self.csr.mstatus = (self.csr.mstatus & !(MSTATUS_MIE | MSTATUS_MPP_MASK | mprv_clear))
             | (mpie << 3)
             | MSTATUS_MPIE;
         self.pc = self.csr.mepc & self.csr.ialign_mask;
+    }
+
+    /// Returns from an S-mode trap handler via `SRET`.
+    pub fn sret(&mut self) {
+        let spie = (self.csr.mstatus & MSTATUS_SPIE) >> 5;
+        self.priv_mode = if (self.csr.mstatus & MSTATUS_SPP) != 0 {
+            PRIV_SUPERVISOR
+        } else {
+            PRIV_USER
+        };
+        self.csr.mstatus = (self.csr.mstatus & !(MSTATUS_SIE | MSTATUS_SPP | MSTATUS_MPRV))
+            | (spie << 1)
+            | MSTATUS_SPIE;
+        self.pc = self.csr.sepc & self.csr.ialign_mask;
+    }
+
+    #[inline(always)]
+    fn read_mem16(&mut self, va: u32) -> Result<u16, Trap> {
+        if self.bus.strict_align && (va & 0x1 != 0) {
+            return Err(Trap::LoadAddressMisaligned(va));
+        }
+        if !Mmu::is_active(
+            AccessType::Load,
+            self.priv_mode,
+            self.csr.mstatus,
+            self.csr.satp,
+        ) {
+            return self.bus.read16(va);
+        }
+        if (va & 0xFFF) <= 0xFFE {
+            let pa = self.translate(va, AccessType::Load)?;
+            return self.bus.read16(pa);
+        }
+        // Unaligned halfword straddling two virtual pages
+        let pa0 = self.translate(va, AccessType::Load)?;
+        let pa1 = self.translate(va.wrapping_add(1), AccessType::Load)?;
+        let b0 = self.bus.read8(pa0)? as u16;
+        let b1 = self.bus.read8(pa1)? as u16;
+        Ok(b0 | (b1 << 8))
+    }
+
+    #[inline(always)]
+    fn read_mem32(&mut self, va: u32) -> Result<u32, Trap> {
+        if self.bus.strict_align && (va & 0x3 != 0) {
+            return Err(Trap::LoadAddressMisaligned(va));
+        }
+        if !Mmu::is_active(
+            AccessType::Load,
+            self.priv_mode,
+            self.csr.mstatus,
+            self.csr.satp,
+        ) {
+            return self.bus.read32(va);
+        }
+        if (va & 0xFFF) <= 0xFFC {
+            let pa = self.translate(va, AccessType::Load)?;
+            return self.bus.read32(pa);
+        }
+        let mut bytes = [0u8; 4];
+        for (i, slot) in bytes.iter_mut().enumerate() {
+            let pa = self.translate(va.wrapping_add(i as u32), AccessType::Load)?;
+            *slot = self.bus.read8(pa)?;
+        }
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    #[inline(always)]
+    fn write_mem16(&mut self, va: u32, val: u16) -> Result<(), Trap> {
+        if self.bus.strict_align && (va & 0x1 != 0) {
+            return Err(Trap::StoreAddressMisaligned(va));
+        }
+        if !Mmu::is_active(
+            AccessType::Store,
+            self.priv_mode,
+            self.csr.mstatus,
+            self.csr.satp,
+        ) {
+            return self.bus.write16(va, val);
+        }
+        if (va & 0xFFF) <= 0xFFE {
+            let pa = self.translate(va, AccessType::Store)?;
+            return self.bus.write16(pa, val);
+        }
+        let bytes = val.to_le_bytes();
+        let pa0 = self.translate(va, AccessType::Store)?;
+        let pa1 = self.translate(va.wrapping_add(1), AccessType::Store)?;
+        self.bus.write8(pa0, bytes[0])?;
+        self.bus.write8(pa1, bytes[1])
+    }
+
+    #[inline(always)]
+    fn write_mem32(&mut self, va: u32, val: u32) -> Result<(), Trap> {
+        if self.bus.strict_align && (va & 0x3 != 0) {
+            return Err(Trap::StoreAddressMisaligned(va));
+        }
+        if !Mmu::is_active(
+            AccessType::Store,
+            self.priv_mode,
+            self.csr.mstatus,
+            self.csr.satp,
+        ) {
+            return self.bus.write32(va, val);
+        }
+        if (va & 0xFFF) <= 0xFFC {
+            let pa = self.translate(va, AccessType::Store)?;
+            return self.bus.write32(pa, val);
+        }
+        let bytes = val.to_le_bytes();
+        for (i, &b) in bytes.iter().enumerate() {
+            let pa = self.translate(va.wrapping_add(i as u32), AccessType::Store)?;
+            self.bus.write8(pa, b)?;
+        }
+        Ok(())
     }
 
     #[inline(always)]
@@ -373,13 +658,19 @@ impl Cpu {
                 rs1,
                 offset,
             } => {
-                let addr = self.reg(rs1 as u32).wrapping_add(offset);
+                let va = self.reg(rs1 as u32).wrapping_add(offset);
                 let val = match f3 {
-                    0x0 => self.bus.read8(addr)? as i8 as i32 as u32,
-                    0x1 => self.bus.read16(addr)? as i16 as i32 as u32,
-                    0x2 => self.bus.read32(addr)?,
-                    0x4 => self.bus.read8(addr)? as u32,
-                    0x5 => self.bus.read16(addr)? as u32,
+                    0x0 => {
+                        let pa = self.translate(va, AccessType::Load)?;
+                        self.bus.read8(pa)? as i8 as i32 as u32
+                    }
+                    0x1 => self.read_mem16(va)? as i16 as i32 as u32,
+                    0x2 => self.read_mem32(va)?,
+                    0x4 => {
+                        let pa = self.translate(va, AccessType::Load)?;
+                        self.bus.read8(pa)? as u32
+                    }
+                    0x5 => self.read_mem16(va)? as u32,
                     _ => unreachable!(),
                 };
                 self.set_reg(rd as u32, val);
@@ -391,12 +682,15 @@ impl Cpu {
                 rs2,
                 offset,
             } => {
-                let addr = self.reg(rs1 as u32).wrapping_add(offset);
+                let va = self.reg(rs1 as u32).wrapping_add(offset);
                 let val = self.reg(rs2 as u32);
                 match f3 {
-                    0x0 => self.bus.write8(addr, val as u8)?,
-                    0x1 => self.bus.write16(addr, val as u16)?,
-                    0x2 => self.bus.write32(addr, val)?,
+                    0x0 => {
+                        let pa = self.translate(va, AccessType::Store)?;
+                        self.bus.write8(pa, val as u8)?;
+                    }
+                    0x1 => self.write_mem16(va, val as u16)?,
+                    0x2 => self.write_mem32(va, val)?,
                     _ => unreachable!(),
                 }
                 Ok(self.pc.wrapping_add(inst_len))
@@ -444,21 +738,21 @@ impl Cpu {
                 let a = self.reg(rs1 as u32);
                 let b = self.reg(rs2 as u32);
                 let val = match kind {
-                    0 => a.wrapping_add(b),                                // ADD
-                    1 => a.wrapping_sub(b),                                // SUB
-                    2 => a.wrapping_shl(b & 0x1F),                         // SLL
-                    3 => ((a as i32) < (b as i32)) as u32,                 // SLT
-                    4 => (a < b) as u32,                                   // SLTU
-                    5 => a ^ b,                                            // XOR
-                    6 => a.wrapping_shr(b & 0x1F),                         // SRL
-                    7 => ((a as i32).wrapping_shr(b & 0x1F)) as u32,       // SRA
-                    8 => a | b,                                            // OR
-                    9 => a & b,                                            // AND
-                    10 => a.wrapping_mul(b),                               // MUL
-                    11 => (((a as i32 as i64) * (b as i32 as i64)) >> 32) as u32, // MULH
-                    12 => (((a as i32 as i64) * (b as u64 as i64)) >> 32) as u32, // MULHSU
-                    13 => (((a as u64) * (b as u64)) >> 32) as u32,        // MULHU
-                    14 => {                                                // DIV
+                    0 => a.wrapping_add(b),
+                    1 => a.wrapping_sub(b),
+                    2 => a.wrapping_shl(b & 0x1F),
+                    3 => ((a as i32) < (b as i32)) as u32,
+                    4 => (a < b) as u32,
+                    5 => a ^ b,
+                    6 => a.wrapping_shr(b & 0x1F),
+                    7 => ((a as i32).wrapping_shr(b & 0x1F)) as u32,
+                    8 => a | b,
+                    9 => a & b,
+                    10 => a.wrapping_mul(b),
+                    11 => (((a as i32 as i64) * (b as i32 as i64)) >> 32) as u32,
+                    12 => (((a as i32 as i64) * (b as u64 as i64)) >> 32) as u32,
+                    13 => (((a as u64) * (b as u64)) >> 32) as u32,
+                    14 => {
                         if b == 0 {
                             0xFFFF_FFFF
                         } else if a == 0x8000_0000 && b == 0xFFFF_FFFF {
@@ -467,8 +761,8 @@ impl Cpu {
                             ((a as i32) / (b as i32)) as u32
                         }
                     }
-                    15 => a.checked_div(b).unwrap_or(0xFFFF_FFFF),         // DIVU
-                    16 => {                                                // REM
+                    15 => a.checked_div(b).unwrap_or(0xFFFF_FFFF),
+                    16 => {
                         if b == 0 {
                             a
                         } else if a == 0x8000_0000 && b == 0xFFFF_FFFF {
@@ -477,7 +771,7 @@ impl Cpu {
                             ((a as i32) % (b as i32)) as u32
                         }
                     }
-                    17 => a.checked_rem(b).unwrap_or(a),                   // REMU
+                    17 => a.checked_rem(b).unwrap_or(a),
                     _ => unreachable!(),
                 };
                 self.set_reg(rd as u32, val);
@@ -488,18 +782,30 @@ impl Cpu {
                 self.bus.invalidate_icache_all();
                 Ok(self.pc.wrapping_add(inst_len))
             }
-            DecodedOp::Amo { f5, rd, rs1, rs2 } => {
-                self.execute_amo(raw_ir, f5, rd as u32, rs1 as u32, rs2 as u32)
-                    .map(|()| self.pc.wrapping_add(inst_len))
-            }
-            DecodedOp::Ecall => {
-                if self.priv_mode == PRIV_MACHINE {
-                    Err(Trap::EnvironmentCallFromMMode)
-                } else {
-                    Err(Trap::EnvironmentCallFromUMode)
+            DecodedOp::SfenceVma => {
+                if self.priv_mode < PRIV_SUPERVISOR {
+                    return Err(Trap::IllegalInstruction(raw_ir));
                 }
+                self.mmu.flush_all();
+                Ok(self.pc.wrapping_add(inst_len))
             }
+            DecodedOp::Amo { f5, rd, rs1, rs2 } => {
+                self.execute_amo(raw_ir, f5, rd as u32, rs1 as u32, rs2 as u32)?;
+                Ok(self.pc.wrapping_add(inst_len))
+            }
+            DecodedOp::Ecall => match self.priv_mode {
+                PRIV_MACHINE => Err(Trap::EnvironmentCallFromMMode),
+                PRIV_SUPERVISOR => Err(Trap::EnvironmentCallFromSMode),
+                _ => Err(Trap::EnvironmentCallFromUMode),
+            },
             DecodedOp::Ebreak => Err(Trap::Breakpoint(self.pc)),
+            DecodedOp::Sret => {
+                if self.priv_mode < PRIV_SUPERVISOR {
+                    return Err(Trap::IllegalInstruction(raw_ir));
+                }
+                self.sret();
+                Ok(self.pc)
+            }
             DecodedOp::Mret => {
                 if self.priv_mode != PRIV_MACHINE {
                     return Err(Trap::IllegalInstruction(raw_ir));
@@ -508,7 +814,7 @@ impl Cpu {
                 Ok(self.pc)
             }
             DecodedOp::Wfi => {
-                if self.priv_mode != PRIV_MACHINE {
+                if self.priv_mode < PRIV_SUPERVISOR {
                     return Err(Trap::IllegalInstruction(raw_ir));
                 }
                 self.wfi = true;
@@ -522,48 +828,44 @@ impl Cpu {
         }
     }
 
-    fn execute_amo(
-        &mut self,
-        ir: u32,
-        f5: u8,
-        rd: u32,
-        rs1: u32,
-        rs2: u32,
-    ) -> Result<(), Trap> {
-        let addr = self.reg(rs1);
+    fn execute_amo(&mut self, ir: u32, f5: u8, rd: u32, rs1: u32, rs2: u32) -> Result<(), Trap> {
+        let va = self.reg(rs1);
 
         if f5 == 0x02 {
-            // LR.W requires rs2 == 0 and natural 4-byte alignment
             if rs2 != 0 {
                 return Err(Trap::IllegalInstruction(ir));
             }
-            if addr & 0x3 != 0 {
-                return Err(Trap::LoadAddressMisaligned(addr));
+            if va & 0x3 != 0 {
+                return Err(Trap::LoadAddressMisaligned(va));
             }
-            let val = self.bus.read32(addr)?;
-            self.reservation = Some(addr);
+            let pa = self.translate(va, AccessType::Load)?;
+            let val = self.bus.read32(pa)?;
+            self.reservation = Some(pa);
             self.set_reg(rd, val);
             return Ok(());
         }
 
-        if addr & 0x3 != 0 {
+        if va & 0x3 != 0 {
             if f5 == 0x03 {
                 self.reservation = None;
             }
-            return Err(Trap::StoreAddressMisaligned(addr));
+            return Err(Trap::StoreAddressMisaligned(va));
         }
+
+        let pa = self.translate(va, AccessType::Store)?;
 
         let store_fault = |trap: Trap| match trap {
             Trap::LoadAddressMisaligned(a) => Trap::StoreAddressMisaligned(a),
             Trap::LoadAccessFault(a) => Trap::StoreAccessFault(a),
+            Trap::LoadPageFault(a) => Trap::StorePageFault(a),
             other => other,
         };
 
         if f5 == 0x03 {
-            let reserved = self.reservation.take() == Some(addr);
+            let reserved = self.reservation.take() == Some(pa);
             if reserved {
                 let val2 = self.reg(rs2);
-                self.bus.write32(addr, val2)?;
+                self.bus.write32(pa, val2)?;
                 self.set_reg(rd, 0);
             } else {
                 self.set_reg(rd, 1);
@@ -572,32 +874,25 @@ impl Cpu {
         }
 
         let val2 = self.reg(rs2);
-        let old = self.bus.read32(addr).map_err(store_fault)?;
+        let old = self.bus.read32(pa).map_err(store_fault)?;
         let new = match f5 {
-            0x01 => val2,                                                     // AMOSWAP.W
-            0x00 => old.wrapping_add(val2),                                   // AMOADD.W
-            0x04 => old ^ val2,                                               // AMOXOR.W
-            0x0C => old & val2,                                               // AMOAND.W
-            0x08 => old | val2,                                               // AMOOR.W
-            0x10 => ((old as i32).min(val2 as i32)) as u32,                   // AMOMIN.W
-            0x14 => ((old as i32).max(val2 as i32)) as u32,                   // AMOMAX.W
-            0x18 => old.min(val2),                                            // AMOMINU.W
-            0x1C => old.max(val2),                                            // AMOMAXU.W
+            0x01 => val2,
+            0x00 => old.wrapping_add(val2),
+            0x04 => old ^ val2,
+            0x0C => old & val2,
+            0x08 => old | val2,
+            0x10 => ((old as i32).min(val2 as i32)) as u32,
+            0x14 => ((old as i32).max(val2 as i32)) as u32,
+            0x18 => old.min(val2),
+            0x1C => old.max(val2),
             _ => return Err(Trap::IllegalInstruction(ir)),
         };
-        self.bus.write32(addr, new)?;
+        self.bus.write32(pa, new)?;
         self.set_reg(rd, old);
         Ok(())
     }
 
-    fn execute_csr(
-        &mut self,
-        ir: u32,
-        f3: u8,
-        rd: u32,
-        rs1: u32,
-        csr_id: u32,
-    ) -> Result<(), Trap> {
+    fn execute_csr(&mut self, ir: u32, f3: u8, rd: u32, rs1: u32, csr_id: u32) -> Result<(), Trap> {
         if ((csr_id >> 8) & 0x3) > (self.priv_mode as u32) {
             return Err(Trap::IllegalInstruction(ir));
         }
@@ -612,11 +907,13 @@ impl Cpu {
 
         let src = if is_imm { rs1 } else { self.reg(rs1) };
 
+        let mut wrote = false;
         match op {
             0x1 => {
                 self.csr
                     .write(csr_id, src)
                     .map_err(|_| Trap::IllegalInstruction(ir))?;
+                wrote = true;
                 self.set_reg(rd, old);
             }
             0x2 => {
@@ -624,6 +921,7 @@ impl Cpu {
                     self.csr
                         .write(csr_id, old | src)
                         .map_err(|_| Trap::IllegalInstruction(ir))?;
+                    wrote = true;
                 }
                 self.set_reg(rd, old);
             }
@@ -632,13 +930,37 @@ impl Cpu {
                     self.csr
                         .write(csr_id, old & !src)
                         .map_err(|_| Trap::IllegalInstruction(ir))?;
+                    wrote = true;
                 }
                 self.set_reg(rd, old);
             }
             _ => unreachable!(),
         }
 
+        if wrote && csr_id == csr_addr::SATP {
+            self.mmu.flush_all();
+        }
+
         Ok(())
+    }
+}
+
+#[inline]
+fn pick_highest_irq(mask: u32) -> Option<Trap> {
+    if (mask & MIP_MEIP) != 0 {
+        Some(Trap::MachineExternalInterrupt)
+    } else if (mask & MIP_MSIP) != 0 {
+        Some(Trap::MachineSoftwareInterrupt)
+    } else if (mask & MIP_MTIP) != 0 {
+        Some(Trap::MachineTimerInterrupt)
+    } else if (mask & MIP_SEIP) != 0 {
+        Some(Trap::SupervisorExternalInterrupt)
+    } else if (mask & MIP_SSIP) != 0 {
+        Some(Trap::SupervisorSoftwareInterrupt)
+    } else if (mask & MIP_STIP) != 0 {
+        Some(Trap::SupervisorTimerInterrupt)
+    } else {
+        None
     }
 }
 
@@ -764,9 +1086,13 @@ fn decode_op(ir: u32) -> DecodedOp {
         }
         0x73 => {
             if f3 == 0 {
+                if (ir & 0xFE00_7FFF) == 0x1200_0073 {
+                    return DecodedOp::SfenceVma;
+                }
                 match ir {
                     0x0000_0073 => DecodedOp::Ecall,
                     0x0010_0073 => DecodedOp::Ebreak,
+                    0x1020_0073 => DecodedOp::Sret,
                     0x3020_0073 => DecodedOp::Mret,
                     0x1050_0073 => DecodedOp::Wfi,
                     _ => DecodedOp::Illegal,

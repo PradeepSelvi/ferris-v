@@ -1,0 +1,123 @@
+//! Platform-Level Interrupt Controller (PLIC) supporting M-mode and S-mode contexts.
+
+/// Minimal 32-source, 2-context (M-mode = 0, S-mode = 1) RISC-V PLIC.
+#[derive(Debug, Clone)]
+pub struct Plic {
+    priorities: [u32; 32],
+    pending: u32,
+    claimed: u32,
+    enable: [u32; 2],
+    threshold: [u32; 2],
+}
+
+impl Default for Plic {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Plic {
+    /// Creates a reset PLIC with all interrupt sources disabled and priorities at 0.
+    pub fn new() -> Self {
+        Self {
+            priorities: [0; 32],
+            pending: 0,
+            claimed: 0,
+            enable: [0; 2],
+            threshold: [0; 2],
+        }
+    }
+
+    /// Sets or clears a level-triggered interrupt source (`id` in `1..=31`).
+    #[inline]
+    pub fn set_source(&mut self, id: u32, asserted: bool) {
+        if id == 0 || id >= 32 {
+            return;
+        }
+        let bit = 1u32 << id;
+        if asserted && (self.claimed & bit) == 0 {
+            self.pending |= bit;
+        } else if !asserted {
+            self.pending &= !bit;
+        }
+    }
+
+    /// Returns `true` if context 0 (M-mode) has an active pending external interrupt.
+    #[inline]
+    pub fn meip(&self) -> bool {
+        self.best_irq(0) != 0
+    }
+
+    /// Returns `true` if context 1 (S-mode) has an active pending external interrupt.
+    #[inline]
+    pub fn seip(&self) -> bool {
+        self.best_irq(1) != 0
+    }
+
+    fn best_irq(&self, ctx: usize) -> u32 {
+        let candidates = self.pending & !self.claimed & self.enable[ctx];
+        if candidates == 0 {
+            return 0;
+        }
+        let mut best_id = 0u32;
+        let mut best_prio = self.threshold[ctx];
+        for id in 1..32u32 {
+            if (candidates & (1 << id)) != 0 && self.priorities[id as usize] > best_prio {
+                best_prio = self.priorities[id as usize];
+                best_id = id;
+            }
+        }
+        best_id
+    }
+
+    /// Reads an aligned 32-bit PLIC register at `offset` relative to `PLIC_BASE`.
+    pub fn read32(&mut self, offset: u32) -> u32 {
+        match offset {
+            0x0000..=0x007C => {
+                let id = (offset / 4) as usize;
+                self.priorities[id]
+            }
+            0x1000 => self.pending,
+            0x2000 => self.enable[0],
+            0x2080 => self.enable[1],
+            0x20_0000 => self.threshold[0],
+            0x20_0004 => self.claim(0),
+            0x20_1000 => self.threshold[1],
+            0x20_1004 => self.claim(1),
+            _ => 0,
+        }
+    }
+
+    /// Writes an aligned 32-bit PLIC register at `offset` relative to `PLIC_BASE`.
+    pub fn write32(&mut self, offset: u32, val: u32) {
+        match offset {
+            0x0004..=0x007C => {
+                let id = (offset / 4) as usize;
+                self.priorities[id] = val & 0x7;
+            }
+            0x2000 => self.enable[0] = val & !1,
+            0x2080 => self.enable[1] = val & !1,
+            0x20_0000 => self.threshold[0] = val & 0x7,
+            0x20_0004 => self.complete(val),
+            0x20_1000 => self.threshold[1] = val & 0x7,
+            0x20_1004 => self.complete(val),
+            _ => {}
+        }
+    }
+
+    fn claim(&mut self, ctx: usize) -> u32 {
+        let id = self.best_irq(ctx);
+        if id != 0 {
+            let bit = 1u32 << id;
+            self.pending &= !bit;
+            self.claimed |= bit;
+        }
+        id
+    }
+
+    fn complete(&mut self, id: u32) {
+        if id > 0 && id < 32 {
+            self.claimed &= !(1u32 << id);
+        }
+    }
+}

@@ -1,0 +1,252 @@
+//! Sv32 virtual memory address translation and direct-mapped software TLB.
+
+use crate::bus::RAM_BASE;
+use crate::csr::{MSTATUS_MPP_MASK, MSTATUS_MPRV, MSTATUS_MXR, MSTATUS_SUM};
+use crate::trap::Trap;
+
+const PTE_V: u32 = 1 << 0;
+const PTE_R: u32 = 1 << 1;
+const PTE_W: u32 = 1 << 2;
+const PTE_X: u32 = 1 << 3;
+const PTE_U: u32 = 1 << 4;
+const PTE_A: u32 = 1 << 6;
+const PTE_D: u32 = 1 << 7;
+
+const TLB_SIZE: usize = 1024;
+const TLB_MASK: usize = TLB_SIZE - 1;
+
+/// Memory access type for Sv32 permission & A/D bit checking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessType {
+    Fetch,
+    Load,
+    Store,
+}
+
+#[derive(Clone, Copy)]
+struct TlbEntry {
+    vpn: u32,
+    asid: u16,
+    ppn_base: u32,
+    pte_flags: u8,
+    valid: bool,
+}
+
+/// Direct-mapped software TLB for Sv32 translation.
+pub struct Mmu {
+    tlb: Vec<TlbEntry>,
+}
+
+impl Default for Mmu {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Mmu {
+    /// Creates an empty Sv32 TLB.
+    pub fn new() -> Self {
+        Self {
+            tlb: vec![
+                TlbEntry {
+                    vpn: 0,
+                    asid: 0,
+                    ppn_base: 0,
+                    pte_flags: 0,
+                    valid: false,
+                };
+                TLB_SIZE
+            ],
+        }
+    }
+
+    /// Flushes all TLB entries (`SFENCE.VMA` or `satp` switch).
+    #[inline]
+    pub fn flush_all(&mut self) {
+        for entry in &mut self.tlb {
+            entry.valid = false;
+        }
+    }
+
+    /// Returns `true` if Sv32 virtual memory translation applies to `access` in `priv_mode`.
+    #[inline(always)]
+    pub fn is_active(access: AccessType, priv_mode: u8, mstatus: u32, satp: u32) -> bool {
+        if (satp >> 31) == 0 {
+            return false;
+        }
+        let eff_priv = effective_priv(access, priv_mode, mstatus);
+        eff_priv < 3
+    }
+
+    /// Translates virtual address `va` to a 32-bit physical address under Sv32,
+    /// updating PTE A/D bits in `ram` as needed.
+    #[inline]
+    pub fn translate(
+        &mut self,
+        va: u32,
+        access: AccessType,
+        priv_mode: u8,
+        mstatus: u32,
+        satp: u32,
+        ram: &mut [u8],
+    ) -> Result<u32, Trap> {
+        if (satp >> 31) == 0 {
+            return Ok(va);
+        }
+        let eff_priv = effective_priv(access, priv_mode, mstatus);
+        if eff_priv >= 3 {
+            return Ok(va);
+        }
+
+        let vpn = va >> 12;
+        let asid = ((satp >> 22) & 0x1FF) as u16;
+        let idx = (vpn as usize) & TLB_MASK;
+        let cached = self.tlb[idx];
+        if cached.valid
+            && cached.vpn == vpn
+            && cached.asid == asid
+            && check_perm(cached.pte_flags as u32, access, eff_priv, mstatus)
+            && (access != AccessType::Store || (cached.pte_flags as u32 & PTE_D) != 0)
+        {
+            return Ok(cached.ppn_base | (va & 0xFFF));
+        }
+
+        let page_fault = || match access {
+            AccessType::Fetch => Trap::InstructionPageFault(va),
+            AccessType::Load => Trap::LoadPageFault(va),
+            AccessType::Store => Trap::StorePageFault(va),
+        };
+        let access_fault = || match access {
+            AccessType::Fetch => Trap::InstructionAccessFault(va),
+            AccessType::Load => Trap::LoadAccessFault(va),
+            AccessType::Store => Trap::StoreAccessFault(va),
+        };
+
+        // Level 1 lookup
+        let root_ppn = satp & 0x3F_FFFF;
+        let vpn1 = (va >> 22) & 0x3FF;
+        let pte1_pa = match root_ppn
+            .checked_shl(12)
+            .and_then(|b| b.checked_add(vpn1 * 4))
+        {
+            Some(pa) => pa,
+            None => return Err(access_fault()),
+        };
+        let pte1 = read_ram_u32(ram, pte1_pa).ok_or_else(access_fault)?;
+        if (pte1 & PTE_V) == 0 || ((pte1 & PTE_R) == 0 && (pte1 & PTE_W) != 0) {
+            return Err(page_fault());
+        }
+
+        let (pte_pa, mut pte, is_superpage) = if (pte1 & (PTE_R | PTE_W | PTE_X)) != 0 {
+            // 4 MiB superpage: PPN[0] (bits 19:10) must be zero.
+            if ((pte1 >> 10) & 0x3FF) != 0 {
+                return Err(page_fault());
+            }
+            (pte1_pa, pte1, true)
+        } else {
+            // Level 0 lookup
+            let l0_ppn = (pte1 >> 10) & 0x3F_FFFF;
+            let vpn0 = (va >> 12) & 0x3FF;
+            let pte0_pa = match l0_ppn.checked_shl(12).and_then(|b| b.checked_add(vpn0 * 4)) {
+                Some(pa) => pa,
+                None => return Err(access_fault()),
+            };
+            let pte0 = read_ram_u32(ram, pte0_pa).ok_or_else(access_fault)?;
+            if (pte0 & PTE_V) == 0
+                || ((pte0 & PTE_R) == 0 && (pte0 & PTE_W) != 0)
+                || (pte0 & (PTE_R | PTE_W | PTE_X)) == 0
+            {
+                return Err(page_fault());
+            }
+            (pte0_pa, pte0, false)
+        };
+
+        if !check_perm(pte, access, eff_priv, mstatus) {
+            return Err(page_fault());
+        }
+
+        // Hardware A/D update (Sv32).
+        let need_a = (pte & PTE_A) == 0;
+        let need_d = access == AccessType::Store && (pte & PTE_D) == 0;
+        if need_a || need_d {
+            pte |= PTE_A;
+            if need_d {
+                pte |= PTE_D;
+            }
+            if !write_ram_u32(ram, pte_pa, pte) {
+                return Err(access_fault());
+            }
+        }
+
+        // Physical address bits [33:32] must be zero in a 32-bit physical address space.
+        if (pte >> 30) != 0 {
+            return Err(access_fault());
+        }
+
+        let ppn_base = if is_superpage {
+            ((pte >> 20) << 22) | (((va >> 12) & 0x3FF) << 12)
+        } else {
+            (pte >> 10) << 12
+        };
+
+        self.tlb[idx] = TlbEntry {
+            vpn,
+            asid,
+            ppn_base,
+            pte_flags: (pte & 0xFF) as u8,
+            valid: true,
+        };
+
+        Ok(ppn_base | (va & 0xFFF))
+    }
+}
+
+#[inline(always)]
+fn effective_priv(access: AccessType, priv_mode: u8, mstatus: u32) -> u8 {
+    if access != AccessType::Fetch && (mstatus & MSTATUS_MPRV) != 0 {
+        ((mstatus & MSTATUS_MPP_MASK) >> 11) as u8
+    } else {
+        priv_mode
+    }
+}
+
+#[inline(always)]
+fn check_perm(pte: u32, access: AccessType, eff_priv: u8, mstatus: u32) -> bool {
+    let is_user_page = (pte & PTE_U) != 0;
+    if eff_priv == 0 && !is_user_page {
+        return false;
+    }
+    if eff_priv == 1
+        && is_user_page
+        && (access == AccessType::Fetch || (mstatus & MSTATUS_SUM) == 0)
+    {
+        return false;
+    }
+
+    match access {
+        AccessType::Fetch => (pte & PTE_X) != 0,
+        AccessType::Load => {
+            (pte & PTE_R) != 0 || ((mstatus & MSTATUS_MXR) != 0 && (pte & PTE_X) != 0)
+        }
+        AccessType::Store => (pte & PTE_W) != 0,
+    }
+}
+
+#[inline(always)]
+fn read_ram_u32(ram: &[u8], pa: u32) -> Option<u32> {
+    let off = pa.checked_sub(RAM_BASE)? as usize;
+    let slice = ram.get(off..off + 4)?;
+    Some(u32::from_le_bytes(slice.try_into().unwrap()))
+}
+
+#[inline(always)]
+fn write_ram_u32(ram: &mut [u8], pa: u32, val: u32) -> bool {
+    let Some(off) = pa.checked_sub(RAM_BASE).map(|v| v as usize) else {
+        return false;
+    };
+    if off + 4 > ram.len() {
+        return false;
+    }
+    ram[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    true
+}

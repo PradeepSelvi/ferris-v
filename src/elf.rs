@@ -46,14 +46,22 @@ pub fn load_elf(bus: &mut Bus, data: &[u8]) -> Result<LoadedElf, String> {
         return Err("ELF32 header too small".to_string());
     }
     if data[4] != ELFCLASS32 {
-        return Err(format!("unsupported ELF class {} (expected ELF32)", data[4]));
+        return Err(format!(
+            "unsupported ELF class {} (expected ELF32)",
+            data[4]
+        ));
     }
     if data[5] != ELFDATA2LSB {
-        return Err(format!("unsupported ELF endianness {} (expected little-endian)", data[5]));
+        return Err(format!(
+            "unsupported ELF endianness {} (expected little-endian)",
+            data[5]
+        ));
     }
     let machine = read_u16(data, 18)?;
     if machine != EM_RISCV {
-        return Err(format!("unexpected e_machine {machine:#06x} (expected EM_RISCV 0x00f3)"));
+        return Err(format!(
+            "unexpected e_machine {machine:#06x} (expected EM_RISCV 0x00f3)"
+        ));
     }
 
     let entry = read_u32(data, 24)?;

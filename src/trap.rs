@@ -1,27 +1,35 @@
-//! Hardware exceptions and asynchronous interrupts for RV32IMA M-mode.
+//! Hardware exceptions and asynchronous interrupts for RV32IMAC (M/S/U-mode).
 
 /// Represents a synchronous exception or asynchronous interrupt raised during execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trap {
-    // Synchronous Exceptions (mcause MSB = 0)
-    InstructionAddressMisaligned(u32), // cause 0, mtval = bad target pc
-    InstructionAccessFault(u32),       // cause 1, mtval = bad pc
-    IllegalInstruction(u32),           // cause 2, mtval = raw instruction
-    Breakpoint(u32),                   // cause 3, mtval = pc
-    LoadAddressMisaligned(u32),        // cause 4, mtval = bad addr
-    LoadAccessFault(u32),              // cause 5, mtval = bad addr
-    StoreAddressMisaligned(u32),       // cause 6, mtval = bad addr
-    StoreAccessFault(u32),             // cause 7, mtval = bad addr
-    EnvironmentCallFromUMode,          // cause 8, mtval = 0
-    EnvironmentCallFromMMode,          // cause 11, mtval = 0
+    // Synchronous Exceptions (mcause/scause MSB = 0)
+    InstructionAddressMisaligned(u32), // cause 0, tval = bad target pc
+    InstructionAccessFault(u32),       // cause 1, tval = bad pc
+    IllegalInstruction(u32),           // cause 2, tval = raw instruction
+    Breakpoint(u32),                   // cause 3, tval = pc
+    LoadAddressMisaligned(u32),        // cause 4, tval = bad addr
+    LoadAccessFault(u32),              // cause 5, tval = bad addr
+    StoreAddressMisaligned(u32),       // cause 6, tval = bad addr
+    StoreAccessFault(u32),             // cause 7, tval = bad addr
+    EnvironmentCallFromUMode,          // cause 8, tval = 0
+    EnvironmentCallFromSMode,          // cause 9, tval = 0
+    EnvironmentCallFromMMode,          // cause 11, tval = 0
+    InstructionPageFault(u32),         // cause 12, tval = bad va
+    LoadPageFault(u32),                // cause 13, tval = bad va
+    StorePageFault(u32),               // cause 15, tval = bad va
 
-    // Asynchronous Interrupts (mcause MSB = 1)
-    MachineSoftwareInterrupt,          // cause 0x8000_0003
-    MachineTimerInterrupt,             // cause 0x8000_0007
+    // Asynchronous Interrupts (mcause/scause MSB = 1)
+    SupervisorSoftwareInterrupt, // cause 0x8000_0001
+    MachineSoftwareInterrupt,    // cause 0x8000_0003
+    SupervisorTimerInterrupt,    // cause 0x8000_0005
+    MachineTimerInterrupt,       // cause 0x8000_0007
+    SupervisorExternalInterrupt, // cause 0x8000_0009
+    MachineExternalInterrupt,    // cause 0x8000_000B
 }
 
 impl Trap {
-    /// Returns the architectural `mcause` encoding for this trap.
+    /// Returns the architectural `mcause`/`scause` encoding for this trap.
     #[inline]
     pub fn mcause(self) -> u32 {
         match self {
@@ -34,13 +42,21 @@ impl Trap {
             Trap::StoreAddressMisaligned(_) => 6,
             Trap::StoreAccessFault(_) => 7,
             Trap::EnvironmentCallFromUMode => 8,
+            Trap::EnvironmentCallFromSMode => 9,
             Trap::EnvironmentCallFromMMode => 11,
+            Trap::InstructionPageFault(_) => 12,
+            Trap::LoadPageFault(_) => 13,
+            Trap::StorePageFault(_) => 15,
+            Trap::SupervisorSoftwareInterrupt => 0x8000_0001,
             Trap::MachineSoftwareInterrupt => 0x8000_0003,
+            Trap::SupervisorTimerInterrupt => 0x8000_0005,
             Trap::MachineTimerInterrupt => 0x8000_0007,
+            Trap::SupervisorExternalInterrupt => 0x8000_0009,
+            Trap::MachineExternalInterrupt => 0x8000_000B,
         }
     }
 
-    /// Returns the architectural `mtval` payload for this trap.
+    /// Returns the architectural `mtval`/`stval` payload for this trap.
     #[inline]
     pub fn mtval(self) -> u32 {
         match self {
@@ -51,11 +67,19 @@ impl Trap {
             | Trap::LoadAddressMisaligned(v)
             | Trap::LoadAccessFault(v)
             | Trap::StoreAddressMisaligned(v)
-            | Trap::StoreAccessFault(v) => v,
+            | Trap::StoreAccessFault(v)
+            | Trap::InstructionPageFault(v)
+            | Trap::LoadPageFault(v)
+            | Trap::StorePageFault(v) => v,
             Trap::EnvironmentCallFromUMode
+            | Trap::EnvironmentCallFromSMode
             | Trap::EnvironmentCallFromMMode
+            | Trap::SupervisorSoftwareInterrupt
             | Trap::MachineSoftwareInterrupt
-            | Trap::MachineTimerInterrupt => 0,
+            | Trap::SupervisorTimerInterrupt
+            | Trap::MachineTimerInterrupt
+            | Trap::SupervisorExternalInterrupt
+            | Trap::MachineExternalInterrupt => 0,
         }
     }
 
@@ -64,7 +88,12 @@ impl Trap {
     pub fn is_interrupt(self) -> bool {
         matches!(
             self,
-            Trap::MachineSoftwareInterrupt | Trap::MachineTimerInterrupt
+            Trap::SupervisorSoftwareInterrupt
+                | Trap::MachineSoftwareInterrupt
+                | Trap::SupervisorTimerInterrupt
+                | Trap::MachineTimerInterrupt
+                | Trap::SupervisorExternalInterrupt
+                | Trap::MachineExternalInterrupt
         )
     }
 }

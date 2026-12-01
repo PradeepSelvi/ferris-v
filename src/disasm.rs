@@ -15,10 +15,23 @@ fn reg_name(idx: u32) -> &'static str {
 
 fn csr_name(csr: u32) -> Option<&'static str> {
     match csr {
+        0x100 => Some("sstatus"),
+        0x104 => Some("sie"),
+        0x105 => Some("stvec"),
+        0x106 => Some("scounteren"),
+        0x140 => Some("sscratch"),
+        0x141 => Some("sepc"),
+        0x142 => Some("scause"),
+        0x143 => Some("stval"),
+        0x144 => Some("sip"),
+        0x180 => Some("satp"),
         0x300 => Some("mstatus"),
         0x301 => Some("misa"),
+        0x302 => Some("medeleg"),
+        0x303 => Some("mideleg"),
         0x304 => Some("mie"),
         0x305 => Some("mtvec"),
+        0x306 => Some("mcounteren"),
         0x320 => Some("mcountinhibit"),
         0x340 => Some("mscratch"),
         0x341 => Some("mepc"),
@@ -74,7 +87,11 @@ pub fn disassemble(ir: u32, pc: u32) -> String {
                 _ => return format!(".word {ir:#010x}"),
             };
             let target = pc.wrapping_add(decode::imm_b(ir));
-            format!("{mnem} {}, {}, {target:#010x}", reg_name(rs1), reg_name(rs2))
+            format!(
+                "{mnem} {}, {}, {target:#010x}",
+                reg_name(rs1),
+                reg_name(rs2)
+            )
         }
         0x03 => {
             let mnem = match f3 {
@@ -135,7 +152,12 @@ pub fn disassemble(ir: u32, pc: u32) -> String {
                 (0x01, 0x7) => "remu",
                 _ => return format!(".word {ir:#010x}"),
             };
-            format!("{mnem} {}, {}, {}", reg_name(rd), reg_name(rs1), reg_name(rs2))
+            format!(
+                "{mnem} {}, {}, {}",
+                reg_name(rd),
+                reg_name(rs1),
+                reg_name(rs2)
+            )
         }
         0x0F => match f3 {
             0x0 => "fence".to_string(),
@@ -160,13 +182,22 @@ pub fn disassemble(ir: u32, pc: u32) -> String {
                 0x1C => "amomaxu.w",
                 _ => return format!(".word {ir:#010x}"),
             };
-            format!("{mnem} {}, {}, ({})", reg_name(rd), reg_name(rs2), reg_name(rs1))
+            format!(
+                "{mnem} {}, {}, ({})",
+                reg_name(rd),
+                reg_name(rs2),
+                reg_name(rs1)
+            )
         }
         0x73 => {
             if f3 == 0 {
+                if (ir & 0xFE00_7FFF) == 0x1200_0073 {
+                    return "sfence.vma".to_string();
+                }
                 return match ir {
                     0x0000_0073 => "ecall".to_string(),
                     0x0010_0073 => "ebreak".to_string(),
+                    0x1020_0073 => "sret".to_string(),
                     0x3020_0073 => "mret".to_string(),
                     0x1050_0073 => "wfi".to_string(),
                     _ => format!(".word {ir:#010x}"),

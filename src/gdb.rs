@@ -29,7 +29,6 @@ pub fn serve_stream(cpu: &mut Cpu, mut stream: TcpStream) -> io::Result<()> {
     let mut breakpoints: HashSet<u32> = HashSet::new();
 
     while let Some(packet) = read_packet(&mut stream)? {
-
         if packet == "?" {
             send_packet(&mut stream, "S05")?;
         } else if packet == "g" {
@@ -79,10 +78,7 @@ pub fn serve_stream(cpu: &mut Cpu, mut stream: TcpStream) -> io::Result<()> {
             }
         } else if let Some(rest) = packet.strip_prefix('P') {
             if let Some((reg_hex, val_hex)) = rest.split_once('=') {
-                match (
-                    u32::from_str_radix(reg_hex, 16),
-                    parse_le_u32(val_hex),
-                ) {
+                match (u32::from_str_radix(reg_hex, 16), parse_le_u32(val_hex)) {
                     (Ok(idx), Some(val)) if idx < 32 => {
                         cpu.set_reg(idx, val);
                         send_packet(&mut stream, "OK")?;
@@ -196,6 +192,11 @@ pub fn serve_stream(cpu: &mut Cpu, mut stream: TcpStream) -> io::Result<()> {
                 }
             }
             cpu.step();
+            // If guest hit an EBREAK with no trap handler installed (mtvec == 0), pause cleanly at mepc.
+            if cpu.csr.mcause == 3 && cpu.csr.mtvec == 0 && cpu.pc == 0 {
+                cpu.pc = cpu.csr.mepc;
+                cpu.csr.mcause = 0;
+            }
             if cpu.halted || cpu.bus.tohost_value.is_some() {
                 send_packet(&mut stream, "W00")?;
             } else {
@@ -265,6 +266,7 @@ fn continue_cpu(
     breakpoints: &HashSet<u32>,
 ) -> io::Result<&'static str> {
     stream.set_nonblocking(true)?;
+    let mut hit_ebreak = false;
     let result = loop {
         // Step at least once before re-checking the current breakpoint PC so `c` moves past it.
         if cpu.wfi {
@@ -274,6 +276,12 @@ fn continue_cpu(
         } else {
             for _ in 0..1024 {
                 cpu.step();
+                if cpu.csr.mcause == 3 && cpu.csr.mtvec == 0 && cpu.pc == 0 {
+                    cpu.pc = cpu.csr.mepc;
+                    cpu.csr.mcause = 0;
+                    hit_ebreak = true;
+                    break;
+                }
                 if cpu.halted || cpu.bus.tohost_value.is_some() {
                     break;
                 }
@@ -289,7 +297,7 @@ fn continue_cpu(
         if cpu.halted || cpu.bus.tohost_value.is_some() {
             break "W00";
         }
-        if breakpoints.contains(&cpu.pc) {
+        if hit_ebreak || breakpoints.contains(&cpu.pc) {
             break "S05";
         }
 
