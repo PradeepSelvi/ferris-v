@@ -1,6 +1,7 @@
 //! 8250/16550-compatible UART MMIO device with non-blocking host I/O.
 
 use std::io::{self, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -10,6 +11,7 @@ pub struct Uart8250 {
     rx: Option<Receiver<u8>>,
     pending: Option<u8>,
     tx_sink: Option<Arc<Mutex<Vec<u8>>>>,
+    host_exit: Arc<AtomicBool>,
     ier: u8,
     lcr: u8,
     mcr: u8,
@@ -26,31 +28,59 @@ impl Default for Uart8250 {
 
 impl Uart8250 {
     /// Creates an interactive UART backed by a background `stdin` reader thread and `stdout`.
+    /// Pressing `Ctrl+A` followed by `x` sets `host_exit_requested()` so a hung guest can exit.
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel();
+        let host_exit = Arc::new(AtomicBool::new(false));
+        let exit_flag = Arc::clone(&host_exit);
         thread::spawn(move || {
             let mut stdin = io::stdin();
             let mut buf = [0u8; 1];
+            let mut saw_ctrl_a = false;
             while stdin.read_exact(&mut buf).is_ok() {
-                if tx.send(buf[0]).is_err() {
+                let b = buf[0];
+                if saw_ctrl_a {
+                    saw_ctrl_a = false;
+                    if b == b'x' || b == b'X' {
+                        exit_flag.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    if tx.send(0x01).is_err() || tx.send(b).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                if b == 0x01 {
+                    saw_ctrl_a = true;
+                    continue;
+                }
+                if tx.send(b).is_err() {
                     break;
                 }
             }
+            if saw_ctrl_a {
+                let _ = tx.send(0x01);
+            }
         });
-        Self::with_channel(Some(rx), None)
+        Self::with_channel(Some(rx), None, host_exit)
     }
 
     /// Creates a headless UART for tests that captures transmitted bytes in memory and reads
     /// from an optional `mpsc::Receiver<u8>`.
     pub fn new_headless(rx: Option<Receiver<u8>>, tx_sink: Option<Arc<Mutex<Vec<u8>>>>) -> Self {
-        Self::with_channel(rx, tx_sink)
+        Self::with_channel(rx, tx_sink, Arc::new(AtomicBool::new(false)))
     }
 
-    fn with_channel(rx: Option<Receiver<u8>>, tx_sink: Option<Arc<Mutex<Vec<u8>>>>) -> Self {
+    fn with_channel(
+        rx: Option<Receiver<u8>>,
+        tx_sink: Option<Arc<Mutex<Vec<u8>>>>,
+        host_exit: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             rx,
             pending: None,
             tx_sink,
+            host_exit,
             ier: 0,
             lcr: 0,
             mcr: 0,
@@ -58,6 +88,12 @@ impl Uart8250 {
             dll: 0,
             dlm: 0,
         }
+    }
+
+    /// Returns `true` if the user pressed `Ctrl+A` followed by `x` on the host console.
+    #[inline]
+    pub fn host_exit_requested(&self) -> bool {
+        self.host_exit.load(Ordering::Relaxed)
     }
 
     /// Polls the background receiver channel if no byte is currently buffered.

@@ -12,10 +12,12 @@ use rv32ima_rs::cpu::Cpu;
 use rv32ima_rs::elf;
 use rv32ima_rs::gdb;
 use rv32ima_rs::uart::Uart8250;
+use rv32ima_rs::virtio::VirtioBlk;
 
 struct Config {
     image_path: String,
     dtb_path: Option<String>,
+    disk_path: Option<String>,
     ram_size: usize,
     use_tohost: bool,
     max_steps: Option<u64>,
@@ -34,6 +36,7 @@ fn print_usage(bin: &str) {
          \n\
          Options:\n\
          \x20 --dtb <path>        Device Tree Blob path\n\
+         \x20 --disk <path>       Attach raw disk image via VirtIO-blk (0x1000_1000)\n\
          \x20 --ram-mb <N>        RAM size in MiB (default: 64)\n\
          \x20 --tohost            Enable HTIF tohost termination for riscv-tests ELFs\n\
          \x20 --max-steps <N>     Stop after executing at most N instructions\n\
@@ -54,6 +57,7 @@ fn parse_args() -> Result<Config, i32> {
 
     let mut image_path: Option<String> = None;
     let mut dtb_path: Option<String> = None;
+    let mut disk_path: Option<String> = None;
     let mut ram_size = RAM_SIZE;
     let mut use_tohost = false;
     let mut max_steps = None;
@@ -79,6 +83,14 @@ fn parse_args() -> Result<Config, i32> {
                     1
                 })?;
                 dtb_path = Some(path.clone());
+            }
+            "--disk" => {
+                i += 1;
+                let path = args.get(i).ok_or_else(|| {
+                    eprintln!("Error: --disk requires a file path");
+                    1
+                })?;
+                disk_path = Some(path.clone());
             }
             "--ram-mb" => {
                 i += 1;
@@ -170,6 +182,7 @@ fn parse_args() -> Result<Config, i32> {
     Ok(Config {
         image_path,
         dtb_path,
+        disk_path,
         ram_size,
         use_tohost,
         max_steps,
@@ -183,9 +196,17 @@ fn parse_args() -> Result<Config, i32> {
     })
 }
 
-fn load_machine(cfg: &Config, image_bytes: &[u8], dtb_bytes: Option<&[u8]>) -> Result<Cpu, String> {
+fn load_machine(
+    cfg: &Config,
+    image_bytes: &[u8],
+    dtb_bytes: Option<&[u8]>,
+    disk_bytes: Option<Vec<u8>>,
+) -> Result<Cpu, String> {
     let mut bus = Bus::with_ram_size(cfg.ram_size, Uart8250::new());
     bus.strict_align = cfg.strict_align;
+    if let Some(disk) = disk_bytes {
+        bus.virtio = VirtioBlk::with_disk(disk);
+    }
     let mut cpu = Cpu::new(bus);
     cpu.cache_enabled = !cfg.no_cache;
     cpu.set_enable_c(cfg.enable_c);
@@ -225,6 +246,8 @@ struct RawTerminalGuard {
     saved_stty: Option<String>,
     #[cfg(windows)]
     saved_in_mode: Option<(isize, u32)>,
+    #[cfg(windows)]
+    saved_out_mode: Option<(isize, u32)>,
 }
 
 impl RawTerminalGuard {
@@ -235,6 +258,8 @@ impl RawTerminalGuard {
                 saved_stty: None,
                 #[cfg(windows)]
                 saved_in_mode: None,
+                #[cfg(windows)]
+                saved_out_mode: None,
             };
         }
 
@@ -254,9 +279,11 @@ impl RawTerminalGuard {
         #[cfg(windows)]
         {
             const STD_INPUT_HANDLE: u32 = -10i32 as u32;
+            const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
             const ENABLE_PROCESSED_INPUT: u32 = 0x0001;
             const ENABLE_LINE_INPUT: u32 = 0x0002;
             const ENABLE_ECHO_INPUT: u32 = 0x0004;
+            const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
 
             extern "system" {
                 fn GetStdHandle(nStdHandle: u32) -> isize;
@@ -265,17 +292,33 @@ impl RawTerminalGuard {
             }
 
             let mut saved_in_mode = None;
+            let mut saved_out_mode = None;
             unsafe {
-                let handle = GetStdHandle(STD_INPUT_HANDLE);
+                let in_handle = GetStdHandle(STD_INPUT_HANDLE);
                 let mut mode = 0u32;
-                if handle != 0 && handle != -1 && GetConsoleMode(handle, &mut mode) != 0 {
-                    let raw = mode & !(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT);
-                    if SetConsoleMode(handle, raw) != 0 {
-                        saved_in_mode = Some((handle, mode));
+                if in_handle != 0 && in_handle != -1 && GetConsoleMode(in_handle, &mut mode) != 0 {
+                    let raw =
+                        mode & !(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT);
+                    if SetConsoleMode(in_handle, raw) != 0 {
+                        saved_in_mode = Some((in_handle, mode));
+                    }
+                }
+                let out_handle = GetStdHandle(STD_OUTPUT_HANDLE);
+                let mut out_mode = 0u32;
+                if out_handle != 0
+                    && out_handle != -1
+                    && GetConsoleMode(out_handle, &mut out_mode) != 0
+                {
+                    let vt = out_mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+                    if SetConsoleMode(out_handle, vt) != 0 {
+                        saved_out_mode = Some((out_handle, out_mode));
                     }
                 }
             }
-            Self { saved_in_mode }
+            Self {
+                saved_in_mode,
+                saved_out_mode,
+            }
         }
 
         #[cfg(not(any(unix, windows)))]
@@ -293,12 +336,19 @@ impl Drop for RawTerminalGuard {
         }
 
         #[cfg(windows)]
-        if let Some((handle, mode)) = self.saved_in_mode {
+        {
             extern "system" {
                 fn SetConsoleMode(hConsoleHandle: isize, dwMode: u32) -> i32;
             }
-            unsafe {
-                let _ = SetConsoleMode(handle, mode);
+            if let Some((handle, mode)) = self.saved_in_mode {
+                unsafe {
+                    let _ = SetConsoleMode(handle, mode);
+                }
+            }
+            if let Some((handle, mode)) = self.saved_out_mode {
+                unsafe {
+                    let _ = SetConsoleMode(handle, mode);
+                }
             }
         }
     }
@@ -329,17 +379,30 @@ fn main() -> ExitCode {
         None => None,
     };
 
-    let _raw_guard = RawTerminalGuard::enter(cfg.no_raw || cfg.use_tohost || cfg.gdb_addr.is_some());
+    let disk_bytes = match &cfg.disk_path {
+        Some(path) => match fs::read(path) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                eprintln!("Failed to read disk '{path}': {e}");
+                return ExitCode::from(1);
+            }
+        },
+        None => None,
+    };
+
+    let _raw_guard =
+        RawTerminalGuard::enter(cfg.no_raw || cfg.use_tohost || cfg.gdb_addr.is_some());
     let run_start = Instant::now();
 
     loop {
-        let mut cpu = match load_machine(&cfg, &image_bytes, dtb_bytes.as_deref()) {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("Initialization error: {e}");
-                return ExitCode::from(1);
-            }
-        };
+        let mut cpu =
+            match load_machine(&cfg, &image_bytes, dtb_bytes.as_deref(), disk_bytes.clone()) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("Initialization error: {e}");
+                    return ExitCode::from(1);
+                }
+            };
 
         if let Some(addr) = &cfg.gdb_addr {
             if let Err(e) = gdb::serve(&mut cpu, addr) {
@@ -360,7 +423,7 @@ fn main() -> ExitCode {
 
         let mut total_steps = 0u64;
         loop {
-            if cpu.halted || cpu.bus.tohost_value.is_some() {
+            if cpu.halted || cpu.bus.tohost_value.is_some() || cpu.bus.uart.host_exit_requested() {
                 break;
             }
             if let Some(limit) = cfg.max_steps {
@@ -401,7 +464,10 @@ fn main() -> ExitCode {
             if tohost == 1 {
                 return ExitCode::SUCCESS;
             }
-            eprintln!("Test failed with tohost = {tohost:#010x} (code {})", tohost >> 1);
+            eprintln!(
+                "Test failed with tohost = {tohost:#010x} (code {})",
+                tohost >> 1
+            );
             return ExitCode::from(1);
         }
 

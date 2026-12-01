@@ -1,25 +1,72 @@
-//! Machine-mode Control & Status Registers (CSRs) for RV32IMA.
+//! Machine and Supervisor Control & Status Registers (CSRs) for RV32IMA/IMAC.
 
+pub const MSTATUS_SIE: u32 = 1 << 1;
 pub const MSTATUS_MIE: u32 = 1 << 3;
+pub const MSTATUS_SPIE: u32 = 1 << 5;
 pub const MSTATUS_MPIE: u32 = 1 << 7;
+pub const MSTATUS_SPP: u32 = 1 << 8;
 pub const MSTATUS_MPP_MASK: u32 = 3 << 11;
 pub const MSTATUS_MPP_M: u32 = 3 << 11;
+pub const MSTATUS_MPRV: u32 = 1 << 17;
+pub const MSTATUS_SUM: u32 = 1 << 18;
+pub const MSTATUS_MXR: u32 = 1 << 19;
 
+/// `sstatus` exposes the supervisor-visible subset of `mstatus`.
+pub const SSTATUS_MASK: u32 = MSTATUS_SIE
+    | MSTATUS_SPIE
+    | MSTATUS_SPP
+    | (3 << 9)   // VS
+    | (3 << 13)  // FS
+    | (3 << 15)  // XS
+    | MSTATUS_SUM
+    | MSTATUS_MXR;
+
+/// Writable `mstatus` bits across M/S/U modes.
+pub const MSTATUS_WRITE_MASK: u32 =
+    SSTATUS_MASK | MSTATUS_MIE | MSTATUS_MPIE | MSTATUS_MPP_MASK | MSTATUS_MPRV;
+
+pub const MIE_SSIE: u32 = 1 << 1;
 pub const MIE_MSIE: u32 = 1 << 3;
+pub const MIE_STIE: u32 = 1 << 5;
 pub const MIE_MTIE: u32 = 1 << 7;
-pub const MIP_MSIP: u32 = 1 << 3;
-pub const MIP_MTIP: u32 = 1 << 7;
+pub const MIE_SEIE: u32 = 1 << 9;
+pub const MIE_MEIE: u32 = 1 << 11;
 
-/// Architectural `misa` for RV32IMA+U: MXL=1 (32-bit), extensions A (0), I (8), M (12), U (20).
-pub const MISA_RV32IMA: u32 = 0x4010_1101;
-/// Architectural `misa` with `C` (bit 2) enabled: RV32IMAC+U.
-pub const MISA_RV32IMAC: u32 = 0x4010_1105;
+pub const MIP_SSIP: u32 = 1 << 1;
+pub const MIP_MSIP: u32 = 1 << 3;
+pub const MIP_STIP: u32 = 1 << 5;
+pub const MIP_MTIP: u32 = 1 << 7;
+pub const MIP_SEIP: u32 = 1 << 9;
+pub const MIP_MEIP: u32 = 1 << 11;
+
+pub const MIP_SW_WRITABLE: u32 = MIP_SSIP | MIP_STIP | MIP_SEIP;
+
+/// Architectural `misa` for RV32IMA+S+U: MXL=1, A (0), I (8), M (12), S (18), U (20).
+pub const MISA_RV32IMA: u32 = 0x4014_1101;
+/// Architectural `misa` with `C` (bit 2) enabled: RV32IMAC+S+U.
+pub const MISA_RV32IMAC: u32 = 0x4014_1105;
 
 pub mod addr {
+    // Supervisor CSRs
+    pub const SSTATUS: u32 = 0x100;
+    pub const SIE: u32 = 0x104;
+    pub const STVEC: u32 = 0x105;
+    pub const SCOUNTEREN: u32 = 0x106;
+    pub const SSCRATCH: u32 = 0x140;
+    pub const SEPC: u32 = 0x141;
+    pub const SCAUSE: u32 = 0x142;
+    pub const STVAL: u32 = 0x143;
+    pub const SIP: u32 = 0x144;
+    pub const SATP: u32 = 0x180;
+
+    // Machine CSRs
     pub const MSTATUS: u32 = 0x300;
     pub const MISA: u32 = 0x301;
+    pub const MEDELEG: u32 = 0x302;
+    pub const MIDELEG: u32 = 0x303;
     pub const MIE: u32 = 0x304;
     pub const MTVEC: u32 = 0x305;
+    pub const MCOUNTEREN: u32 = 0x306;
     pub const MCOUNTINHIBIT: u32 = 0x320;
     pub const MSCRATCH: u32 = 0x340;
     pub const MEPC: u32 = 0x341;
@@ -49,19 +96,31 @@ pub mod addr {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CsrWriteError;
 
-/// Machine-mode CSR register file.
+/// Machine & Supervisor CSR register file.
 #[derive(Debug, Clone)]
 pub struct CsrFile {
     pub mstatus: u32,
     pub misa: u32,
+    pub medeleg: u32,
+    pub mideleg: u32,
     pub mie: u32,
     pub mtvec: u32,
+    pub mcounteren: u32,
     pub mcountinhibit: u32,
     pub mscratch: u32,
     pub mepc: u32,
     pub mcause: u32,
     pub mtval: u32,
     pub mip: u32,
+
+    pub stvec: u32,
+    pub scounteren: u32,
+    pub sscratch: u32,
+    pub sepc: u32,
+    pub scause: u32,
+    pub stval: u32,
+    pub satp: u32,
+
     pub ialign_mask: u32,
 }
 
@@ -72,19 +131,29 @@ impl Default for CsrFile {
 }
 
 impl CsrFile {
-    /// Initializes CSRs at reset (M-mode, interrupts disabled, `misa = RV32IMA`).
+    /// Initializes CSRs at reset (M-mode, interrupts disabled, `misa = RV32IMA+S+U`).
     pub fn new() -> Self {
         Self {
             mstatus: MSTATUS_MPP_M,
             misa: MISA_RV32IMA,
+            medeleg: 0,
+            mideleg: 0,
             mie: 0,
             mtvec: 0,
+            mcounteren: 0,
             mcountinhibit: 0,
             mscratch: 0,
             mepc: 0,
             mcause: 0,
             mtval: 0,
             mip: 0,
+            stvec: 0,
+            scounteren: 0,
+            sscratch: 0,
+            sepc: 0,
+            scause: 0,
+            stval: 0,
+            satp: 0,
             ialign_mask: !0x3,
         }
     }
@@ -92,10 +161,24 @@ impl CsrFile {
     /// Reads a CSR by 12-bit address, returning `None` if unimplemented.
     pub fn read(&self, csr: u32, mtime: u64, instret: u64) -> Option<u32> {
         match csr {
+            addr::SSTATUS => Some(self.mstatus & SSTATUS_MASK),
+            addr::SIE => Some(self.mie & self.mideleg),
+            addr::STVEC => Some(self.stvec),
+            addr::SCOUNTEREN => Some(self.scounteren),
+            addr::SSCRATCH => Some(self.sscratch),
+            addr::SEPC => Some(self.sepc),
+            addr::SCAUSE => Some(self.scause),
+            addr::STVAL => Some(self.stval),
+            addr::SIP => Some(self.mip & self.mideleg),
+            addr::SATP => Some(self.satp),
+
             addr::MSTATUS => Some(self.mstatus),
             addr::MISA => Some(self.misa),
+            addr::MEDELEG => Some(self.medeleg),
+            addr::MIDELEG => Some(self.mideleg),
             addr::MIE => Some(self.mie),
             addr::MTVEC => Some(self.mtvec),
+            addr::MCOUNTEREN => Some(self.mcounteren),
             addr::MCOUNTINHIBIT => Some(self.mcountinhibit),
             addr::MSCRATCH => Some(self.mscratch),
             addr::MEPC => Some(self.mepc),
@@ -123,25 +206,81 @@ impl CsrFile {
         }
 
         match csr {
-            addr::MSTATUS => {
-                // Keep MIE (bit 3), MPIE (bit 7), and WARL MPP (bits 12:11: M=3 or U=0).
-                let mpp = if ((val >> 11) & 0x3) == 3 { MSTATUS_MPP_M } else { 0 };
-                self.mstatus = (val & (MSTATUS_MIE | MSTATUS_MPIE)) | mpp;
+            addr::SSTATUS => {
+                self.mstatus = (self.mstatus & !SSTATUS_MASK) | (val & SSTATUS_MASK);
                 Ok(())
             }
-            addr::MISA => {
-                // WARL: writes to misa are ignored on fixed-ISA implementations.
+            addr::SIE => {
+                let mask = self.mideleg & (MIE_SSIE | MIE_STIE | MIE_SEIE);
+                self.mie = (self.mie & !mask) | (val & mask);
+                Ok(())
+            }
+            addr::STVEC => {
+                let mode = val & 0x3;
+                let clamped = if mode <= 1 { mode } else { 0 };
+                self.stvec = (val & !0x3) | clamped;
+                Ok(())
+            }
+            addr::SCOUNTEREN => {
+                self.scounteren = val;
+                Ok(())
+            }
+            addr::SSCRATCH => {
+                self.sscratch = val;
+                Ok(())
+            }
+            addr::SEPC => {
+                self.sepc = val & self.ialign_mask;
+                Ok(())
+            }
+            addr::SCAUSE => {
+                self.scause = val;
+                Ok(())
+            }
+            addr::STVAL => {
+                self.stval = val;
+                Ok(())
+            }
+            addr::SIP => {
+                let mask = self.mideleg & MIP_SSIP;
+                self.mip = (self.mip & !mask) | (val & mask);
+                Ok(())
+            }
+            addr::SATP => {
+                // Modes 0 (Bare) and 1 (Sv32) are valid; store full ASID + PPN + MODE.
+                self.satp = val;
+                Ok(())
+            }
+
+            addr::MSTATUS => {
+                // Clamp MPP (bits 12:11) to valid modes: 0 (U), 1 (S), or 3 (M); 2 is reserved.
+                let raw_mpp = (val >> 11) & 0x3;
+                let mpp = if raw_mpp == 2 { 0 } else { raw_mpp << 11 };
+                self.mstatus = (val & (MSTATUS_WRITE_MASK & !MSTATUS_MPP_MASK)) | mpp;
+                Ok(())
+            }
+            addr::MISA => Ok(()),
+            addr::MEDELEG => {
+                // Bit 11 (M-mode ecall) is never delegatable per RISC-V spec.
+                self.medeleg = val & !(1 << 11);
+                Ok(())
+            }
+            addr::MIDELEG => {
+                self.mideleg = val & (MIP_SSIP | MIP_STIP | MIP_SEIP);
                 Ok(())
             }
             addr::MIE => {
-                self.mie = val & (MIE_MSIE | MIE_MTIE);
+                self.mie = val & (MIE_SSIE | MIE_MSIE | MIE_STIE | MIE_MTIE | MIE_SEIE | MIE_MEIE);
                 Ok(())
             }
             addr::MTVEC => {
-                // Modes 0 (Direct) and 1 (Vectored) are supported; mask bit 1 if >=2.
                 let mode = val & 0x3;
                 let clamped_mode = if mode <= 1 { mode } else { 0 };
                 self.mtvec = (val & !0x3) | clamped_mode;
+                Ok(())
+            }
+            addr::MCOUNTEREN => {
+                self.mcounteren = val;
                 Ok(())
             }
             addr::MCOUNTINHIBIT => {
@@ -165,13 +304,10 @@ impl CsrFile {
                 Ok(())
             }
             addr::MIP => {
-                // MSIP/MTIP are driven by CLINT; software writes to MIP are ignored here.
+                self.mip = (self.mip & !MIP_SW_WRITABLE) | (val & MIP_SW_WRITABLE);
                 Ok(())
             }
-            addr::MCYCLE | addr::MINSTRET | addr::MCYCLEH | addr::MINSTRETH => {
-                // Writable counter aliases accepted cleanly.
-                Ok(())
-            }
+            addr::MCYCLE | addr::MINSTRET | addr::MCYCLEH | addr::MINSTRETH => Ok(()),
             _ => Err(CsrWriteError),
         }
     }

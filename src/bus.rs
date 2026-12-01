@@ -1,14 +1,22 @@
 //! Physical memory bus routing RAM, 8250 UART, CLINT, SYSCON, and optional HTIF `tohost`.
 
 use crate::clint::Clint;
+use crate::plic::Plic;
 use crate::trap::Trap;
 use crate::uart::Uart8250;
+use crate::virtio::VirtioBlk;
 
 pub const RAM_BASE: u32 = 0x8000_0000;
 pub const RAM_SIZE: usize = 64 * 1024 * 1024;
 
+pub const PLIC_BASE: u32 = 0x0C00_0000;
+pub const PLIC_END: u32 = 0x0FFF_FFFF;
+
 pub const UART_BASE: u32 = 0x1000_0000;
 pub const UART_END: u32 = 0x1000_00FF;
+
+pub const VIRTIO_BASE: u32 = 0x1000_1000;
+pub const VIRTIO_END: u32 = 0x1000_1FFF;
 
 pub const CLINT_BASE: u32 = 0x1100_0000;
 pub const CLINT_END: u32 = 0x1100_FFFF;
@@ -34,6 +42,8 @@ pub struct Bus {
     pub ram: Vec<u8>,
     pub uart: Uart8250,
     pub clint: Clint,
+    pub plic: Plic,
+    pub virtio: VirtioBlk,
     pub syscon_action: Option<SysconAction>,
     pub tohost_addr: Option<u32>,
     pub tohost_value: Option<u32>,
@@ -59,6 +69,8 @@ impl Bus {
             ram: vec![0u8; ram_size],
             uart,
             clint: Clint::new(),
+            plic: Plic::new(),
+            virtio: VirtioBlk::empty(),
             syscon_action: None,
             tohost_addr: None,
             tohost_value: None,
@@ -77,9 +89,12 @@ impl Bus {
     /// as well as a preceding halfword slot for 32-bit instructions aligned at `addr - 2`.
     #[inline(always)]
     fn invalidate_icache_addr(&mut self, addr: u32, size: u32) {
-        self.icache_tags[((addr >> 1) as usize) & ICACHE_MASK] = u32::MAX;
         self.icache_tags[((addr.wrapping_sub(2) >> 1) as usize) & ICACHE_MASK] = u32::MAX;
+        self.icache_tags[((addr >> 1) as usize) & ICACHE_MASK] = u32::MAX;
         if size > 1 {
+            if size >= 3 {
+                self.icache_tags[((addr.wrapping_add(2) >> 1) as usize) & ICACHE_MASK] = u32::MAX;
+            }
             self.icache_tags[((addr.wrapping_add(size - 1) >> 1) as usize) & ICACHE_MASK] =
                 u32::MAX;
         }
@@ -202,7 +217,9 @@ impl Bus {
             return Err(Trap::LoadAddressMisaligned(addr));
         }
         match addr {
+            PLIC_BASE..=PLIC_END => Ok(self.plic.read32(addr - PLIC_BASE)),
             UART_BASE..=UART_END => Ok(self.uart.read8(addr - UART_BASE) as u32),
+            VIRTIO_BASE..=VIRTIO_END => Ok(self.virtio.read32(addr - VIRTIO_BASE)),
             CLINT_BASE..=CLINT_END => Ok(self.clint.read32(addr - CLINT_BASE)),
             SYSCON_BASE..=SYSCON_END => Ok(0),
             _ => Err(Trap::LoadAccessFault(addr)),
@@ -279,8 +296,22 @@ impl Bus {
             return Err(Trap::StoreAddressMisaligned(addr));
         }
         match addr {
+            PLIC_BASE..=PLIC_END => {
+                self.plic.write32(addr - PLIC_BASE, val);
+                self.plic.set_source(1, self.virtio.irq_pending());
+                Ok(())
+            }
             UART_BASE..=UART_END => {
                 self.uart.write8(addr - UART_BASE, val as u8);
+                Ok(())
+            }
+            VIRTIO_BASE..=VIRTIO_END => {
+                let off = addr - VIRTIO_BASE;
+                self.virtio.write32(off, val, &mut self.ram);
+                if off == 0x050 {
+                    self.invalidate_icache_all();
+                }
+                self.plic.set_source(1, self.virtio.irq_pending());
                 Ok(())
             }
             CLINT_BASE..=CLINT_END => {

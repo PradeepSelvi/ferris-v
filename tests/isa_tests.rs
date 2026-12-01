@@ -4,7 +4,10 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use rv32ima_rs::bus::{Bus, CLINT_BASE, RAM_BASE, SYSCON_BASE, SYSCON_POWEROFF, SYSCON_REBOOT, UART_BASE};
+use rv32ima_rs::bus::{
+    Bus, CLINT_BASE, PLIC_BASE, RAM_BASE, SYSCON_BASE, SYSCON_POWEROFF, SYSCON_REBOOT, UART_BASE,
+    VIRTIO_BASE,
+};
 use rv32ima_rs::cpu::Cpu;
 use rv32ima_rs::csr::addr as csr_addr;
 use rv32ima_rs::decode;
@@ -13,6 +16,7 @@ use rv32ima_rs::elf;
 use rv32ima_rs::gdb;
 use rv32ima_rs::rvc;
 use rv32ima_rs::uart::Uart8250;
+use rv32ima_rs::virtio::VirtioBlk;
 
 // --- Minimal RV32IMA Instruction Encoders for Self-Contained Tests ---
 
@@ -129,14 +133,14 @@ fn decode_immediates_and_fields() {
 #[test]
 fn rv32i_x0_wrapping_and_shifts() {
     let prog = [
-        enc_i(123, 0, 0, 0, 0x13),               // ADDI x0, x0, 123 (must stay 0)
-        enc_u(0x8000_0000, 1, 0x37),             // LUI x1, 0x80000000 (i32::MIN)
-        enc_i(-1, 0, 0, 2, 0x13),                // ADDI x2, x0, -1
-        enc_r(0x20, 2, 1, 0, 3, 0x33),           // SUB x3, x1, x2 => 0x8000_0001
-        enc_r(0x00, 2, 1, 0, 4, 0x33),           // ADD x4, x1, x2 => 0x7FFF_FFFF (wrap)
-        enc_i(33, 0, 0, 5, 0x13),                // ADDI x5, x0, 33 (shamt & 0x1F == 1)
-        enc_r(0x20, 5, 1, 5, 6, 0x33),           // SRA x6, x1, x5 => 0xC000_0000
-        enc_r(0x00, 5, 1, 5, 7, 0x33),           // SRL x7, x1, x5 => 0x4000_0000
+        enc_i(123, 0, 0, 0, 0x13),     // ADDI x0, x0, 123 (must stay 0)
+        enc_u(0x8000_0000, 1, 0x37),   // LUI x1, 0x80000000 (i32::MIN)
+        enc_i(-1, 0, 0, 2, 0x13),      // ADDI x2, x0, -1
+        enc_r(0x20, 2, 1, 0, 3, 0x33), // SUB x3, x1, x2 => 0x8000_0001
+        enc_r(0x00, 2, 1, 0, 4, 0x33), // ADD x4, x1, x2 => 0x7FFF_FFFF (wrap)
+        enc_i(33, 0, 0, 5, 0x13),      // ADDI x5, x0, 33 (shamt & 0x1F == 1)
+        enc_r(0x20, 5, 1, 5, 6, 0x33), // SRA x6, x1, x5 => 0xC000_0000
+        enc_r(0x00, 5, 1, 5, 7, 0x33), // SRL x7, x1, x5 => 0x4000_0000
     ];
     let (mut cpu, _) = make_cpu(&prog);
     cpu.run_steps(prog.len() as u64);
@@ -151,16 +155,16 @@ fn rv32i_x0_wrapping_and_shifts() {
 #[test]
 fn rv32i_branches_jumps_and_alignment() {
     let prog = [
-        enc_u(0x8000_0000, 1, 0x37),             // 0x00: x1 = i32::MIN
-        enc_i(1, 0, 0, 2, 0x13),                 // 0x04: x2 = 1
-        enc_b(8, 2, 1, 0x4),                     // 0x08: BLT x1, x2 -> jump +8 (0x10)
-        enc_i(99, 0, 0, 10, 0x13),               // 0x0C: skipped
-        enc_b(8, 1, 2, 0x7),                     // 0x10: BGEU x2, x1 -> NOT taken (1 < 0x8000_0000)
-        enc_i(42, 0, 0, 10, 0x13),               // 0x14: executed -> x10 = 42
-        enc_j(8, 11),                            // 0x18: JAL x11, +8 (to 0x20), x11 = 0x8000_001C
-        enc_i(77, 0, 0, 10, 0x13),               // 0x1C: skipped
-        enc_i(1, 11, 0, 12, 0x13),               // 0x20: x12 = 0x8000_001D (odd bit 0)
-        enc_i(4, 12, 0, 13, 0x67),               // 0x24: JALR x13, x12, 4 => (0x8000_0021 & !1)=0x8000_0020 (Wait: let's jump forward!)
+        enc_u(0x8000_0000, 1, 0x37), // 0x00: x1 = i32::MIN
+        enc_i(1, 0, 0, 2, 0x13),     // 0x04: x2 = 1
+        enc_b(8, 2, 1, 0x4),         // 0x08: BLT x1, x2 -> jump +8 (0x10)
+        enc_i(99, 0, 0, 10, 0x13),   // 0x0C: skipped
+        enc_b(8, 1, 2, 0x7),         // 0x10: BGEU x2, x1 -> NOT taken (1 < 0x8000_0000)
+        enc_i(42, 0, 0, 10, 0x13),   // 0x14: executed -> x10 = 42
+        enc_j(8, 11),                // 0x18: JAL x11, +8 (to 0x20), x11 = 0x8000_001C
+        enc_i(77, 0, 0, 10, 0x13),   // 0x1C: skipped
+        enc_i(1, 11, 0, 12, 0x13),   // 0x20: x12 = 0x8000_001D (odd bit 0)
+        enc_i(4, 12, 0, 13, 0x67), // 0x24: JALR x13, x12, 4 => (0x8000_0021 & !1)=0x8000_0020 (Wait: let's jump forward!)
     ];
     let (mut cpu, _) = make_cpu(&prog);
     cpu.run_steps(6);
@@ -169,11 +173,11 @@ fn rv32i_branches_jumps_and_alignment() {
 
     // Test JALR clearing LSB & !1 without faulting when aligned to 4
     let prog2 = [
-        enc_u(RAM_BASE, 1, 0x37),                // 0x00: x1 = 0x8000_0000
-        enc_i(0x11, 1, 0, 1, 0x13),              // 0x04: x1 = 0x8000_0011
-        enc_i(0, 1, 0, 2, 0x67),                 // 0x08: JALR x2, x1, 0 => target 0x8000_0010, x2 = 0x8000_000C
-        enc_i(0, 0, 0, 0, 0x13),                 // 0x0C: NOP
-        enc_i(55, 0, 0, 3, 0x13),                // 0x10: x3 = 55
+        enc_u(RAM_BASE, 1, 0x37),   // 0x00: x1 = 0x8000_0000
+        enc_i(0x11, 1, 0, 1, 0x13), // 0x04: x1 = 0x8000_0011
+        enc_i(0, 1, 0, 2, 0x67),    // 0x08: JALR x2, x1, 0 => target 0x8000_0010, x2 = 0x8000_000C
+        enc_i(0, 0, 0, 0, 0x13),    // 0x0C: NOP
+        enc_i(55, 0, 0, 3, 0x13),   // 0x10: x3 = 55
     ];
     let (mut cpu2, _) = make_cpu(&prog2);
     cpu2.run_steps(4);
@@ -184,41 +188,43 @@ fn rv32i_branches_jumps_and_alignment() {
 #[test]
 fn rv32i_misaligned_taken_jump_traps_without_clobbering_rd() {
     let prog = [
-        enc_u(RAM_BASE, 1, 0x37),                // 0x00: x1 = RAM_BASE
-        enc_i(0x20, 1, 0, 1, 0x13),              // 0x04: x1 = trap_handler (RAM_BASE + 0x20)
-        enc_csr(csr_addr::MTVEC, 1, 1, 0),       // 0x08: CSRRW x0, mtvec, x1
-        enc_i(0x77, 0, 0, 5, 0x13),              // 0x0C: x5 = 0x77
-        enc_j(2, 5),                             // 0x10: JAL x5, +2 (misaligned!)
-        0, 0, 0,
+        enc_u(RAM_BASE, 1, 0x37),          // 0x00: x1 = RAM_BASE
+        enc_i(0x20, 1, 0, 1, 0x13),        // 0x04: x1 = trap_handler (RAM_BASE + 0x20)
+        enc_csr(csr_addr::MTVEC, 1, 1, 0), // 0x08: CSRRW x0, mtvec, x1
+        enc_i(0x77, 0, 0, 5, 0x13),        // 0x0C: x5 = 0x77
+        enc_j(2, 5),                       // 0x10: JAL x5, +2 (misaligned!)
+        0,
+        0,
+        0,
         // 0x20: trap handler
-        enc_csr(csr_addr::MCAUSE, 0, 2, 6),      // 0x20: CSRRS x6, mcause, x0
-        enc_csr(csr_addr::MTVAL, 0, 2, 7),       // 0x24: CSRRS x7, mtval, x0
+        enc_csr(csr_addr::MCAUSE, 0, 2, 6), // 0x20: CSRRS x6, mcause, x0
+        enc_csr(csr_addr::MTVAL, 0, 2, 7),  // 0x24: CSRRS x7, mtval, x0
     ];
     let (mut cpu, _) = make_cpu(&prog);
     cpu.run_steps(7);
 
     assert_eq!(cpu.reg(5), 0x77); // rd was NOT overwritten by failed JAL
-    assert_eq!(cpu.reg(6), 0);    // mcause = 0 (InstructionAddressMisaligned)
+    assert_eq!(cpu.reg(6), 0); // mcause = 0 (InstructionAddressMisaligned)
     assert_eq!(cpu.reg(7), RAM_BASE + 0x12); // mtval = bad target PC
 }
 
 #[test]
 fn rv32m_mul_div_rem_edge_cases() {
     let prog = [
-        enc_u(0x8000_0000, 1, 0x37),             // x1 = i32::MIN (0x8000_0000)
-        enc_i(-1, 0, 0, 2, 0x13),                // x2 = -1 (0xFFFF_FFFF)
-        enc_i(0, 0, 0, 3, 0x13),                 // x3 = 0
-        enc_i(7, 0, 0, 4, 0x13),                 // x4 = 7
-        enc_r(0x01, 2, 1, 4, 10, 0x33),          // DIV x10, i32::MIN, -1 => 0x8000_0000
-        enc_r(0x01, 2, 1, 6, 11, 0x33),          // REM x11, i32::MIN, -1 => 0
-        enc_r(0x01, 3, 4, 4, 12, 0x33),          // DIV x12, 7, 0 => -1 (0xFFFF_FFFF)
-        enc_r(0x01, 3, 4, 5, 13, 0x33),          // DIVU x13, 7, 0 => 0xFFFF_FFFF
-        enc_r(0x01, 3, 4, 6, 14, 0x33),          // REM x14, 7, 0 => 7
-        enc_r(0x01, 3, 4, 7, 15, 0x33),          // REMU x15, 7, 0 => 7
-        enc_r(0x01, 2, 1, 1, 16, 0x33),          // MULH x16, -2^31, -1 => 0
-        enc_r(0x01, 2, 1, 2, 17, 0x33),          // MULHSU x17, -2^31, 0xFFFF_FFFF => 0x8000_0000_8000_0000 >> 32 = 0x8000_0000
-        enc_r(0x01, 2, 2, 3, 18, 0x33),          // MULHU x18, 0xFFFF_FFFF, 0xFFFF_FFFF => 0xFFFF_FFFE
-        enc_r(0x01, 4, 2, 0, 19, 0x33),          // MUL x19, -1, 7 => -7 (0xFFFF_FFF9)
+        enc_u(0x8000_0000, 1, 0x37),    // x1 = i32::MIN (0x8000_0000)
+        enc_i(-1, 0, 0, 2, 0x13),       // x2 = -1 (0xFFFF_FFFF)
+        enc_i(0, 0, 0, 3, 0x13),        // x3 = 0
+        enc_i(7, 0, 0, 4, 0x13),        // x4 = 7
+        enc_r(0x01, 2, 1, 4, 10, 0x33), // DIV x10, i32::MIN, -1 => 0x8000_0000
+        enc_r(0x01, 2, 1, 6, 11, 0x33), // REM x11, i32::MIN, -1 => 0
+        enc_r(0x01, 3, 4, 4, 12, 0x33), // DIV x12, 7, 0 => -1 (0xFFFF_FFFF)
+        enc_r(0x01, 3, 4, 5, 13, 0x33), // DIVU x13, 7, 0 => 0xFFFF_FFFF
+        enc_r(0x01, 3, 4, 6, 14, 0x33), // REM x14, 7, 0 => 7
+        enc_r(0x01, 3, 4, 7, 15, 0x33), // REMU x15, 7, 0 => 7
+        enc_r(0x01, 2, 1, 1, 16, 0x33), // MULH x16, -2^31, -1 => 0
+        enc_r(0x01, 2, 1, 2, 17, 0x33), // MULHSU x17, -2^31, 0xFFFF_FFFF => 0x8000_0000_8000_0000 >> 32 = 0x8000_0000
+        enc_r(0x01, 2, 2, 3, 18, 0x33), // MULHU x18, 0xFFFF_FFFF, 0xFFFF_FFFF => 0xFFFF_FFFE
+        enc_r(0x01, 4, 2, 0, 19, 0x33), // MUL x19, -1, 7 => -7 (0xFFFF_FFF9)
     ];
     let (mut cpu, _) = make_cpu(&prog);
     cpu.run_steps(prog.len() as u64);
@@ -239,18 +245,18 @@ fn rv32m_mul_div_rem_edge_cases() {
 fn rv32a_lr_sc_and_amo() {
     let data_addr = RAM_BASE + 0x100;
     let prog = [
-        enc_u(data_addr, 1, 0x37),               // x1 = data_addr (0x8000_0100)
-        enc_i(10, 0, 0, 2, 0x13),                // x2 = 10
-        enc_s(0, 2, 1, 2, 0x23),                 // SW x2, 0(x1)
-        enc_amo(0x02, 0, 1, 3),                  // LR.W x3, (x1) => x3 = 10
-        enc_i(20, 0, 0, 4, 0x13),                // x4 = 20
-        enc_amo(0x03, 4, 1, 5),                  // SC.W x5, x4, (x1) => x5 = 0 (success), mem = 20
-        enc_amo(0x03, 2, 1, 6),                  // SC.W x6, x2, (x1) => x6 = 1 (fail, reservation cleared)
-        enc_amo(0x00, 3, 1, 7),                  // AMOADD.W x7, x3, (x1) => x7 = 20, mem = 30
-        enc_i(-5, 0, 0, 8, 0x13),                // x8 = -5
-        enc_amo(0x10, 8, 1, 9),                  // AMOMIN.W x9, x8, (x1) => x9 = 30, mem = -5
-        enc_amo(0x1C, 3, 1, 10),                 // AMOMAXU.W x10, x3, (x1) => x10 = -5, mem = -5 (since (-5 as u32) > 10)
-        enc_i(0, 1, 2, 11, 0x03),                // LW x11, 0(x1)
+        enc_u(data_addr, 1, 0x37), // x1 = data_addr (0x8000_0100)
+        enc_i(10, 0, 0, 2, 0x13),  // x2 = 10
+        enc_s(0, 2, 1, 2, 0x23),   // SW x2, 0(x1)
+        enc_amo(0x02, 0, 1, 3),    // LR.W x3, (x1) => x3 = 10
+        enc_i(20, 0, 0, 4, 0x13),  // x4 = 20
+        enc_amo(0x03, 4, 1, 5),    // SC.W x5, x4, (x1) => x5 = 0 (success), mem = 20
+        enc_amo(0x03, 2, 1, 6),    // SC.W x6, x2, (x1) => x6 = 1 (fail, reservation cleared)
+        enc_amo(0x00, 3, 1, 7),    // AMOADD.W x7, x3, (x1) => x7 = 20, mem = 30
+        enc_i(-5, 0, 0, 8, 0x13),  // x8 = -5
+        enc_amo(0x10, 8, 1, 9),    // AMOMIN.W x9, x8, (x1) => x9 = 30, mem = -5
+        enc_amo(0x1C, 3, 1, 10), // AMOMAXU.W x10, x3, (x1) => x10 = -5, mem = -5 (since (-5 as u32) > 10)
+        enc_i(0, 1, 2, 11, 0x03), // LW x11, 0(x1)
     ];
     let (mut cpu, _) = make_cpu(&prog);
     cpu.run_steps(prog.len() as u64);
@@ -276,8 +282,8 @@ fn csr_permissions_wfi_and_timer_interrupt() {
         // 0x10: program CLINT mtimecmp = 50 (fires while idling in WFI)
         enc_u(CLINT_BASE + 0x4000, 3, 0x37),
         enc_i(50, 0, 0, 4, 0x13),
-        enc_s(0, 4, 3, 2, 0x23),                 // SW mtimecmp_lo = 10
-        enc_s(4, 0, 3, 2, 0x23),                 // SW mtimecmp_hi = 0
+        enc_s(0, 4, 3, 2, 0x23), // SW mtimecmp_lo = 10
+        enc_s(4, 0, 3, 2, 0x23), // SW mtimecmp_hi = 0
         // 0x20: enable MTIE (bit 7 = 0x80) in mie & MIE (bit 3 = 0x08) in mstatus
         enc_i(0x80, 0, 0, 4, 0x13),
         enc_csr(csr_addr::MIE, 4, 1, 0),
@@ -286,18 +292,22 @@ fn csr_permissions_wfi_and_timer_interrupt() {
         // 0x30: WFI (halt until timer interrupt fires)
         0x1050_0073,
         // 0x34: after MRET, read mtime via TIME CSR (0xC01) into x12 and poweroff
-        enc_csr(csr_addr::TIME, 0, 2, 12),       // 0x34
-        enc_u(SYSCON_BASE, 13, 0x37),            // 0x38
-        enc_u(0x5000, 14, 0x37),                 // 0x3C
-        enc_i(0x555, 14, 0, 14, 0x13),           // 0x40: x14 = 0x5555
-        enc_s(0, 14, 13, 2, 0x23),               // 0x44: SW 0x5555 -> SYSCON_BASE
-        0, 0, 0, 0, 0,                           // 0x48..0x58 padding
+        enc_csr(csr_addr::TIME, 0, 2, 12), // 0x34
+        enc_u(SYSCON_BASE, 13, 0x37),      // 0x38
+        enc_u(0x5000, 14, 0x37),           // 0x3C
+        enc_i(0x555, 14, 0, 14, 0x13),     // 0x40: x14 = 0x5555
+        enc_s(0, 14, 13, 2, 0x23),         // 0x44: SW 0x5555 -> SYSCON_BASE
+        0,
+        0,
+        0,
+        0,
+        0, // 0x48..0x58 padding
         // 0x5C = base(0x40) + 7 * 4 = vector slot for MachineTimerInterrupt (cause 7)
-        enc_csr(csr_addr::MCAUSE, 0, 2, 10),     // 0x5C: x10 = mcause (0x8000_0007)
+        enc_csr(csr_addr::MCAUSE, 0, 2, 10), // 0x5C: x10 = mcause (0x8000_0007)
         // Clear timer interrupt by writing mtimecmp_hi = -1
         enc_i(-1, 0, 0, 4, 0x13),
         enc_s(4, 4, 3, 2, 0x23),
-        0x3020_0073,                             // MRET back to 0x34
+        0x3020_0073, // MRET back to 0x34
     ];
 
     let (mut cpu, _) = make_cpu(&prog);
@@ -355,9 +365,9 @@ fn elf32_loader_and_tohost_termination() {
     // Construct a minimal valid ELF32 RISC-V binary in memory with 1 PT_LOAD segment,
     // a .symtab/.strtab containing `tohost` at 0x8000_0100, and code writing `1` to `tohost`.
     let code: [u32; 3] = [
-        enc_u(RAM_BASE, 1, 0x37),        // LUI x1, 0x80000000
-        enc_i(1, 0, 0, 2, 0x13),         // ADDI x2, x0, 1
-        enc_s(0x100, 2, 1, 2, 0x23),     // SW x2, 0x100(x1) -> tohost = 1
+        enc_u(RAM_BASE, 1, 0x37),    // LUI x1, 0x80000000
+        enc_i(1, 0, 0, 2, 0x13),     // ADDI x2, x0, 1
+        enc_s(0x100, 2, 1, 2, 0x23), // SW x2, 0x100(x1) -> tohost = 1
     ];
     let mut code_bytes = Vec::new();
     for &inst in &code {
@@ -372,7 +382,7 @@ fn elf32_loader_and_tohost_termination() {
     symtab.extend_from_slice(&1u32.to_le_bytes()); // st_name = 1
     symtab.extend_from_slice(&(RAM_BASE + 0x100).to_le_bytes()); // st_value
     symtab.extend_from_slice(&4u32.to_le_bytes()); // st_size
-    symtab.extend_from_slice(&[0u8; 4]);           // info, other, shndx
+    symtab.extend_from_slice(&[0u8; 4]); // info, other, shndx
 
     let ehdr_size = 52u32;
     let phdr_size = 32u32;
@@ -446,27 +456,31 @@ fn elf32_loader_and_tohost_termination() {
 fn umode_mret_ecall_and_strict_alignment_flag() {
     // Drop from M-mode into U-mode via MRET, run ECALL (cause 8), trap back to M-mode, poweroff.
     let prog = [
-        enc_u(RAM_BASE, 1, 0x37),                // 0x00: x1 = RAM_BASE
-        enc_i(0x20, 1, 0, 2, 0x13),              // 0x04: x2 = trap handler (0x8000_0020)
-        enc_csr(csr_addr::MTVEC, 2, 1, 0),       // 0x08: mtvec = 0x8000_0020
-        enc_i(0x14, 1, 0, 2, 0x13),              // 0x0C: x2 = U-mode entry (0x8000_0014)
-        enc_csr(csr_addr::MEPC, 2, 1, 0),        // 0x10: mepc = 0x8000_0014
-        enc_csr(csr_addr::MSTATUS, 0, 1, 0),     // 0x14? Wait: MRET is at 0x14, U-mode at 0x18!
-        0, 0,
-        0, 0, 0, 0,
+        enc_u(RAM_BASE, 1, 0x37),            // 0x00: x1 = RAM_BASE
+        enc_i(0x20, 1, 0, 2, 0x13),          // 0x04: x2 = trap handler (0x8000_0020)
+        enc_csr(csr_addr::MTVEC, 2, 1, 0),   // 0x08: mtvec = 0x8000_0020
+        enc_i(0x14, 1, 0, 2, 0x13),          // 0x0C: x2 = U-mode entry (0x8000_0014)
+        enc_csr(csr_addr::MEPC, 2, 1, 0),    // 0x10: mepc = 0x8000_0014
+        enc_csr(csr_addr::MSTATUS, 0, 1, 0), // 0x14? Wait: MRET is at 0x14, U-mode at 0x18!
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
     ];
     let mut fixed = prog.to_vec();
-    fixed[3] = enc_i(0x1C, 1, 0, 2, 0x13);       // 0x0C: x2 = U-mode entry (0x8000_001C)
+    fixed[3] = enc_i(0x1C, 1, 0, 2, 0x13); // 0x0C: x2 = U-mode entry (0x8000_001C)
     fixed[4] = enc_csr(csr_addr::MEPC, 2, 1, 0); // 0x10: mepc = 0x8000_001C
     fixed[5] = enc_csr(csr_addr::MSTATUS, 0, 1, 0); // 0x14: mstatus = 0 (MPP=0 -> U-mode)
-    fixed[6] = 0x3020_0073;                      // 0x18: MRET -> U-mode at 0x8000_001C
-    fixed[7] = 0x0000_0073;                      // 0x1C: ECALL from U-mode -> mcause 8
-    // 0x20: M-mode trap handler
+    fixed[6] = 0x3020_0073; // 0x18: MRET -> U-mode at 0x8000_001C
+    fixed[7] = 0x0000_0073; // 0x1C: ECALL from U-mode -> mcause 8
+                            // 0x20: M-mode trap handler
     fixed[8] = enc_csr(csr_addr::MCAUSE, 0, 2, 10); // 0x20: x10 = mcause (8)
-    fixed[9] = enc_u(SYSCON_BASE, 11, 0x37);        // 0x24
-    fixed[10] = enc_u(0x5000, 12, 0x37);            // 0x28
-    fixed[11] = enc_i(0x555, 12, 0, 12, 0x13);      // 0x2C
-    fixed.push(enc_s(0, 12, 11, 2, 0x23));          // 0x30: SW 0x5555 -> SYSCON_BASE
+    fixed[9] = enc_u(SYSCON_BASE, 11, 0x37); // 0x24
+    fixed[10] = enc_u(0x5000, 12, 0x37); // 0x28
+    fixed[11] = enc_i(0x555, 12, 0, 12, 0x13); // 0x2C
+    fixed.push(enc_s(0, 12, 11, 2, 0x23)); // 0x30: SW 0x5555 -> SYSCON_BASE
 
     let (mut cpu, _) = make_cpu(&fixed);
     cpu.run_steps(50);
@@ -486,15 +500,33 @@ fn umode_mret_ecall_and_strict_alignment_flag() {
 
 #[test]
 fn disassembler_formats_rv32ima_instructions() {
-    assert_eq!(disasm::disassemble(enc_u(0x1234_5000, 10, 0x37), RAM_BASE), "lui a0, 0x12345");
-    assert_eq!(disasm::disassemble(enc_i(-5, 2, 0, 10, 0x13), RAM_BASE), "addi a0, sp, -5");
-    assert_eq!(disasm::disassemble(enc_r(0x01, 6, 5, 0, 10, 0x33), RAM_BASE), "mul a0, t0, t1");
-    assert_eq!(disasm::disassemble(enc_amo(0x02, 0, 5, 10), RAM_BASE), "lr.w a0, (t0)");
-    assert_eq!(disasm::disassemble(enc_csr(csr_addr::MSTATUS, 5, 1, 10), RAM_BASE), "csrrw a0, mstatus, t0");
+    assert_eq!(
+        disasm::disassemble(enc_u(0x1234_5000, 10, 0x37), RAM_BASE),
+        "lui a0, 0x12345"
+    );
+    assert_eq!(
+        disasm::disassemble(enc_i(-5, 2, 0, 10, 0x13), RAM_BASE),
+        "addi a0, sp, -5"
+    );
+    assert_eq!(
+        disasm::disassemble(enc_r(0x01, 6, 5, 0, 10, 0x33), RAM_BASE),
+        "mul a0, t0, t1"
+    );
+    assert_eq!(
+        disasm::disassemble(enc_amo(0x02, 0, 5, 10), RAM_BASE),
+        "lr.w a0, (t0)"
+    );
+    assert_eq!(
+        disasm::disassemble(enc_csr(csr_addr::MSTATUS, 5, 1, 10), RAM_BASE),
+        "csrrw a0, mstatus, t0"
+    );
     assert_eq!(disasm::disassemble(0x0000_0073, RAM_BASE), "ecall");
     assert_eq!(disasm::disassemble(0x3020_0073, RAM_BASE), "mret");
     assert_eq!(disasm::disassemble(0x0000_100F, RAM_BASE), "fence.i");
-    assert_eq!(disasm::disassemble(0x0000_0000, RAM_BASE), ".word 0x00000000");
+    assert_eq!(
+        disasm::disassemble(0x0000_0000, RAM_BASE),
+        ".word 0x00000000"
+    );
 }
 
 #[test]
@@ -502,32 +534,40 @@ fn decode_cache_invalidates_on_ram_write_and_fence_i() {
     let target_pc = RAM_BASE + 0x20;
     let new_inst = enc_i(99, 0, 0, 10, 0x13); // ADDI x10, x0, 99
     let prog = [
-        enc_u(RAM_BASE, 1, 0x37),                // 0x00: x1 = RAM_BASE
-        enc_j(0x20 - 0x04, 0),                   // 0x04: jump to 0x20 (warms decode cache)
-        0, 0, 0, 0, 0, 0,                        // 0x08..0x1C
-        enc_i(11, 0, 0, 10, 0x13),               // 0x20: ADDI x10, x0, 11 (patched later!)
-        enc_i(1, 10, 0, 11, 0x13),               // 0x24: ADDI x11, x10, 1 (returns 12 or 100)
-        enc_b(8, 12, 11, 0x0),                   // 0x28: if x11 == x12 (100), exit to 0x30
+        enc_u(RAM_BASE, 1, 0x37), // 0x00: x1 = RAM_BASE
+        enc_j(0x20 - 0x04, 0),    // 0x04: jump to 0x20 (warms decode cache)
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,                         // 0x08..0x1C
+        enc_i(11, 0, 0, 10, 0x13), // 0x20: ADDI x10, x0, 11 (patched later!)
+        enc_i(1, 10, 0, 11, 0x13), // 0x24: ADDI x11, x10, 1 (returns 12 or 100)
+        enc_b(8, 12, 11, 0x0),     // 0x28: if x11 == x12 (100), exit to 0x30
         // Patch 0x20 with new_inst, run fence.i, and jump back to 0x20
-        enc_u(new_inst & 0xFFFF_F000, 3, 0x37),  // 0x2C: load upper of new_inst? Wait: put in data word!
-        0, 0, 0, 0,
+        enc_u(new_inst & 0xFFFF_F000, 3, 0x37), // 0x2C: load upper of new_inst? Wait: put in data word!
+        0,
+        0,
+        0,
+        0,
     ];
     let mut fixed = prog.to_vec();
     // Place new_inst at RAM_BASE + 0x60 and x12 = 100
     while fixed.len() <= 0x60 / 4 {
         fixed.push(0);
     }
-    fixed[0x2C / 4] = enc_i(100, 0, 0, 12, 0x13);     // 0x2C: x12 = 100
-    fixed[0x30 / 4] = enc_i(0x60, 1, 2, 4, 0x03);     // 0x30: LW x4, 0x60(x1)
-    fixed[0x34 / 4] = enc_s(0x20, 4, 1, 2, 0x23);     // 0x34: SW x4, 0x20(x1) -> overwrites 0x20!
-    fixed[0x38 / 4] = 0x0000_100F;                    // 0x38: FENCE.I
-    fixed[0x3C / 4] = enc_j(-(0x3C - 0x20), 0);       // 0x3C: JAL x0, 0x20
-    // Wait: 0x28 branches to +0x18 (0x40) when x11 == 100
-    fixed[0x28 / 4] = enc_b(0x18, 12, 11, 0x0);       // 0x28: BEQ x11, x12, +0x18 (0x40)
-    fixed[0x40 / 4] = enc_u(SYSCON_BASE, 13, 0x37);   // 0x40
-    fixed[0x44 / 4] = enc_u(0x5000, 14, 0x37);        // 0x44
-    fixed[0x48 / 4] = enc_i(0x555, 14, 0, 14, 0x13);  // 0x48
-    fixed[0x4C / 4] = enc_s(0, 14, 13, 2, 0x23);      // 0x4C: poweroff
+    fixed[0x2C / 4] = enc_i(100, 0, 0, 12, 0x13); // 0x2C: x12 = 100
+    fixed[0x30 / 4] = enc_i(0x60, 1, 2, 4, 0x03); // 0x30: LW x4, 0x60(x1)
+    fixed[0x34 / 4] = enc_s(0x20, 4, 1, 2, 0x23); // 0x34: SW x4, 0x20(x1) -> overwrites 0x20!
+    fixed[0x38 / 4] = 0x0000_100F; // 0x38: FENCE.I
+    fixed[0x3C / 4] = enc_j(-(0x3C - 0x20), 0); // 0x3C: JAL x0, 0x20
+                                                // Wait: 0x28 branches to +0x18 (0x40) when x11 == 100
+    fixed[0x28 / 4] = enc_b(0x18, 12, 11, 0x0); // 0x28: BEQ x11, x12, +0x18 (0x40)
+    fixed[0x40 / 4] = enc_u(SYSCON_BASE, 13, 0x37); // 0x40
+    fixed[0x44 / 4] = enc_u(0x5000, 14, 0x37); // 0x44
+    fixed[0x48 / 4] = enc_i(0x555, 14, 0, 14, 0x13); // 0x48
+    fixed[0x4C / 4] = enc_s(0, 14, 13, 2, 0x23); // 0x4C: poweroff
     fixed[0x60 / 4] = new_inst;
 
     let (mut cpu, _) = make_cpu(&fixed);
@@ -578,12 +618,12 @@ fn gdb_send(stream: &mut TcpStream, cmd: &str) -> String {
 #[test]
 fn gdb_rsp_breakpoints_step_and_memory() {
     let prog = [
-        enc_i(42, 0, 0, 10, 0x13),               // 0x00: ADDI a0, x0, 42
-        enc_i(8, 10, 0, 10, 0x13),               // 0x04: ADDI a0, a0, 8 => 50
-        enc_u(SYSCON_BASE, 11, 0x37),            // 0x08
-        enc_u(0x5000, 12, 0x37),                 // 0x0C
-        enc_i(0x555, 12, 0, 12, 0x13),           // 0x10
-        enc_s(0, 12, 11, 2, 0x23),               // 0x14: poweroff
+        enc_i(42, 0, 0, 10, 0x13),     // 0x00: ADDI a0, x0, 42
+        enc_i(8, 10, 0, 10, 0x13),     // 0x04: ADDI a0, a0, 8 => 50
+        enc_u(SYSCON_BASE, 11, 0x37),  // 0x08
+        enc_u(0x5000, 12, 0x37),       // 0x0C
+        enc_i(0x555, 12, 0, 12, 0x13), // 0x10
+        enc_s(0, 12, 11, 2, 0x23),     // 0x14: poweroff
     ];
     let (mut cpu, _) = make_cpu(&prog);
 
@@ -600,7 +640,10 @@ fn gdb_rsp_breakpoints_step_and_memory() {
     assert_eq!(gdb_send(&mut client, "?"), "S05");
     assert!(gdb_send(&mut client, "qSupported").contains("qXfer:features:read+"));
     assert!(gdb_send(&mut client, "qXfer:features:read:target.xml:0,1000").contains("riscv:rv32"));
-    assert_eq!(gdb_send(&mut client, &format!("Z0,{:x},4", RAM_BASE + 4)), "OK");
+    assert_eq!(
+        gdb_send(&mut client, &format!("Z0,{:x},4", RAM_BASE + 4)),
+        "OK"
+    );
     assert_eq!(gdb_send(&mut client, "c"), "S05");
     // Stopped before 0x8000_0004: a0 (reg 10 = 0x0a) should be 42 (0x2a -> "2a000000")
     assert_eq!(gdb_send(&mut client, "pa"), "2a000000");
@@ -611,7 +654,10 @@ fn gdb_rsp_breakpoints_step_and_memory() {
     let mem_hex = gdb_send(&mut client, &format!("m{:x},4", RAM_BASE));
     assert_eq!(mem_hex.len(), 8);
     // Remove breakpoint and continue to SYSCON poweroff
-    assert_eq!(gdb_send(&mut client, &format!("z0,{:x},4", RAM_BASE + 4)), "OK");
+    assert_eq!(
+        gdb_send(&mut client, &format!("z0,{:x},4", RAM_BASE + 4)),
+        "OK"
+    );
     assert_eq!(gdb_send(&mut client, "c"), "W00");
     let csum: u8 = b'k'.wrapping_add(0);
     let _ = client.write_all(format!("$k#{csum:02x}").as_bytes());
@@ -658,4 +704,151 @@ fn rvc_compressed_execution_and_cross_boundary_32bit_fetch() {
     assert!(cpu.halted);
     assert_eq!(cpu.reg(10), 25);
     assert_eq!(cpu.reg(1), RAM_BASE + 0x0A);
+}
+
+#[test]
+fn plic_and_virtio_blk_read_write_roundtrip() {
+    let uart = Uart8250::new_headless(None, None);
+    let mut bus = Bus::with_ram_size(1024 * 1024, uart);
+    let mut disk = vec![0u8; 4096];
+    disk[512..516].copy_from_slice(b"BOOT");
+    bus.virtio = VirtioBlk::with_disk(disk);
+
+    // Check VirtIO discovery + capacity (4096 / 512 = 8 sectors)
+    assert_eq!(bus.read32(VIRTIO_BASE).unwrap(), 0x7472_6976);
+    assert_eq!(bus.read32(VIRTIO_BASE + 0x008).unwrap(), 2);
+    assert_eq!(bus.read32(VIRTIO_BASE + 0x100).unwrap(), 8);
+
+    // Configure PLIC context 1 (S-mode) for IRQ 1 with priority 3 > threshold 1
+    bus.write32(PLIC_BASE + 4, 3).unwrap();
+    bus.write32(PLIC_BASE + 0x2080, 1 << 1).unwrap();
+    bus.write32(PLIC_BASE + 0x20_1000, 1).unwrap();
+
+    // Set up split virtqueue (qsize = 4) at RAM_BASE + 0x1000
+    let desc = RAM_BASE + 0x1000;
+    let avail = RAM_BASE + 0x2000;
+    let used = RAM_BASE + 0x3000;
+    let hdr = RAM_BASE + 0x4000;
+    let buf = RAM_BASE + 0x5000;
+    let status = RAM_BASE + 0x6000;
+
+    bus.write32(VIRTIO_BASE + 0x030, 0).unwrap();
+    bus.write32(VIRTIO_BASE + 0x038, 4).unwrap();
+    bus.write32(VIRTIO_BASE + 0x080, desc).unwrap();
+    bus.write32(VIRTIO_BASE + 0x090, avail).unwrap();
+    bus.write32(VIRTIO_BASE + 0x0A0, used).unwrap();
+    bus.write32(VIRTIO_BASE + 0x044, 1).unwrap();
+
+    // Build READ request for sector 1
+    bus.write32(hdr, 0).unwrap(); // VIRTIO_BLK_T_IN
+    bus.write32(hdr + 8, 1).unwrap(); // sector = 1
+                                      // Desc 0: hdr (16B, NEXT=1)
+    bus.write32(desc, hdr).unwrap();
+    bus.write32(desc + 8, 16).unwrap();
+    bus.write16(desc + 12, 1).unwrap();
+    bus.write16(desc + 14, 1).unwrap();
+    // Desc 1: buf (512B, WRITE=2 | NEXT=1)
+    bus.write32(desc + 16, buf).unwrap();
+    bus.write32(desc + 24, 512).unwrap();
+    bus.write16(desc + 28, 3).unwrap();
+    bus.write16(desc + 30, 2).unwrap();
+    // Desc 2: status (1B, WRITE=2)
+    bus.write32(desc + 32, status).unwrap();
+    bus.write32(desc + 40, 1).unwrap();
+    bus.write16(desc + 44, 2).unwrap();
+    bus.write16(desc + 46, 0).unwrap();
+
+    // Avail ring: idx = 1, ring[0] = 0
+    bus.write16(avail + 4, 0).unwrap();
+    bus.write16(avail + 2, 1).unwrap();
+    bus.write32(VIRTIO_BASE + 0x050, 0).unwrap(); // QueueNotify
+
+    assert_eq!(bus.read8(status).unwrap(), 0); // VIRTIO_BLK_S_OK
+    assert_eq!(bus.read32(buf).unwrap(), u32::from_le_bytes(*b"BOOT"));
+    assert_eq!(bus.read16(used + 2).unwrap(), 1);
+    assert!(bus.plic.seip());
+    assert_eq!(bus.read32(PLIC_BASE + 0x20_1004).unwrap(), 1); // Claim IRQ 1
+    bus.write32(VIRTIO_BASE + 0x064, 1).unwrap(); // InterruptACK
+    bus.write32(PLIC_BASE + 0x20_1004, 1).unwrap(); // Complete IRQ 1
+    assert!(!bus.plic.seip());
+
+    // Now test WRITE (VIRTIO_BLK_T_OUT = 1) to sector 2
+    bus.write32(hdr, 1).unwrap();
+    bus.write32(hdr + 8, 2).unwrap();
+    bus.write32(buf, 0xCAFE_BABE).unwrap();
+    bus.write16(desc + 28, 1).unwrap(); // driver-readable (NEXT=1, WRITE=0)
+    bus.write16(avail + 6, 0).unwrap();
+    bus.write16(avail + 2, 2).unwrap();
+    bus.write32(VIRTIO_BASE + 0x050, 0).unwrap();
+    assert_eq!(bus.read8(status).unwrap(), 0);
+    assert_eq!(
+        &bus.virtio.disk_bytes()[1024..1028],
+        &0xCAFE_BABEu32.to_le_bytes()
+    );
+}
+
+#[test]
+fn mcountinhibit_unaligned_icache_and_gdb_ebreak() {
+    // 1. mcountinhibit bit 2 inhibits instret increment
+    let prog = [
+        enc_i(0x4, 0, 0, 1, 0x13),                 // ADDI x1, x0, 4
+        enc_csr(csr_addr::MCOUNTINHIBIT, 1, 1, 0), // CSRRW mcountinhibit = 4 (IR inhibited)
+        enc_i(1, 0, 0, 2, 0x13),                   // ADDI x2, x0, 1 (must NOT bump instret)
+        enc_i(2, 0, 0, 3, 0x13),                   // ADDI x3, x0, 2 (must NOT bump instret)
+        enc_csr(csr_addr::MCOUNTINHIBIT, 0, 1, 0), // CSRRW mcountinhibit = 0 (resume)
+        enc_i(3, 0, 0, 4, 0x13),                   // ADDI x4, x0, 3 (bumps instret)
+    ];
+    let (mut cpu, _) = make_cpu(&prog);
+    cpu.run_steps(6);
+    assert_eq!(cpu.instret, 3); // insts 0, 4, 5 (inst 1 sets IR=1 before retirement)
+
+    // 2. Unaligned write32 spanning halfword slots invalidates intermediate slot
+    let mut cpu2 = Cpu::new(Bus::with_ram_size(4096, Uart8250::new_headless(None, None)));
+    cpu2.set_enable_c(true);
+    let c_li_5 = 0x4515u16; // C.LI a0, 5
+    let c_li_9 = 0x4525u16; // C.LI a0, 9
+    let bytes = [
+        0x01u8,
+        0x00, // 0x00: C.NOP
+        (c_li_5 & 0xFF) as u8,
+        (c_li_5 >> 8) as u8, // 0x02: C.LI a0, 5
+        0x01,
+        0x00, // 0x04: C.NOP
+        0x01,
+        0x00, // 0x06: C.NOP
+    ];
+    cpu2.bus.load_bytes(RAM_BASE, &bytes).unwrap();
+    cpu2.run_steps(2); // warms slots at +0x00 and +0x02
+    assert_eq!(cpu2.reg(10), 5);
+    // Unaligned 4-byte write at RAM_BASE + 1 covers bytes 1,2,3,4 (middle halfword +0x02!)
+    let packed = u32::from_le_bytes([0x00, (c_li_9 & 0xFF) as u8, (c_li_9 >> 8) as u8, 0x01]);
+    cpu2.bus.write32(RAM_BASE + 1, packed).unwrap();
+    cpu2.pc = RAM_BASE + 2;
+    cpu2.step();
+    assert_eq!(cpu2.reg(10), 9);
+
+    // 3. GDB RSP pauses on guest EBREAK when mtvec == 0
+    let ebreak_prog = [
+        enc_i(7, 0, 0, 10, 0x13), // 0x00: ADDI a0, x0, 7
+        0x0010_0073,              // 0x04: EBREAK
+        enc_u(SYSCON_BASE, 11, 0x37),
+        enc_u(0x5000, 12, 0x37),
+        enc_i(0x555, 12, 0, 12, 0x13),
+        enc_s(0, 12, 11, 2, 0x23),
+    ];
+    let (mut cpu3, _) = make_cpu(&ebreak_prog);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        gdb::serve_stream(&mut cpu3, stream).unwrap();
+        cpu3
+    });
+    let mut cli = TcpStream::connect(addr).unwrap();
+    assert_eq!(gdb_send(&mut cli, "c"), "S05");
+    assert_eq!(gdb_send(&mut cli, "pa"), "07000000");
+    assert_eq!(gdb_send(&mut cli, "p20"), "04000080"); // stopped at 0x8000_0004 (pc = reg 32 = 0x20)
+    let _ = cli.write_all(b"$k#6b");
+    drop(cli);
+    let _ = srv.join().unwrap();
 }

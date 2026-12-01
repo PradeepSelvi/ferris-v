@@ -90,16 +90,14 @@ pub fn expand(inst: u16) -> Option<u32> {
             }
             // C.LW: lw rd', offset(rs1')
             0b010 => {
-                let imm = (((u >> 5) & 0x1) << 6)
-                    | (((u >> 10) & 0x7) << 3)
-                    | (((u >> 6) & 0x1) << 2);
+                let imm =
+                    (((u >> 5) & 0x1) << 6) | (((u >> 10) & 0x7) << 3) | (((u >> 6) & 0x1) << 2);
                 Some(enc_i(imm, creg(inst >> 7), 0x2, creg(inst >> 2), 0x03))
             }
             // C.SW: sw rs2', offset(rs1')
             0b110 => {
-                let imm = (((u >> 5) & 0x1) << 6)
-                    | (((u >> 10) & 0x7) << 3)
-                    | (((u >> 6) & 0x1) << 2);
+                let imm =
+                    (((u >> 5) & 0x1) << 6) | (((u >> 10) & 0x7) << 3) | (((u >> 6) & 0x1) << 2);
                 Some(enc_s(imm, creg(inst >> 2), creg(inst >> 7), 0x2))
             }
             _ => None,
@@ -227,9 +225,8 @@ pub fn expand(inst: u16) -> Option<u32> {
                 if rd == 0 {
                     return None;
                 }
-                let imm = (((u >> 2) & 0x3) << 6)
-                    | (((u >> 12) & 1) << 5)
-                    | (((u >> 4) & 0x7) << 2);
+                let imm =
+                    (((u >> 2) & 0x3) << 6) | (((u >> 12) & 1) << 5) | (((u >> 4) & 0x7) << 2);
                 Some(enc_i(imm, 2, 0x2, rd, 0x03))
             }
             // C.JR, C.MV, C.EBREAK, C.JALR, C.ADD
