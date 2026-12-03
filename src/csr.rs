@@ -1,5 +1,7 @@
 //! Machine and Supervisor Control & Status Registers (CSRs) for RV32IMA/IMAC.
 
+use crate::pmp::Pmp;
+
 pub const MSTATUS_SIE: u32 = 1 << 1;
 pub const MSTATUS_MIE: u32 = 1 << 3;
 pub const MSTATUS_SPIE: u32 = 1 << 5;
@@ -85,6 +87,10 @@ pub mod addr {
     pub const MCAUSE: u32 = 0x342;
     pub const MTVAL: u32 = 0x343;
     pub const MIP: u32 = 0x344;
+    pub const PMPCFG0: u32 = 0x3A0;
+    pub const PMPCFG3: u32 = 0x3A3;
+    pub const PMPADDR0: u32 = 0x3B0;
+    pub const PMPADDR15: u32 = 0x3BF;
 
     pub const MCYCLE: u32 = 0xB00;
     pub const MINSTRET: u32 = 0xB02;
@@ -136,6 +142,7 @@ pub struct CsrFile {
     pub stval: u32,
     pub satp: u32,
 
+    pub pmp: Pmp,
     pub ialign_mask: u32,
 }
 
@@ -171,6 +178,7 @@ impl CsrFile {
             scause: 0,
             stval: 0,
             satp: 0,
+            pmp: Pmp::new(),
             ialign_mask: !0x3,
         }
     }
@@ -202,6 +210,12 @@ impl CsrFile {
             addr::MCAUSE => Some(self.mcause),
             addr::MTVAL => Some(self.mtval),
             addr::MIP => Some(self.mip),
+            addr::PMPCFG0..=addr::PMPCFG3 => {
+                Some(self.pmp.read_cfg((csr - addr::PMPCFG0) as usize))
+            }
+            addr::PMPADDR0..=addr::PMPADDR15 => {
+                Some(self.pmp.read_addr((csr - addr::PMPADDR0) as usize))
+            }
 
             addr::MCYCLE | addr::CYCLE => Some(instret as u32),
             addr::MCYCLEH | addr::CYCLEH => Some((instret >> 32) as u32),
@@ -351,6 +365,14 @@ impl CsrFile {
             }
             addr::MTVAL => {
                 self.mtval = val;
+                Ok(())
+            }
+            addr::PMPCFG0..=addr::PMPCFG3 => {
+                self.pmp.write_cfg((csr - addr::PMPCFG0) as usize, val);
+                Ok(())
+            }
+            addr::PMPADDR0..=addr::PMPADDR15 => {
+                self.pmp.write_addr((csr - addr::PMPADDR0) as usize, val);
                 Ok(())
             }
             addr::MCYCLE | addr::MINSTRET | addr::MCYCLEH | addr::MINSTRETH => Ok(()),

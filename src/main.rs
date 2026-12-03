@@ -4,12 +4,12 @@ use std::env;
 use std::fs;
 use std::io::{self, IsTerminal};
 use std::process::ExitCode;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use rv32ima_rs::bus::{Bus, MachineKind, RAM_BASE, RAM_SIZE};
-use rv32ima_rs::cpu::Cpu;
+use rv32ima_rs::cpu::{Cpu, LOG_IRQ, LOG_MMIO, LOG_MMU, LOG_TRAP};
 use rv32ima_rs::elf;
+use rv32ima_rs::fdt::{self, FdtConfig};
 use rv32ima_rs::gdb;
 use rv32ima_rs::uart::Uart8250;
 use rv32ima_rs::virtio::VirtioBlk;
@@ -21,6 +21,8 @@ struct Config {
     dtb_path: Option<String>,
     kernel_path: Option<String>,
     kernel_addr: u32,
+    initrd_path: Option<String>,
+    bootargs: Option<String>,
     disk_path: Option<String>,
     disk_rw: bool,
     machine: MachineKind,
@@ -29,10 +31,12 @@ struct Config {
     max_steps: Option<u64>,
     no_raw: bool,
     strict_align: bool,
+    strict_pmp: bool,
     no_cache: bool,
     enable_c: bool,
     trace: bool,
     stats: bool,
+    log_flags: u8,
     gdb_addr: Option<String>,
 }
 
@@ -42,33 +46,60 @@ fn print_usage(bin: &str) {
          \n\
          Options:\n\
          \x20 --machine <kind>    Board profile: mini (default) or virt (OpenSBI/QEMU map)\n\
-         \x20 --dtb <path>        Device Tree Blob path\n\
+         \x20 --dtb <path>        Override auto-generated Device Tree Blob with file path\n\
+         \x20 --append <cmdline>  Kernel bootargs string for auto-generated DTB\n\
+         \x20 --initrd <path>     Load initramfs/initrd near top of RAM for auto-DTB\n\
          \x20 --kernel <path>     Secondary S-mode kernel Image loaded at --kernel-addr\n\
          \x20 --kernel-addr <hex> Load address for --kernel (default: 0x80400000)\n\
          \x20 --disk <path>       Attach raw disk image via VirtIO-blk (0x1000_1000)\n\
-         \x20 --disk-rw           Persist VirtIO-blk writes back to --disk file on exit\n\
+         \x20 --disk-rw           Stream VirtIO-blk writes directly to --disk file\n\
          \x20 --ram-mb <N>        RAM size in MiB (default: 64)\n\
          \x20 --tohost            Enable HTIF tohost termination for riscv-tests ELFs\n\
          \x20 --max-steps <N>     Stop after executing at most N instructions\n\
-         \x20 --strict-align      Trap on unaligned RAM loads/stores\n\
-         \x20 --no-cache          Disable decoded instruction cache\n\
          \x20 --ext-c             Enable RV32C 16-bit compressed instructions (RV32IMAC)\n\
+         \x20 --strict-align      Trap on unaligned RAM loads/stores\n\
+         \x20 --strict-pmp        Enforce default-deny PMP even before software configures regions\n\
+         \x20 --no-cache          Disable decoded instruction cache\n\
          \x20 --trace             Print disassembled instruction trace to stderr\n\
+         \x20 --log <cats>        Comma-separated diagnostics: trap,irq,mmio,mmu\n\
          \x20 --stats             Print instruction count and MIPS summary on exit\n\
          \x20 --gdb <host:port>   Wait for GDB RSP client before running\n\
          \x20 --no-raw            Disable raw terminal mode on interactive stdin\n\
+         \x20 -V, --version       Print version and exit\n\
          \x20 -h, --help          Show this help message"
     );
 }
 
+fn parse_log_flags(spec: &str) -> Result<u8, i32> {
+    let mut flags = 0u8;
+    for part in spec.split(',').filter(|s| !s.is_empty()) {
+        match part.trim() {
+            "trap" => flags |= LOG_TRAP,
+            "irq" => flags |= LOG_IRQ,
+            "mmio" => flags |= LOG_MMIO,
+            "mmu" => flags |= LOG_MMU,
+            "all" => flags |= LOG_TRAP | LOG_IRQ | LOG_MMIO | LOG_MMU,
+            other => {
+                eprintln!(
+                    "Error: unknown --log category '{other}' (expected trap,irq,mmio,mmu,all)"
+                );
+                return Err(1);
+            }
+        }
+    }
+    Ok(flags)
+}
+
 fn parse_args() -> Result<Config, i32> {
     let args: Vec<String> = env::args().collect();
-    let bin = args.first().map(String::as_str).unwrap_or("rv32ima-rs");
+    let bin = args.first().map(String::as_str).unwrap_or("ferris-v");
 
     let mut image_path: Option<String> = None;
     let mut dtb_path: Option<String> = None;
     let mut kernel_path: Option<String> = None;
     let mut kernel_addr = DEFAULT_VIRT_KERNEL_ADDR;
+    let mut initrd_path: Option<String> = None;
+    let mut bootargs: Option<String> = None;
     let mut disk_path: Option<String> = None;
     let mut disk_rw = false;
     let mut machine = MachineKind::Mini;
@@ -77,10 +108,12 @@ fn parse_args() -> Result<Config, i32> {
     let mut max_steps = None;
     let mut no_raw = false;
     let mut strict_align = false;
+    let mut strict_pmp = false;
     let mut no_cache = false;
     let mut enable_c = false;
     let mut trace = false;
     let mut stats = false;
+    let mut log_flags = 0u8;
     let mut gdb_addr: Option<String> = None;
 
     let mut i = 1;
@@ -88,6 +121,10 @@ fn parse_args() -> Result<Config, i32> {
         match args[i].as_str() {
             "-h" | "--help" => {
                 print_usage(bin);
+                return Err(0);
+            }
+            "-V" | "--version" => {
+                println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
                 return Err(0);
             }
             "--machine" => {
@@ -112,6 +149,22 @@ fn parse_args() -> Result<Config, i32> {
                     1
                 })?;
                 dtb_path = Some(path.clone());
+            }
+            "--append" => {
+                i += 1;
+                let cmdline = args.get(i).ok_or_else(|| {
+                    eprintln!("Error: --append requires a command line string");
+                    1
+                })?;
+                bootargs = Some(cmdline.clone());
+            }
+            "--initrd" => {
+                i += 1;
+                let path = args.get(i).ok_or_else(|| {
+                    eprintln!("Error: --initrd requires a file path");
+                    1
+                })?;
+                initrd_path = Some(path.clone());
             }
             "--kernel" => {
                 i += 1;
@@ -186,6 +239,9 @@ fn parse_args() -> Result<Config, i32> {
             "--strict-align" => {
                 strict_align = true;
             }
+            "--strict-pmp" => {
+                strict_pmp = true;
+            }
             "--no-cache" => {
                 no_cache = true;
             }
@@ -194,6 +250,14 @@ fn parse_args() -> Result<Config, i32> {
             }
             "--trace" => {
                 trace = true;
+            }
+            "--log" => {
+                i += 1;
+                let cats = args.get(i).ok_or_else(|| {
+                    eprintln!("Error: --log requires categories (trap,irq,mmio,mmu,all)");
+                    1
+                })?;
+                log_flags |= parse_log_flags(cats)?;
             }
             "--stats" => {
                 stats = true;
@@ -241,6 +305,8 @@ fn parse_args() -> Result<Config, i32> {
         dtb_path,
         kernel_path,
         kernel_addr,
+        initrd_path,
+        bootargs,
         disk_path,
         disk_rw,
         machine,
@@ -249,10 +315,12 @@ fn parse_args() -> Result<Config, i32> {
         max_steps,
         no_raw,
         strict_align,
+        strict_pmp,
         no_cache,
         enable_c,
         trace,
         stats,
+        log_flags,
         gdb_addr,
     })
 }
@@ -261,20 +329,32 @@ fn load_machine(
     cfg: &Config,
     image_bytes: &[u8],
     kernel_bytes: Option<&[u8]>,
+    initrd_bytes: Option<&[u8]>,
     dtb_bytes: Option<&[u8]>,
-    disk_bytes: Option<Vec<u8>>,
+    disk_bytes: Option<&[u8]>,
 ) -> Result<Cpu, String> {
     let mut bus = Bus::with_ram_size(cfg.ram_size, Uart8250::new());
     bus.machine = cfg.machine;
     bus.strict_align = cfg.strict_align;
-    if let Some(disk) = disk_bytes {
-        bus.virtio = VirtioBlk::with_disk(disk);
+
+    let has_disk = cfg.disk_path.is_some();
+    if cfg.disk_rw {
+        if let Some(path) = &cfg.disk_path {
+            bus.virtio = VirtioBlk::open_rw(path)
+                .map_err(|e| format!("failed to open disk '{path}': {e}"))?;
+        }
+    } else if let Some(disk) = disk_bytes {
+        bus.virtio = VirtioBlk::with_disk(disk.to_vec());
     }
+
     let mut cpu = Cpu::new(bus);
     cpu.cache_enabled = !cfg.no_cache;
     cpu.set_enable_c(cfg.enable_c);
     cpu.trace = cfg.trace;
+    cpu.log_flags = cfg.log_flags;
+    cpu.csr.pmp.strict_unconfigured = cfg.strict_pmp;
 
+    let mut low_used = 0usize;
     if elf::is_elf(image_bytes) {
         let info = elf::load_elf(&mut cpu.bus, image_bytes)?;
         cpu.pc = info.entry;
@@ -284,6 +364,7 @@ fn load_machine(
     } else {
         cpu.bus.load_bytes(RAM_BASE, image_bytes)?;
         cpu.pc = RAM_BASE;
+        low_used = image_bytes.len();
     }
 
     if let Some(kernel) = kernel_bytes {
@@ -291,17 +372,88 @@ fn load_machine(
             elf::load_elf(&mut cpu.bus, kernel)?;
         } else {
             cpu.bus.load_bytes(cfg.kernel_addr, kernel)?;
+            if let Some(koff) = cfg.kernel_addr.checked_sub(RAM_BASE) {
+                low_used = low_used.max(koff as usize + kernel.len());
+            }
         }
     }
 
-    if let Some(dtb) = dtb_bytes {
-        if dtb.len() > cfg.ram_size {
-            return Err("DTB exceeds RAM size".to_string());
+    let need_auto_dtb = dtb_bytes.is_none()
+        && (!elf::is_elf(image_bytes)
+            || kernel_bytes.is_some()
+            || initrd_bytes.is_some()
+            || cfg.bootargs.is_some());
+
+    let dtb_owned;
+    let (final_dtb, initrd_placement): (Option<&[u8]>, Option<(usize, u32)>) =
+        if let Some(explicit) = dtb_bytes {
+            let dtb_off = cfg
+                .ram_size
+                .checked_sub(explicit.len())
+                .ok_or_else(|| "DTB exceeds RAM size".to_string())?
+                & !0x7;
+            let initrd_pos = if let Some(initrd) = initrd_bytes {
+                let off = dtb_off
+                    .checked_sub(initrd.len())
+                    .ok_or_else(|| "initrd + DTB exceed RAM size".to_string())?
+                    & !0xFFF;
+                Some((off, RAM_BASE + off as u32))
+            } else {
+                None
+            };
+            (Some(explicit), initrd_pos)
+        } else if need_auto_dtb {
+            let probe = fdt::generate_dtb(&FdtConfig {
+                machine: cfg.machine,
+                ram_size: cfg.ram_size as u32,
+                enable_c: cfg.enable_c,
+                has_disk,
+                bootargs: cfg.bootargs.as_deref(),
+                initrd: initrd_bytes.map(|_| (0, 0)),
+            });
+            let dtb_off = cfg
+                .ram_size
+                .checked_sub(probe.len())
+                .ok_or_else(|| "auto-DTB exceeds RAM size".to_string())?
+                & !0x7;
+            let initrd_pos = if let Some(initrd) = initrd_bytes {
+                let off = dtb_off
+                    .checked_sub(initrd.len())
+                    .ok_or_else(|| "initrd + auto-DTB exceed RAM size".to_string())?
+                    & !0xFFF;
+                Some((off, RAM_BASE + off as u32))
+            } else {
+                None
+            };
+            dtb_owned = fdt::generate_dtb(&FdtConfig {
+                machine: cfg.machine,
+                ram_size: cfg.ram_size as u32,
+                enable_c: cfg.enable_c,
+                has_disk,
+                bootargs: cfg.bootargs.as_deref(),
+                initrd: initrd_pos.map(|(_, s)| (s, s + initrd_bytes.unwrap().len() as u32)),
+            });
+            (Some(dtb_owned.as_slice()), initrd_pos)
+        } else {
+            (None, None)
+        };
+
+    if let (Some(initrd), Some((off, addr))) = (initrd_bytes, initrd_placement) {
+        if off < low_used {
+            return Err("initrd placement overlaps image/kernel in RAM".to_string());
         }
-        let dtb_off = (cfg.ram_size - dtb.len()) & !0x7;
+        cpu.bus.load_bytes(addr, initrd)?;
+    }
+
+    if let Some(dtb) = final_dtb {
+        let dtb_off = cfg
+            .ram_size
+            .checked_sub(dtb.len())
+            .ok_or_else(|| "DTB exceeds RAM size".to_string())?
+            & !0x7;
         let dtb_addr = RAM_BASE + dtb_off as u32;
-        if !elf::is_elf(image_bytes) && dtb_off < image_bytes.len() {
-            return Err("DTB placement overlaps kernel image in RAM".to_string());
+        if dtb_off < low_used {
+            return Err("DTB placement overlaps image/kernel in RAM".to_string());
         }
         cpu.bus.load_bytes(dtb_addr, dtb)?;
         cpu.regs[10] = 0; // a0 = mhartid
@@ -425,7 +577,7 @@ impl Drop for RawTerminalGuard {
     }
 }
 
-fn main() -> ExitCode {
+pub fn main() -> ExitCode {
     let cfg = match parse_args() {
         Ok(c) => c,
         Err(code) => return ExitCode::from(code as u8),
@@ -461,15 +613,26 @@ fn main() -> ExitCode {
         None => None,
     };
 
-    let mut disk_bytes = match &cfg.disk_path {
+    let initrd_bytes = match &cfg.initrd_path {
         Some(path) => match fs::read(path) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                eprintln!("Failed to read initrd '{path}': {e}");
+                return ExitCode::from(1);
+            }
+        },
+        None => None,
+    };
+
+    let disk_bytes = match (&cfg.disk_path, cfg.disk_rw) {
+        (Some(path), false) => match fs::read(path) {
             Ok(b) => Some(b),
             Err(e) => {
                 eprintln!("Failed to read disk '{path}': {e}");
                 return ExitCode::from(1);
             }
         },
-        None => None,
+        _ => None,
     };
 
     let _raw_guard =
@@ -481,8 +644,9 @@ fn main() -> ExitCode {
             &cfg,
             &image_bytes,
             kernel_bytes.as_deref(),
+            initrd_bytes.as_deref(),
             dtb_bytes.as_deref(),
-            disk_bytes.clone(),
+            disk_bytes.as_deref(),
         ) {
             Ok(c) => c,
             Err(e) => {
@@ -521,7 +685,9 @@ fn main() -> ExitCode {
 
             if cpu.wfi {
                 let before = Instant::now();
-                thread::sleep(Duration::from_millis(1));
+                let ticks_left = cpu.bus.clint.mtimecmp.saturating_sub(cpu.bus.clint.mtime);
+                let cap_us = ticks_left.clamp(50, 1000);
+                cpu.bus.uart.wait_rx_timeout(Duration::from_micros(cap_us));
                 let elapsed_us = before.elapsed().as_micros().max(1) as u64;
                 cpu.bus.clint.tick(elapsed_us);
                 cpu.bus.sync_irqs(true);
@@ -561,12 +727,7 @@ fn main() -> ExitCode {
         }
 
         if cfg.disk_rw && cpu.bus.virtio.dirty {
-            if let Some(path) = &cfg.disk_path {
-                if let Err(e) = fs::write(path, cpu.bus.virtio.disk_bytes()) {
-                    eprintln!("Warning: failed to flush disk '{path}': {e}");
-                }
-            }
-            disk_bytes = Some(cpu.bus.virtio.disk_bytes().to_vec());
+            let _ = cpu.bus.virtio.sync();
         }
 
         if cpu.reboot_requested {

@@ -6,13 +6,49 @@ use std::net::{TcpListener, TcpStream};
 use std::thread;
 use std::time::Duration;
 
-use crate::cpu::Cpu;
+use crate::cpu::{Cpu, Watchpoint};
+use crate::csr::addr as csr_addr;
 
 const TARGET_XML: &str = r#"<?xml version="1.0"?>
 <!DOCTYPE target SYSTEM "gdb-target.dtd">
 <target version="1.0">
   <architecture>riscv:rv32</architecture>
+  <xi:include href="csr.xml"/>
 </target>"#;
+
+const CSR_XML: &str = r#"<?xml version="1.0"?>
+<!DOCTYPE feature SYSTEM "gdb-target.dtd">
+<feature name="org.gnu.gdb.riscv.csr">
+  <reg name="sstatus" bitsize="32" regnum="321"/>
+  <reg name="sie" bitsize="32" regnum="325"/>
+  <reg name="stvec" bitsize="32" regnum="326"/>
+  <reg name="scounteren" bitsize="32" regnum="327"/>
+  <reg name="sscratch" bitsize="32" regnum="385"/>
+  <reg name="sepc" bitsize="32" regnum="386"/>
+  <reg name="scause" bitsize="32" regnum="387"/>
+  <reg name="stval" bitsize="32" regnum="388"/>
+  <reg name="sip" bitsize="32" regnum="389"/>
+  <reg name="satp" bitsize="32" regnum="449"/>
+  <reg name="mstatus" bitsize="32" regnum="833"/>
+  <reg name="misa" bitsize="32" regnum="834"/>
+  <reg name="medeleg" bitsize="32" regnum="835"/>
+  <reg name="mideleg" bitsize="32" regnum="836"/>
+  <reg name="mie" bitsize="32" regnum="837"/>
+  <reg name="mtvec" bitsize="32" regnum="838"/>
+  <reg name="mcounteren" bitsize="32" regnum="839"/>
+  <reg name="mscratch" bitsize="32" regnum="897"/>
+  <reg name="mepc" bitsize="32" regnum="898"/>
+  <reg name="mcause" bitsize="32" regnum="899"/>
+  <reg name="mtval" bitsize="32" regnum="900"/>
+  <reg name="mip" bitsize="32" regnum="901"/>
+  <reg name="pmpcfg0" bitsize="32" regnum="993"/>
+  <reg name="pmpaddr0" bitsize="32" regnum="1009"/>
+  <reg name="cycle" bitsize="32" regnum="3137"/>
+  <reg name="time" bitsize="32" regnum="3138"/>
+  <reg name="instret" bitsize="32" regnum="3139"/>
+</feature>"#;
+
+const CSR_REG_OFFSET: u32 = 65;
 
 /// Listens on `addr` (e.g., `"127.0.0.1:1234"`), accepts one GDB client, and drives `cpu`.
 pub fn serve(cpu: &mut Cpu, addr: &str) -> io::Result<()> {
@@ -28,7 +64,14 @@ pub fn serve_stream(cpu: &mut Cpu, mut stream: TcpStream) -> io::Result<()> {
     stream.set_nodelay(true)?;
     let mut breakpoints: HashSet<u32> = HashSet::new();
 
-    while let Some(packet) = read_packet(&mut stream)? {
+    while let Some(raw_packet) = read_packet(&mut stream)? {
+        if raw_packet.first() == Some(&b'X') {
+            let reply = handle_binary_write(cpu, &raw_packet[1..]);
+            send_packet(&mut stream, reply)?;
+            continue;
+        }
+
+        let packet = String::from_utf8_lossy(&raw_packet);
         if packet == "?" {
             send_packet(&mut stream, "S05")?;
         } else if packet == "g" {
@@ -74,6 +117,16 @@ pub fn serve_stream(cpu: &mut Cpu, mut stream: TcpStream) -> io::Result<()> {
                     push_le_u32(&mut out, cpu.pc);
                     send_packet(&mut stream, &out)?;
                 }
+                Ok(idx) if idx >= CSR_REG_OFFSET => {
+                    let csr_id = idx - CSR_REG_OFFSET;
+                    if let Some(val) = cpu.csr.read(csr_id, cpu.bus.clint.mtime, cpu.instret) {
+                        let mut out = String::with_capacity(8);
+                        push_le_u32(&mut out, val);
+                        send_packet(&mut stream, &out)?;
+                    } else {
+                        send_packet(&mut stream, "E00")?;
+                    }
+                }
                 _ => send_packet(&mut stream, "E00")?,
             }
         } else if let Some(rest) = packet.strip_prefix('P') {
@@ -86,6 +139,17 @@ pub fn serve_stream(cpu: &mut Cpu, mut stream: TcpStream) -> io::Result<()> {
                     (Ok(32), Some(val)) => {
                         cpu.pc = val;
                         send_packet(&mut stream, "OK")?;
+                    }
+                    (Ok(idx), Some(val)) if idx >= CSR_REG_OFFSET => {
+                        let csr_id = idx - CSR_REG_OFFSET;
+                        if cpu.csr.write(csr_id, val).is_ok() {
+                            if csr_id == csr_addr::SATP {
+                                cpu.mmu.flush_all();
+                            }
+                            send_packet(&mut stream, "OK")?;
+                        } else {
+                            send_packet(&mut stream, "E00")?;
+                        }
                     }
                     _ => send_packet(&mut stream, "E00")?,
                 }
@@ -181,7 +245,10 @@ pub fn serve_stream(cpu: &mut Cpu, mut stream: TcpStream) -> io::Result<()> {
             } else {
                 send_packet(&mut stream, "E01")?;
             }
-        } else if let Some(rest) = packet.strip_prefix("Z0,") {
+        } else if let Some(rest) = packet
+            .strip_prefix("Z0,")
+            .or_else(|| packet.strip_prefix("Z1,"))
+        {
             if let Some((addr_hex, _)) = rest.split_once(',') {
                 if let Ok(addr) = u32::from_str_radix(addr_hex, 16) {
                     breakpoints.insert(addr);
@@ -192,7 +259,10 @@ pub fn serve_stream(cpu: &mut Cpu, mut stream: TcpStream) -> io::Result<()> {
             } else {
                 send_packet(&mut stream, "E01")?;
             }
-        } else if let Some(rest) = packet.strip_prefix("z0,") {
+        } else if let Some(rest) = packet
+            .strip_prefix("z0,")
+            .or_else(|| packet.strip_prefix("z1,"))
+        {
             if let Some((addr_hex, _)) = rest.split_once(',') {
                 if let Ok(addr) = u32::from_str_radix(addr_hex, 16) {
                     breakpoints.remove(&addr);
@@ -203,23 +273,24 @@ pub fn serve_stream(cpu: &mut Cpu, mut stream: TcpStream) -> io::Result<()> {
             } else {
                 send_packet(&mut stream, "E01")?;
             }
+        } else if let Some(reply) = handle_watchpoint(cpu, &packet) {
+            send_packet(&mut stream, reply)?;
+        } else if packet == "vCont?" {
+            send_packet(&mut stream, "vCont;c;C;s;S")?;
+        } else if packet.starts_with("vCont;s") || packet.starts_with("vCont;S") {
+            let reply = step_once(cpu);
+            send_packet(&mut stream, &reply)?;
+        } else if packet.starts_with("vCont;c") || packet.starts_with("vCont;C") {
+            let reply = continue_cpu(cpu, &mut stream, &breakpoints)?;
+            send_packet(&mut stream, &reply)?;
         } else if let Some(addr_hex) = packet.strip_prefix('s') {
             if !addr_hex.is_empty() {
                 if let Ok(addr) = u32::from_str_radix(addr_hex, 16) {
                     cpu.pc = addr;
                 }
             }
-            cpu.step();
-            // If guest hit an EBREAK with no trap handler installed (mtvec == 0), pause cleanly at mepc.
-            if cpu.csr.mcause == 3 && cpu.csr.mtvec == 0 && cpu.pc == 0 {
-                cpu.pc = cpu.csr.mepc;
-                cpu.csr.mcause = 0;
-            }
-            if cpu.halted || cpu.bus.tohost_value.is_some() {
-                send_packet(&mut stream, "W00")?;
-            } else {
-                send_packet(&mut stream, "S05")?;
-            }
+            let reply = step_once(cpu);
+            send_packet(&mut stream, &reply)?;
         } else if let Some(addr_hex) = packet.strip_prefix('c') {
             if !addr_hex.is_empty() {
                 if let Ok(addr) = u32::from_str_radix(addr_hex, 16) {
@@ -227,33 +298,18 @@ pub fn serve_stream(cpu: &mut Cpu, mut stream: TcpStream) -> io::Result<()> {
                 }
             }
             let reply = continue_cpu(cpu, &mut stream, &breakpoints)?;
-            send_packet(&mut stream, reply)?;
+            send_packet(&mut stream, &reply)?;
         } else if packet.starts_with("qSupported") {
             send_packet(
                 &mut stream,
-                "PacketSize=4096;swbreak+;hwbreak-;qXfer:features:read+",
+                "PacketSize=4096;swbreak+;hwbreak+;qXfer:features:read+;vContSupported+",
             )?;
         } else if let Some(rest) = packet.strip_prefix("qXfer:features:read:target.xml:") {
-            if let Some((off_hex, len_hex)) = rest.split_once(',') {
-                if let (Ok(off), Ok(len)) = (
-                    usize::from_str_radix(off_hex, 16),
-                    usize::from_str_radix(len_hex, 16),
-                ) {
-                    let bytes = TARGET_XML.as_bytes();
-                    if off >= bytes.len() {
-                        send_packet(&mut stream, "l")?;
-                    } else {
-                        let end = (off + len).min(bytes.len());
-                        let prefix = if end == bytes.len() { 'l' } else { 'm' };
-                        let chunk = std::str::from_utf8(&bytes[off..end]).unwrap_or("");
-                        send_packet(&mut stream, &format!("{prefix}{chunk}"))?;
-                    }
-                } else {
-                    send_packet(&mut stream, "E01")?;
-                }
-            } else {
-                send_packet(&mut stream, "E01")?;
-            }
+            let reply = serve_xfer(TARGET_XML, rest);
+            send_packet(&mut stream, &reply)?;
+        } else if let Some(rest) = packet.strip_prefix("qXfer:features:read:csr.xml:") {
+            let reply = serve_xfer(CSR_XML, rest);
+            send_packet(&mut stream, &reply)?;
         } else if packet == "qAttached" {
             send_packet(&mut stream, "1")?;
         } else if packet == "qC" {
@@ -278,12 +334,149 @@ pub fn serve_stream(cpu: &mut Cpu, mut stream: TcpStream) -> io::Result<()> {
     Ok(())
 }
 
+fn step_once(cpu: &mut Cpu) -> String {
+    cpu.hit_watchpoint = None;
+    cpu.step();
+    if cpu.csr.mcause == 3 && cpu.csr.mtvec == 0 && cpu.pc == 0 {
+        cpu.pc = cpu.csr.mepc;
+        cpu.csr.mcause = 0;
+    }
+    if cpu.halted || cpu.bus.tohost_value.is_some() {
+        "W00".to_string()
+    } else if let Some((kind, addr)) = cpu.hit_watchpoint.take() {
+        format_watch_reply(kind, addr)
+    } else {
+        "S05".to_string()
+    }
+}
+
+fn format_watch_reply(kind: u8, addr: u32) -> String {
+    let tag = match kind {
+        2 => "watch",
+        3 => "rwatch",
+        _ => "awatch",
+    };
+    format!("T05{tag}:{addr:x};")
+}
+
+fn handle_watchpoint(cpu: &mut Cpu, packet: &str) -> Option<&'static str> {
+    let (insert, kind, rest) = if let Some(r) = packet.strip_prefix("Z2,") {
+        (true, 0x1u8, r)
+    } else if let Some(r) = packet.strip_prefix("Z3,") {
+        (true, 0x2u8, r)
+    } else if let Some(r) = packet.strip_prefix("Z4,") {
+        (true, 0x3u8, r)
+    } else if let Some(r) = packet.strip_prefix("z2,") {
+        (false, 0x1u8, r)
+    } else if let Some(r) = packet.strip_prefix("z3,") {
+        (false, 0x2u8, r)
+    } else {
+        let r = packet.strip_prefix("z4,")?;
+        (false, 0x3u8, r)
+    };
+
+    let (addr_hex, len_hex) = rest.split_once(',')?;
+    let Ok(addr) = u32::from_str_radix(addr_hex, 16) else {
+        return Some("E01");
+    };
+    let Ok(len) = u32::from_str_radix(len_hex, 16) else {
+        return Some("E01");
+    };
+    if insert {
+        let wp = Watchpoint {
+            addr,
+            len: len.max(1),
+            kind,
+        };
+        if !cpu.watchpoints.contains(&wp) {
+            cpu.watchpoints.push(wp);
+        }
+    } else {
+        cpu.watchpoints
+            .retain(|wp| !(wp.addr == addr && wp.len == len.max(1) && wp.kind == kind));
+    }
+    Some("OK")
+}
+
+fn handle_binary_write(cpu: &mut Cpu, rest: &[u8]) -> &'static str {
+    let Some(colon_pos) = rest.iter().position(|&b| b == b':') else {
+        return "E01";
+    };
+    let Ok(header) = std::str::from_utf8(&rest[..colon_pos]) else {
+        return "E01";
+    };
+    let Some((addr_hex, len_hex)) = header.split_once(',') else {
+        return "E01";
+    };
+    let (Ok(addr), Ok(len)) = (
+        u32::from_str_radix(addr_hex, 16),
+        usize::from_str_radix(len_hex, 16),
+    ) else {
+        return "E01";
+    };
+
+    // Decode RSP binary escape sequences (`0x7d` followed by `byte ^ 0x20`).
+    let raw = &rest[colon_pos + 1..];
+    let mut data = Vec::with_capacity(len);
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == 0x7D {
+            i += 1;
+            if i >= raw.len() {
+                return "E01";
+            }
+            data.push(raw[i] ^ 0x20);
+        } else {
+            data.push(raw[i]);
+        }
+        i += 1;
+    }
+    if data.len() != len {
+        return "E01";
+    }
+
+    for (off, &b) in data.iter().enumerate() {
+        let va = addr.wrapping_add(off as u32);
+        let Some(pa) = cpu
+            .mmu
+            .peek_translate(va, cpu.priv_mode, cpu.csr.satp, &cpu.bus.ram)
+        else {
+            return "E01";
+        };
+        if cpu.bus.write8(pa, b).is_err() {
+            return "E01";
+        }
+    }
+    "OK"
+}
+
+fn serve_xfer(content: &str, rest: &str) -> String {
+    let Some((off_hex, len_hex)) = rest.split_once(',') else {
+        return "E01".to_string();
+    };
+    let (Ok(off), Ok(len)) = (
+        usize::from_str_radix(off_hex, 16),
+        usize::from_str_radix(len_hex, 16),
+    ) else {
+        return "E01".to_string();
+    };
+    let bytes = content.as_bytes();
+    if off >= bytes.len() {
+        return "l".to_string();
+    }
+    let end = (off + len).min(bytes.len());
+    let prefix = if end == bytes.len() { 'l' } else { 'm' };
+    let chunk = std::str::from_utf8(&bytes[off..end]).unwrap_or("");
+    format!("{prefix}{chunk}")
+}
+
 fn continue_cpu(
     cpu: &mut Cpu,
     stream: &mut TcpStream,
     breakpoints: &HashSet<u32>,
-) -> io::Result<&'static str> {
+) -> io::Result<String> {
     stream.set_nonblocking(true)?;
+    cpu.hit_watchpoint = None;
     let mut hit_ebreak = false;
     let result = loop {
         // Step at least once before re-checking the current breakpoint PC so `c` moves past it.
@@ -300,29 +493,31 @@ fn continue_cpu(
                     hit_ebreak = true;
                     break;
                 }
-                if cpu.halted || cpu.bus.tohost_value.is_some() {
-                    break;
-                }
-                if breakpoints.contains(&cpu.pc) {
-                    break;
-                }
-                if cpu.wfi {
+                if cpu.hit_watchpoint.is_some()
+                    || cpu.halted
+                    || cpu.bus.tohost_value.is_some()
+                    || breakpoints.contains(&cpu.pc)
+                    || cpu.wfi
+                {
                     break;
                 }
             }
         }
 
         if cpu.halted || cpu.bus.tohost_value.is_some() {
-            break "W00";
+            break "W00".to_string();
+        }
+        if let Some((kind, addr)) = cpu.hit_watchpoint.take() {
+            break format_watch_reply(kind, addr);
         }
         if hit_ebreak || breakpoints.contains(&cpu.pc) {
-            break "S05";
+            break "S05".to_string();
         }
 
         let mut b = [0u8; 1];
         match stream.read(&mut b) {
-            Ok(1) if b[0] == 0x03 => break "S02", // Ctrl+C interrupt
-            Ok(0) => break "W00",
+            Ok(1) if b[0] == 0x03 => break "S02".to_string(), // Ctrl+C interrupt
+            Ok(0) => break "W00".to_string(),
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
             Err(e) => {
@@ -352,7 +547,7 @@ fn parse_le_u32(hex: &str) -> Option<u32> {
     Some(u32::from_le_bytes(bytes))
 }
 
-fn read_packet(stream: &mut TcpStream) -> io::Result<Option<String>> {
+fn read_packet(stream: &mut TcpStream) -> io::Result<Option<Vec<u8>>> {
     let mut byte = [0u8; 1];
     loop {
         match stream.read(&mut byte) {
@@ -362,7 +557,7 @@ fn read_packet(stream: &mut TcpStream) -> io::Result<Option<String>> {
                     break;
                 }
                 if byte[0] == 0x03 {
-                    return Ok(Some("?".to_string()));
+                    return Ok(Some(b"?".to_vec()));
                 }
             }
             Err(e) => return Err(e),
@@ -391,7 +586,7 @@ fn read_packet(stream: &mut TcpStream) -> io::Result<Option<String>> {
     if expected == Some(sum) {
         stream.write_all(b"+")?;
         stream.flush()?;
-        Ok(Some(String::from_utf8_lossy(&payload).into_owned()))
+        Ok(Some(payload))
     } else {
         stream.write_all(b"-")?;
         stream.flush()?;

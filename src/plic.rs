@@ -121,6 +121,56 @@ impl Plic {
         self.refresh_cache();
     }
 
+    /// Reads an 8-bit sub-word value from PLIC registers without side effects on non-claim reads.
+    pub fn read8(&mut self, offset: u32) -> u8 {
+        let word = self.read32(offset & !3);
+        ((word >> ((offset & 3) * 8)) & 0xFF) as u8
+    }
+
+    /// Reads a 16-bit sub-word value from PLIC registers.
+    pub fn read16(&mut self, offset: u32) -> u16 {
+        let word = self.read32(offset & !3);
+        ((word >> ((offset & 2) * 8)) & 0xFFFF) as u16
+    }
+
+    /// Writes an 8-bit sub-word value to PLIC registers without triggering phantom claims.
+    pub fn write8(&mut self, offset: u32, val: u8) {
+        let aligned = offset & !3;
+        if aligned == 0x20_0004 || aligned == 0x20_1004 {
+            self.write32(aligned, val as u32);
+            return;
+        }
+        let shift = (offset & 3) * 8;
+        let old = self.peek32(aligned);
+        let updated = (old & !(0xFFu32 << shift)) | ((val as u32) << shift);
+        self.write32(aligned, updated);
+    }
+
+    /// Writes a 16-bit sub-word value to PLIC registers without triggering phantom claims.
+    pub fn write16(&mut self, offset: u32, val: u16) {
+        let aligned = offset & !3;
+        if aligned == 0x20_0004 || aligned == 0x20_1004 {
+            self.write32(aligned, val as u32);
+            return;
+        }
+        let shift = (offset & 2) * 8;
+        let old = self.peek32(aligned);
+        let updated = (old & !(0xFFFFu32 << shift)) | ((val as u32) << shift);
+        self.write32(aligned, updated);
+    }
+
+    fn peek32(&self, offset: u32) -> u32 {
+        match offset {
+            0x0000..=0x007C => self.priorities[(offset / 4) as usize],
+            0x1000 => self.pending,
+            0x2000 => self.enable[0],
+            0x2080 => self.enable[1],
+            0x20_0000 => self.threshold[0],
+            0x20_1000 => self.threshold[1],
+            _ => 0,
+        }
+    }
+
     fn claim(&mut self, ctx: usize) -> u32 {
         let id = self.best_irq(ctx);
         if id != 0 {

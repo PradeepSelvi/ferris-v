@@ -16,6 +16,20 @@ pub const PRIV_USER: u8 = 0;
 pub const PRIV_SUPERVISOR: u8 = 1;
 pub const PRIV_MACHINE: u8 = 3;
 
+pub const LOG_TRAP: u8 = 1 << 0;
+pub const LOG_IRQ: u8 = 1 << 1;
+pub const LOG_MMIO: u8 = 1 << 2;
+pub const LOG_MMU: u8 = 1 << 3;
+
+/// Watchpoint descriptor shared between `Cpu` and GDB RSP (`Z2`/`Z3`/`Z4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Watchpoint {
+    pub addr: u32,
+    pub len: u32,
+    /// Bit 0 = write (`Z2`), Bit 1 = read (`Z3`), both = access (`Z4`).
+    pub kind: u8,
+}
+
 /// Pre-decoded instruction representation stored in the direct-mapped decode cache.
 #[derive(Debug, Clone, Copy)]
 pub enum DecodedOp {
@@ -154,6 +168,9 @@ pub struct Cpu {
     pub cache_enabled: bool,
     pub enable_c: bool,
     pub trace: bool,
+    pub log_flags: u8,
+    pub watchpoints: Vec<Watchpoint>,
+    pub hit_watchpoint: Option<(u8, u32)>,
     poll_tick: u8,
     decode_cache: Vec<CachedInst>,
 }
@@ -182,6 +199,9 @@ impl Cpu {
             cache_enabled: true,
             enable_c: false,
             trace: false,
+            log_flags: 0,
+            watchpoints: Vec::new(),
+            hit_watchpoint: None,
             poll_tick: 255,
             decode_cache: vec![
                 CachedInst {
@@ -216,20 +236,102 @@ impl Cpu {
         }
     }
 
-    /// Translates `va` to a physical address if Sv32 is active for `access`.
     #[inline(always)]
-    fn translate(&mut self, va: u32, access: AccessType) -> Result<u32, Trap> {
-        if !Mmu::is_active(access, self.priv_mode, self.csr.mstatus, self.csr.satp) {
-            return Ok(va);
+    fn check_pmp(&self, va: u32, pa: u32, size: u32, access: AccessType) -> Result<(), Trap> {
+        let eff_priv = if access != AccessType::Fetch && (self.csr.mstatus & MSTATUS_MPRV) != 0 {
+            ((self.csr.mstatus & MSTATUS_MPP_MASK) >> 11) as u8
+        } else {
+            self.priv_mode
+        };
+        if self.csr.pmp.check(pa, size, access, eff_priv) {
+            Ok(())
+        } else {
+            Err(match access {
+                AccessType::Fetch => Trap::InstructionAccessFault(va),
+                AccessType::Load => Trap::LoadAccessFault(va),
+                AccessType::Store => Trap::StoreAccessFault(va),
+            })
         }
-        self.mmu.translate(
-            va,
-            access,
-            self.priv_mode,
-            self.csr.mstatus,
-            self.csr.satp,
-            &mut self.bus.ram,
-        )
+    }
+
+    /// Translates `va` to a physical address (if Sv32 active) and checks PMP.
+    #[inline(always)]
+    fn translate(&mut self, va: u32, access: AccessType, size: u32) -> Result<u32, Trap> {
+        let pa = if Mmu::is_active(access, self.priv_mode, self.csr.mstatus, self.csr.satp) {
+            self.mmu.translate_checked(
+                va,
+                access,
+                self.priv_mode,
+                self.csr.mstatus,
+                self.csr.satp,
+                &mut self.bus.ram,
+                Some(&self.csr.pmp),
+            )?
+        } else {
+            va
+        };
+        self.check_pmp(va, pa, size, access)?;
+        Ok(pa)
+    }
+
+    #[inline(always)]
+    fn check_watchpoint(&mut self, va: u32, size: u32, access_bit: u8) {
+        if !self.watchpoints.is_empty() {
+            self.check_watchpoint_slow(va, size, access_bit);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check_watchpoint_slow(&mut self, va: u32, size: u32, access_bit: u8) {
+        let start = va as u64;
+        let end = start + (size as u64);
+        for wp in &self.watchpoints {
+            if (wp.kind & access_bit) == 0 {
+                continue;
+            }
+            let wstart = wp.addr as u64;
+            let wend = wstart + (wp.len.max(1) as u64);
+            if start < wend && end > wstart {
+                let gdb_kind = match wp.kind & 0x3 {
+                    0x1 => 2, // Z2 write watchpoint
+                    0x2 => 3, // Z3 read watchpoint
+                    _ => 4,   // Z4 access watchpoint
+                };
+                self.hit_watchpoint = Some((gdb_kind, wp.addr));
+                break;
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn log_trap_event(&self, trap: Trap, current_pc: u32, delegated: bool) {
+        if trap.is_interrupt() && (self.log_flags & LOG_IRQ) != 0 {
+            eprintln!(
+                "[irq] pc={current_pc:#010x} cause={:#010x} deleg={delegated} priv={}",
+                trap.mcause(),
+                self.priv_mode
+            );
+        } else if !trap.is_interrupt() && (self.log_flags & LOG_TRAP) != 0 {
+            eprintln!(
+                "[trap] pc={current_pc:#010x} cause={:#010x} tval={:#010x} deleg={delegated} priv={}",
+                trap.mcause(),
+                trap.mtval(),
+                self.priv_mode
+            );
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn log_mmio(&self, pa: u32, is_write: bool, val: u32, size: u32) {
+        let op = if is_write { "W" } else { "R" };
+        eprintln!(
+            "[mmio] {op}{} pc={:#010x} pa={pa:#010x} val={val:#010x}",
+            size * 8,
+            self.pc
+        );
     }
 
     /// Refreshes `csr.hw_mip` and `csr.mip` from CLINT and PLIC interrupt lines.
@@ -346,7 +448,8 @@ impl Cpu {
             return;
         }
 
-        let fetch_pa = match self.translate(self.pc, AccessType::Fetch) {
+        let fetch_size = if self.enable_c { 2 } else { 4 };
+        let fetch_pa = match self.translate(self.pc, AccessType::Fetch, fetch_size) {
             Ok(pa) => pa,
             Err(trap) => {
                 self.take_trap(trap, self.pc);
@@ -358,6 +461,13 @@ impl Cpu {
         let slot = ((fetch_pa >> 1) as usize) & ICACHE_MASK;
         let (ir, inst_len, op) = if self.cache_enabled && self.bus.icache_tags[slot] == fetch_pa {
             let entry = self.decode_cache[slot];
+            if self.enable_c && entry.len == 4 {
+                if let Err(trap) = self.check_pmp(self.pc, fetch_pa, 4, AccessType::Fetch) {
+                    self.take_trap(trap, self.pc);
+                    self.bus.clint.tick(1);
+                    return;
+                }
+            }
             (entry.ir, entry.len, entry.op)
         } else {
             let (ir, inst_len, op) = match self.fetch_and_decode(self.pc, fetch_pa) {
@@ -393,6 +503,11 @@ impl Cpu {
             }
         }
 
+        if self.bus.dma_touched {
+            self.reservation = None;
+            self.bus.dma_touched = false;
+        }
+
         if (self.csr.mcountinhibit & 0x4) == 0 {
             self.instret = self.instret.wrapping_add(1);
         }
@@ -420,9 +535,11 @@ impl Cpu {
             let hi_va = va.wrapping_add(2);
             // If the 32-bit instruction straddles a 4 KiB page boundary, translate the upper halfword.
             let hi_pa = if (va & 0xFFF) == 0xFFE {
-                self.translate(hi_va, AccessType::Fetch)?
+                self.translate(hi_va, AccessType::Fetch, 2)?
             } else {
-                pa.wrapping_add(2)
+                let p = pa.wrapping_add(2);
+                self.check_pmp(hi_va, p, 2, AccessType::Fetch)?;
+                p
             };
             let hi = self.bus.fetch16(hi_pa)?;
             let ir = (lo as u32) | ((hi as u32) << 16);
@@ -450,6 +567,10 @@ impl Cpu {
             } else {
                 (self.csr.medeleg & cause_bit) != 0
             };
+
+        if (self.log_flags & (LOG_TRAP | LOG_IRQ)) != 0 {
+            self.log_trap_event(trap, current_pc, delegated);
+        }
 
         if delegated {
             self.csr.sepc = current_pc & self.csr.ialign_mask;
@@ -544,15 +665,16 @@ impl Cpu {
             self.csr.mstatus,
             self.csr.satp,
         ) {
+            self.check_pmp(va, va, 2, AccessType::Load)?;
             return self.bus.read16(va);
         }
         if (va & 0xFFF) <= 0xFFE {
-            let pa = self.translate(va, AccessType::Load)?;
+            let pa = self.translate(va, AccessType::Load, 2)?;
             return self.bus.read16(pa);
         }
         // Unaligned halfword straddling two virtual pages
-        let pa0 = self.translate(va, AccessType::Load)?;
-        let pa1 = self.translate(va.wrapping_add(1), AccessType::Load)?;
+        let pa0 = self.translate(va, AccessType::Load, 1)?;
+        let pa1 = self.translate(va.wrapping_add(1), AccessType::Load, 1)?;
         let b0 = self.bus.read8(pa0)? as u16;
         let b1 = self.bus.read8(pa1)? as u16;
         Ok(b0 | (b1 << 8))
@@ -569,15 +691,16 @@ impl Cpu {
             self.csr.mstatus,
             self.csr.satp,
         ) {
+            self.check_pmp(va, va, 4, AccessType::Load)?;
             return self.bus.read32(va);
         }
         if (va & 0xFFF) <= 0xFFC {
-            let pa = self.translate(va, AccessType::Load)?;
+            let pa = self.translate(va, AccessType::Load, 4)?;
             return self.bus.read32(pa);
         }
         let mut bytes = [0u8; 4];
         for (i, slot) in bytes.iter_mut().enumerate() {
-            let pa = self.translate(va.wrapping_add(i as u32), AccessType::Load)?;
+            let pa = self.translate(va.wrapping_add(i as u32), AccessType::Load, 1)?;
             *slot = self.bus.read8(pa)?;
         }
         Ok(u32::from_le_bytes(bytes))
@@ -594,15 +717,16 @@ impl Cpu {
             self.csr.mstatus,
             self.csr.satp,
         ) {
+            self.check_pmp(va, va, 2, AccessType::Store)?;
             return self.bus.write16(va, val);
         }
         if (va & 0xFFF) <= 0xFFE {
-            let pa = self.translate(va, AccessType::Store)?;
+            let pa = self.translate(va, AccessType::Store, 2)?;
             return self.bus.write16(pa, val);
         }
         let bytes = val.to_le_bytes();
-        let pa0 = self.translate(va, AccessType::Store)?;
-        let pa1 = self.translate(va.wrapping_add(1), AccessType::Store)?;
+        let pa0 = self.translate(va, AccessType::Store, 1)?;
+        let pa1 = self.translate(va.wrapping_add(1), AccessType::Store, 1)?;
         self.bus.write8(pa0, bytes[0])?;
         self.bus.write8(pa1, bytes[1])
     }
@@ -618,15 +742,16 @@ impl Cpu {
             self.csr.mstatus,
             self.csr.satp,
         ) {
+            self.check_pmp(va, va, 4, AccessType::Store)?;
             return self.bus.write32(va, val);
         }
         if (va & 0xFFF) <= 0xFFC {
-            let pa = self.translate(va, AccessType::Store)?;
+            let pa = self.translate(va, AccessType::Store, 4)?;
             return self.bus.write32(pa, val);
         }
         let bytes = val.to_le_bytes();
         for (i, &b) in bytes.iter().enumerate() {
-            let pa = self.translate(va.wrapping_add(i as u32), AccessType::Store)?;
+            let pa = self.translate(va.wrapping_add(i as u32), AccessType::Store, 1)?;
             self.bus.write8(pa, b)?;
         }
         Ok(())
@@ -694,20 +819,29 @@ impl Cpu {
                 offset,
             } => {
                 let va = self.reg(rs1 as u32).wrapping_add(offset);
+                let size = match f3 & 0x3 {
+                    0 => 1,
+                    1 => 2,
+                    _ => 4,
+                };
+                self.check_watchpoint(va, size, 0x2);
                 let val = match f3 {
                     0x0 => {
-                        let pa = self.translate(va, AccessType::Load)?;
+                        let pa = self.translate(va, AccessType::Load, 1)?;
                         self.bus.read8(pa)? as i8 as i32 as u32
                     }
                     0x1 => self.read_mem16(va)? as i16 as i32 as u32,
                     0x2 => self.read_mem32(va)?,
                     0x4 => {
-                        let pa = self.translate(va, AccessType::Load)?;
+                        let pa = self.translate(va, AccessType::Load, 1)?;
                         self.bus.read8(pa)? as u32
                     }
                     0x5 => self.read_mem16(va)? as u32,
                     _ => unreachable!(),
                 };
+                if (self.log_flags & LOG_MMIO) != 0 && va < RAM_BASE {
+                    self.log_mmio(va, false, val, size);
+                }
                 self.set_reg(rd as u32, val);
                 Ok(self.pc.wrapping_add(inst_len))
             }
@@ -719,14 +853,19 @@ impl Cpu {
             } => {
                 let va = self.reg(rs1 as u32).wrapping_add(offset);
                 let val = self.reg(rs2 as u32);
+                let size = 1u32 << (f3 & 0x3);
+                self.check_watchpoint(va, size, 0x1);
                 match f3 {
                     0x0 => {
-                        let pa = self.translate(va, AccessType::Store)?;
+                        let pa = self.translate(va, AccessType::Store, 1)?;
                         self.bus.write8(pa, val as u8)?;
                     }
                     0x1 => self.write_mem16(va, val as u16)?,
                     0x2 => self.write_mem32(va, val)?,
                     _ => unreachable!(),
+                }
+                if (self.log_flags & LOG_MMIO) != 0 && va < RAM_BASE {
+                    self.log_mmio(va, true, val, size);
                 }
                 Ok(self.pc.wrapping_add(inst_len))
             }
@@ -833,6 +972,18 @@ impl Cpu {
                 } else {
                     Some((self.reg(rs2 as u32) & 0x1FF) as u16)
                 };
+                if (self.log_flags & LOG_MMU) != 0 {
+                    eprintln!(
+                        "[mmu] sfence.vma pc={:#010x} va={vaddr:#x?} asid={asid:?}",
+                        self.pc
+                    );
+                }
+                if (self.log_flags & LOG_MMU) != 0 {
+                    eprintln!(
+                        "[mmu] sfence.vma pc={:#010x} va={vaddr:#x?} asid={asid:?}",
+                        self.pc
+                    );
+                }
                 self.mmu.flush_sfence(vaddr, asid);
                 Ok(self.pc.wrapping_add(inst_len))
             }
@@ -889,7 +1040,8 @@ impl Cpu {
             if va & 0x3 != 0 {
                 return Err(Trap::LoadAddressMisaligned(va));
             }
-            let pa = self.translate(va, AccessType::Load)?;
+            self.check_watchpoint(va, 4, 0x2);
+            let pa = self.translate(va, AccessType::Load, 4)?;
             let val = self.bus.read32(pa)?;
             self.reservation = Some(pa);
             self.set_reg(rd, val);
@@ -903,7 +1055,8 @@ impl Cpu {
             return Err(Trap::StoreAddressMisaligned(va));
         }
 
-        let pa = self.translate(va, AccessType::Store)?;
+        self.check_watchpoint(va, 4, if f5 == 0x03 { 0x1 } else { 0x3 });
+        let pa = self.translate(va, AccessType::Store, 4)?;
 
         let store_fault = |trap: Trap| match trap {
             Trap::LoadAddressMisaligned(a) => Trap::StoreAddressMisaligned(a),
@@ -1009,12 +1162,29 @@ impl Cpu {
 
         if wrote && csr_id == csr_addr::SATP {
             let new_satp = self.csr.satp;
+            if (self.log_flags & LOG_MMU) != 0 {
+                eprintln!(
+                    "[mmu] satp pc={:#010x} {old:#010x} -> {new_satp:#010x}",
+                    self.pc
+                );
+            }
+            if (self.log_flags & LOG_MMU) != 0 {
+                eprintln!(
+                    "[mmu] satp pc={:#010x} {old:#010x} -> {new_satp:#010x}",
+                    self.pc
+                );
+            }
             let mode_changed = ((old ^ new_satp) >> 31) != 0;
             let old_asid = (old >> 22) & 0x1FF;
             let new_asid = (new_satp >> 22) & 0x1FF;
             if mode_changed || old_asid == new_asid {
                 self.mmu.flush_all();
             }
+        } else if wrote
+            && ((csr_addr::PMPCFG0..=csr_addr::PMPCFG3).contains(&csr_id)
+                || (csr_addr::PMPADDR0..=csr_addr::PMPADDR15).contains(&csr_id))
+        {
+            self.mmu.flush_all();
         }
 
         Ok(())
