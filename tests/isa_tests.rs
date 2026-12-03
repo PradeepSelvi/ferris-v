@@ -1,3 +1,4 @@
+use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc;
@@ -8,13 +9,15 @@ use rv32ima_rs::bus::{
     Bus, MachineKind, CLINT_BASE, PLIC_BASE, RAM_BASE, SIFIVE_TEST_BASE, SYSCON_BASE,
     SYSCON_POWEROFF, SYSCON_REBOOT, UART_BASE, VIRTIO_BASE, VIRT_CLINT_BASE,
 };
-use rv32ima_rs::cpu::{Cpu, PRIV_SUPERVISOR, PRIV_USER};
+use rv32ima_rs::cpu::{Cpu, PRIV_MACHINE, PRIV_SUPERVISOR, PRIV_USER};
 use rv32ima_rs::csr::{addr as csr_addr, MIP_SEIP, MSTATUS_TSR, MSTATUS_TVM, MSTATUS_TW};
 use rv32ima_rs::decode;
 use rv32ima_rs::disasm;
 use rv32ima_rs::elf;
+use rv32ima_rs::fdt::{self, FdtConfig};
 use rv32ima_rs::gdb;
 use rv32ima_rs::mmu::{AccessType, Mmu};
+use rv32ima_rs::pmp::Pmp;
 use rv32ima_rs::rvc;
 use rv32ima_rs::uart::Uart8250;
 use rv32ima_rs::virtio::VirtioBlk;
@@ -1226,4 +1229,320 @@ fn mip_csrrc_does_not_latch_hw_seip_and_uart_thre_ack() {
     assert_eq!(cpu.bus.read8(UART_BASE + 2).unwrap(), 0x02);
     cpu.step();
     assert_eq!(cpu.reg(11) & MIP_SEIP, 0);
+}
+
+#[test]
+fn fdt_auto_generates_valid_mini_and_virt_dtbs() {
+    let dtb_virt = fdt::generate_dtb(&FdtConfig {
+        machine: MachineKind::Virt,
+        ram_size: 64 * 1024 * 1024,
+        enable_c: true,
+        has_disk: true,
+        bootargs: Some("console=ttyS0 root=/dev/vda rw"),
+        initrd: Some((0x8300_0000, 0x8310_0000)),
+    });
+    // Verify FDT v17 header magic and totalsize
+    assert_eq!(
+        u32::from_be_bytes(dtb_virt[0..4].try_into().unwrap()),
+        0xD00D_FEED
+    );
+    assert_eq!(
+        u32::from_be_bytes(dtb_virt[4..8].try_into().unwrap()) as usize,
+        dtb_virt.len()
+    );
+    assert_eq!(u32::from_be_bytes(dtb_virt[20..24].try_into().unwrap()), 17);
+    assert!(dtb_virt.windows(9).any(|w| w == b"riscv,sv3"));
+    assert!(dtb_virt.windows(8).any(|w| w == b"rv32imac"));
+    assert!(dtb_virt.windows(10).any(|w| w == b"virtio,mmi"));
+    assert!(dtb_virt.windows(16).any(|w| w == b"linux,initrd-end"));
+    assert!(dtb_virt.windows(12).any(|w| w == b"root=/dev/vd"));
+
+    let dtb_mini = fdt::generate_dtb(&FdtConfig {
+        machine: MachineKind::Mini,
+        ram_size: 64 * 1024 * 1024,
+        enable_c: false,
+        has_disk: false,
+        bootargs: None,
+        initrd: None,
+    });
+    assert_eq!(
+        u32::from_be_bytes(dtb_mini[0..4].try_into().unwrap()),
+        0xD00D_FEED
+    );
+    assert!(dtb_mini.windows(10).any(|w| w == b"riscv,none"));
+    assert!(!dtb_mini.windows(10).any(|w| w == b"virtio,mmi"));
+}
+
+#[test]
+fn virtio_file_backend_indirect_desc_and_subword_mmio_and_dma_reservation() {
+    let path = std::env::temp_dir().join("ferris_v_virtio_test.img");
+    fs::write(&path, vec![0u8; 4096]).unwrap();
+
+    let mut bus = Bus::with_ram_size(1024 * 1024, Uart8250::new_headless(None, None));
+    bus.virtio = VirtioBlk::open_rw(&path).unwrap();
+    assert!(!bus.virtio.is_memory_backed());
+
+    // Verify sub-word PLIC & VirtIO MMIO writes (priority via write8, status via write8)
+    bus.write8(PLIC_BASE + 4, 5).unwrap();
+    assert_eq!(bus.read32(PLIC_BASE + 4).unwrap(), 5);
+    bus.write8(VIRTIO_BASE + 0x070, 0x0F).unwrap();
+    assert_eq!(bus.read32(VIRTIO_BASE + 0x070).unwrap(), 0x0F);
+
+    let desc = RAM_BASE + 0x1000;
+    let avail = RAM_BASE + 0x2000;
+    let used = RAM_BASE + 0x3000;
+    let indirect = RAM_BASE + 0x3800;
+    let hdr = RAM_BASE + 0x4000;
+    let buf = RAM_BASE + 0x5000;
+    let status = RAM_BASE + 0x6000;
+
+    bus.write32(VIRTIO_BASE + 0x030, 0).unwrap();
+    bus.write32(VIRTIO_BASE + 0x038, 4).unwrap();
+    bus.write32(VIRTIO_BASE + 0x080, desc).unwrap();
+    bus.write32(VIRTIO_BASE + 0x090, avail).unwrap();
+    bus.write32(VIRTIO_BASE + 0x0A0, used).unwrap();
+    bus.write32(VIRTIO_BASE + 0x044, 1).unwrap();
+
+    // Write sector 3 via VRING_DESC_F_INDIRECT (flag = 4) table at `indirect` (3 x 16B descriptors)
+    bus.write32(hdr, 1).unwrap(); // VIRTIO_BLK_T_OUT
+    bus.write32(hdr + 8, 3).unwrap();
+    bus.write32(buf, 0xFEED_FACE).unwrap();
+    bus.write8(status, 0xFF).unwrap();
+
+    bus.write32(indirect, hdr).unwrap();
+    bus.write32(indirect + 8, 16).unwrap();
+    bus.write16(indirect + 12, 1).unwrap(); // NEXT
+    bus.write16(indirect + 14, 1).unwrap();
+
+    bus.write32(indirect + 16, buf).unwrap();
+    bus.write32(indirect + 24, 512).unwrap();
+    bus.write16(indirect + 28, 1).unwrap(); // NEXT, device-readable
+    bus.write16(indirect + 30, 2).unwrap();
+
+    bus.write32(indirect + 32, status).unwrap();
+    bus.write32(indirect + 40, 1).unwrap();
+    bus.write16(indirect + 44, 2).unwrap(); // WRITE
+
+    // Main descriptor 0 points to indirect table (len = 48, flags = VRING_DESC_F_INDIRECT (4))
+    bus.write32(desc, indirect).unwrap();
+    bus.write32(desc + 8, 48).unwrap();
+    bus.write16(desc + 12, 4).unwrap();
+    bus.write16(avail + 4, 0).unwrap();
+    bus.write16(avail + 2, 1).unwrap();
+
+    let mut cpu = Cpu::new(bus);
+    cpu.reservation = Some(buf);
+    cpu.bus.write32(VIRTIO_BASE + 0x050, 0).unwrap();
+    assert!(cpu.bus.dma_touched);
+    assert_eq!(cpu.bus.read8(status).unwrap(), 0);
+
+    // Flush and verify file on disk was updated immediately by streaming backend
+    cpu.bus.write32(hdr, 4).unwrap(); // VIRTIO_BLK_T_FLUSH
+    cpu.bus.write16(indirect + 14, 2).unwrap(); // hdr -> status directly
+    cpu.bus.write16(avail + 6, 0).unwrap();
+    cpu.bus.write16(avail + 2, 2).unwrap();
+    cpu.bus.write8(status, 0xFF).unwrap();
+    cpu.bus.write32(VIRTIO_BASE + 0x050, 0).unwrap();
+    assert_eq!(cpu.bus.read8(status).unwrap(), 0);
+
+    let disk_data = fs::read(&path).unwrap();
+    assert_eq!(
+        &disk_data[3 * 512..3 * 512 + 4],
+        &0xFEED_FACEu32.to_le_bytes()
+    );
+
+    // Step 1 instruction (NOP) so Cpu::step drains dma_touched -> clears LR/SC reservation
+    cpu.bus.write32(RAM_BASE, enc_i(0, 0, 0, 0, 0x13)).unwrap();
+    cpu.step();
+    assert!(cpu.reservation.is_none());
+
+    drop(cpu);
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn pmp_enforces_tor_na4_napot_lock_and_sv32_walk_faults() {
+    // 1. Unit test TOR, NA4, NAPOT, and L lock behavior
+    let mut pmp = Pmp::new();
+    // Region 0: TOR [0x8000_0000, 0x8000_1000) RX only (R=1, X=1)
+    // Region 1: NA4 [0x8000_2000, 0x8000_2004) Locked RW (L=1 | NA4 | R | W = 0x93)
+    // Region 2: NAPOT 64B [0x8000_3000, 0x8000_3040) RWX
+    pmp.write_addr(0, 0x8000_0000 >> 2);
+    pmp.write_addr(1, 0x8000_1000 >> 2);
+    pmp.write_addr(2, 0x8000_2000 >> 2);
+    pmp.write_addr(3, (0x8000_3000 >> 2) | 0x7); // k=3 trailing 1s => 2^(3+3)=64B NAPOT
+                                                 // Entry 0 = OFF, Entry 1 = TOR|R|X (0x0D), Entry 2 = L|NA4|R|W (0x93), Entry 3 = NAPOT|R|W|X (0x1F)
+    pmp.write_cfg(0, (0x1F << 24) | (0x93 << 16) | (0x0D << 8));
+
+    // Entry 2 is locked: writes to cfg[2] or addr[2] must be ignored
+    pmp.write_addr(2, 0xDEAD_BEEF);
+    assert_eq!(pmp.read_addr(2), 0x8000_2000 >> 2);
+
+    // S-mode checks
+    assert!(pmp.check(0x8000_0100, 4, AccessType::Fetch, PRIV_SUPERVISOR));
+    assert!(!pmp.check(0x8000_0100, 4, AccessType::Store, PRIV_SUPERVISOR));
+    assert!(pmp.check(0x8000_2000, 4, AccessType::Store, PRIV_SUPERVISOR));
+    assert!(!pmp.check(0x8000_2000, 4, AccessType::Fetch, PRIV_SUPERVISOR));
+    // M-mode obeys L=1 on Entry 2 (`Fetch` denied), bypasses unlocked Entry 1 (`Store` allowed)
+    assert!(!pmp.check(0x8000_2000, 4, AccessType::Fetch, PRIV_MACHINE));
+    assert!(pmp.check(0x8000_0100, 4, AccessType::Store, PRIV_MACHINE));
+    // NAPOT 64B covers [0x8000_3000, 0x8000_3040), rejects 0x8000_3040
+    assert!(pmp.check(0x8000_303C, 4, AccessType::Store, PRIV_USER));
+    assert!(!pmp.check(0x8000_3040, 4, AccessType::Load, PRIV_USER));
+
+    // 2. End-to-end CPU test: S-mode store blocked by PMP -> StoreAccessFault (mcause=7)
+    let mut cpu = Cpu::new(Bus::with_ram_size(
+        64 * 1024,
+        Uart8250::new_headless(None, None),
+    ));
+    let code = [
+        // Program pmpaddr0 = TOR covering RAM [0x8000_0000, 0x8000_1000) as R+X only (0x0D)
+        enc_u(0x8000_1000, 1, 0x37),
+        enc_i(2, 1, 5, 1, 0x13), // SRLI x1, x1, 2
+        enc_csr(csr_addr::PMPADDR0, 1, 1, 0),
+        enc_i(0x0D, 0, 0, 1, 0x13),
+        enc_csr(csr_addr::PMPCFG0, 1, 1, 0),
+        // Drop to S-mode at 0x8000_0030 (`SW x0, 0x400(x2)`)
+        enc_u(RAM_BASE, 2, 0x37),
+        enc_i(0x30, 2, 0, 2, 0x13),
+        enc_csr(csr_addr::MEPC, 2, 1, 0),
+        enc_u(0x1000, 3, 0x37),
+        enc_i(-0x800, 3, 0, 3, 0x13), // x3 = 0x800 (MPP=S)
+        enc_csr(csr_addr::MSTATUS, 3, 1, 0),
+        0x3020_0073, // MRET
+    ];
+    for (i, w) in code.iter().enumerate() {
+        cpu.bus.write32(RAM_BASE + (i as u32) * 4, *w).unwrap();
+    }
+    // 0x8000_0030: S-mode SW x0, 0x400(x2) -> must fault with StoreAccessFault (7)
+    cpu.bus
+        .write32(RAM_BASE + 0x30, enc_s(0x400, 0, 2, 2, 0x23))
+        .unwrap();
+    // 0x8000_0040 trap handler: x10 = mcause; j .
+    cpu.bus
+        .write32(RAM_BASE + 0x40, enc_csr(csr_addr::MCAUSE, 0, 2, 10))
+        .unwrap();
+    cpu.bus.write32(RAM_BASE + 0x44, 0x0000_006F).unwrap();
+    cpu.csr.mtvec = RAM_BASE + 0x40;
+    cpu.run_steps(20);
+    assert_eq!(cpu.reg(10), 7);
+
+    // 3. Sv32 page-table walk blocked by PMP (PTE at 0x8000_4000 is outside PMP [0x8000_0000, 0x8000_1000))
+    let mut cpu2 = Cpu::new(Bus::with_ram_size(
+        64 * 1024,
+        Uart8250::new_headless(None, None),
+    ));
+    let code2 = [
+        enc_u(0x8000_1000, 1, 0x37),
+        enc_i(2, 1, 5, 1, 0x13),
+        enc_csr(csr_addr::PMPADDR0, 1, 1, 0),
+        enc_i(0x0F, 0, 0, 1, 0x13), // TOR RWX for [0x8000_0000, 0x8000_1000)
+        enc_csr(csr_addr::PMPCFG0, 1, 1, 0),
+        // satp = Sv32 | (0x8000_4000 >> 12)
+        enc_u(0x8008_0000, 1, 0x37),
+        enc_i(4, 1, 0, 1, 0x13),
+        enc_csr(csr_addr::SATP, 1, 1, 0),
+        // Drop to S-mode at 0x8000_0030 -> L1 PTE read at 0x8000_4xxx fails PMP -> InstructionAccessFault (1)
+        enc_u(RAM_BASE, 2, 0x37),
+        enc_i(0x30, 2, 0, 2, 0x13),
+        enc_csr(csr_addr::MEPC, 2, 1, 0),
+        enc_u(0x1000, 3, 0x37),
+        enc_i(-0x800, 3, 0, 3, 0x13),
+        enc_csr(csr_addr::MSTATUS, 3, 1, 0),
+        0x3020_0073, // MRET
+    ];
+    for (i, w) in code2.iter().enumerate() {
+        cpu2.bus.write32(RAM_BASE + (i as u32) * 4, *w).unwrap();
+    }
+    cpu2.bus
+        .write32(RAM_BASE + 0x50, enc_csr(csr_addr::MCAUSE, 0, 2, 10))
+        .unwrap();
+    cpu2.bus.write32(RAM_BASE + 0x54, 0x0000_006F).unwrap();
+    cpu2.csr.mtvec = RAM_BASE + 0x50;
+    cpu2.run_steps(25);
+    assert_eq!(cpu2.reg(10), 1);
+}
+
+#[test]
+fn gdb_rsp_csr_xml_vcont_binary_x_and_watchpoints() {
+    let mut cpu = Cpu::new(Bus::with_ram_size(
+        64 * 1024,
+        Uart8250::new_headless(None, None),
+    ));
+    // 0x00: LUI x1, RAM_BASE; ADDI x1, x1, 0x40; SW x2, 0(x1); NOP; EBREAK
+    let prog = [
+        enc_u(RAM_BASE, 1, 0x37),
+        enc_i(0x40, 1, 0, 1, 0x13),
+        enc_s(0, 2, 1, 2, 0x23),
+        enc_i(0, 0, 0, 0, 0x13),
+        0x0010_0073,
+    ];
+    for (i, w) in prog.iter().enumerate() {
+        cpu.bus.write32(RAM_BASE + (i as u32) * 4, *w).unwrap();
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        gdb::serve_stream(&mut cpu, stream)
+    });
+
+    let mut cli = TcpStream::connect(addr).unwrap();
+    let send_raw = |s: &mut TcpStream, body: &[u8]| {
+        let csum: u8 = body.iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        s.write_all(b"$").unwrap();
+        s.write_all(body).unwrap();
+        s.write_all(format!("#{csum:02x}").as_bytes()).unwrap();
+    };
+    let recv_pkt = |s: &mut TcpStream| -> String {
+        let mut b = [0u8; 1];
+        let mut out = String::new();
+        while s.read(&mut b).unwrap() == 1 {
+            if b[0] == b'$' {
+                out.clear();
+                while s.read(&mut b).unwrap() == 1 && b[0] != b'#' {
+                    out.push(b[0] as char);
+                }
+                let mut cs = [0u8; 2];
+                s.read_exact(&mut cs).unwrap();
+                return out;
+            }
+        }
+        out
+    };
+
+    send_raw(&mut cli, b"qSupported:multiprocess+");
+    let supp = recv_pkt(&mut cli);
+    assert!(supp.contains("vContSupported+"));
+
+    send_raw(&mut cli, b"qXfer:features:read:csr.xml:0,fff");
+    let xml = recv_pkt(&mut cli);
+    assert!(xml.contains("org.gnu.gdb.riscv.csr"));
+    assert!(xml.contains("name=\"satp\""));
+
+    // Read MISA CSR via regnum = 65 + 0x301 = 0x342
+    send_raw(&mut cli, b"p342");
+    assert_eq!(recv_pkt(&mut cli), "01111440");
+
+    // Binary write (`X`) with escaped `$` (0x7d 0x04), `#` (0x7d 0x03), and raw 0xFF byte
+    let mut x_pkt = format!("X{:x},3:", RAM_BASE + 0x60).into_bytes();
+    x_pkt.extend_from_slice(&[0x7D, 0x24 ^ 0x20, 0x7D, 0x23 ^ 0x20, 0xFF]);
+    send_raw(&mut cli, &x_pkt);
+    assert_eq!(recv_pkt(&mut cli), "OK");
+    send_raw(&mut cli, format!("m{:x},3", RAM_BASE + 0x60).as_bytes());
+    assert_eq!(recv_pkt(&mut cli), "2423ff");
+
+    // Set write watchpoint (`Z2`) at RAM_BASE + 0x40 and continue via `vCont;c`
+    send_raw(&mut cli, format!("Z2,{:x},4", RAM_BASE + 0x40).as_bytes());
+    assert_eq!(recv_pkt(&mut cli), "OK");
+    send_raw(&mut cli, b"vCont;c");
+    assert_eq!(
+        recv_pkt(&mut cli),
+        format!("T05watch:{:x};", RAM_BASE + 0x40)
+    );
+
+    send_raw(&mut cli, b"k");
+    drop(cli);
+    srv.join().unwrap().unwrap();
 }

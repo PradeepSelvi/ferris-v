@@ -2,6 +2,7 @@
 
 use crate::bus::RAM_BASE;
 use crate::csr::{MSTATUS_MPP_MASK, MSTATUS_MPRV, MSTATUS_MXR, MSTATUS_SUM};
+use crate::pmp::Pmp;
 use crate::trap::Trap;
 
 const PTE_V: u32 = 1 << 0;
@@ -126,6 +127,22 @@ impl Mmu {
         satp: u32,
         ram: &mut [u8],
     ) -> Result<u32, Trap> {
+        self.translate_checked(va, access, priv_mode, mstatus, satp, ram, None)
+    }
+
+    /// Translates `va` under Sv32 while enforcing optional PMP checks on page-table walks.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn translate_checked(
+        &mut self,
+        va: u32,
+        access: AccessType,
+        priv_mode: u8,
+        mstatus: u32,
+        satp: u32,
+        ram: &mut [u8],
+        pmp: Option<&Pmp>,
+    ) -> Result<u32, Trap> {
         if (satp >> 31) == 0 {
             return Ok(va);
         }
@@ -158,7 +175,7 @@ impl Mmu {
             AccessType::Store => Trap::StoreAccessFault(va),
         };
 
-        let (pte_pa, mut pte, is_superpage) = match walk_pte(va, satp, ram) {
+        let (pte_pa, mut pte, is_superpage) = match walk_pte(va, satp, ram, pmp) {
             Ok(res) => res,
             Err(true) => return Err(access_fault()),
             Err(false) => return Err(page_fault()),
@@ -172,6 +189,11 @@ impl Mmu {
         let need_a = (pte & PTE_A) == 0;
         let need_d = access == AccessType::Store && (pte & PTE_D) == 0;
         if need_a || need_d {
+            if let Some(p) = pmp {
+                if !p.check(pte_pa, 4, AccessType::Store, 1) {
+                    return Err(access_fault());
+                }
+            }
             pte |= PTE_A;
             if need_d {
                 pte |= PTE_D;
@@ -204,7 +226,7 @@ impl Mmu {
         if (satp >> 31) == 0 || priv_mode >= 3 {
             return Some(va);
         }
-        let (_, pte, is_superpage) = walk_pte(va, satp, ram).ok()?;
+        let (_, pte, is_superpage) = walk_pte(va, satp, ram, None).ok()?;
         if (pte >> 30) != 0 {
             return None;
         }
@@ -222,13 +244,18 @@ fn leaf_ppn_base(va: u32, pte: u32, is_superpage: bool) -> u32 {
 }
 
 /// Walks the Sv32 L1/L0 page table for `va`. Returns `Err(true)` for access fault, `Err(false)` for page fault.
-fn walk_pte(va: u32, satp: u32, ram: &[u8]) -> Result<(u32, u32, bool), bool> {
+fn walk_pte(va: u32, satp: u32, ram: &[u8], pmp: Option<&Pmp>) -> Result<(u32, u32, bool), bool> {
     let root_ppn = satp & 0x3F_FFFF;
     let vpn1 = (va >> 22) & 0x3FF;
     let pte1_pa = root_ppn
         .checked_shl(12)
         .and_then(|b| b.checked_add(vpn1 * 4))
         .ok_or(true)?;
+    if let Some(p) = pmp {
+        if !p.check(pte1_pa, 4, AccessType::Load, 1) {
+            return Err(true);
+        }
+    }
     let pte1 = read_ram_u32(ram, pte1_pa).ok_or(true)?;
     if (pte1 & PTE_V) == 0 || ((pte1 & PTE_R) == 0 && (pte1 & PTE_W) != 0) {
         return Err(false);
@@ -247,6 +274,11 @@ fn walk_pte(va: u32, satp: u32, ram: &[u8]) -> Result<(u32, u32, bool), bool> {
             .checked_shl(12)
             .and_then(|b| b.checked_add(vpn0 * 4))
             .ok_or(true)?;
+        if let Some(p) = pmp {
+            if !p.check(pte0_pa, 4, AccessType::Load, 1) {
+                return Err(true);
+            }
+        }
         let pte0 = read_ram_u32(ram, pte0_pa).ok_or(true)?;
         if (pte0 & PTE_V) == 0
             || ((pte0 & PTE_R) == 0 && (pte0 & PTE_W) != 0)

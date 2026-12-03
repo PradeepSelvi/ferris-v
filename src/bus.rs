@@ -64,6 +64,7 @@ pub struct Bus {
     pub tohost_addr: Option<u32>,
     pub tohost_value: Option<u32>,
     pub strict_align: bool,
+    pub dma_touched: bool,
     pub icache_tags: Vec<u32>,
 }
 
@@ -92,6 +93,7 @@ impl Bus {
             tohost_addr: None,
             tohost_value: None,
             strict_align: false,
+            dma_touched: false,
             icache_tags: vec![u32::MAX; ICACHE_SIZE],
         }
     }
@@ -332,13 +334,24 @@ impl Bus {
             return Ok(());
         }
         match addr {
-            PLIC_BASE..=PLIC_END => Ok(()),
+            PLIC_BASE..=PLIC_END => {
+                self.plic.write8(addr - PLIC_BASE, val);
+                self.sync_irqs(false);
+                Ok(())
+            }
             UART_BASE..=UART_END => {
                 self.uart.write8(addr - UART_BASE, val);
                 self.sync_irqs(false);
                 Ok(())
             }
-            VIRTIO_BASE..=VIRTIO_END => Ok(()),
+            VIRTIO_BASE..=VIRTIO_END => {
+                if self.virtio.write8(addr - VIRTIO_BASE, val, &mut self.ram) {
+                    self.invalidate_icache_all();
+                    self.dma_touched = true;
+                }
+                self.sync_irqs(false);
+                Ok(())
+            }
             _ => Err(Trap::StoreAccessFault(addr)),
         }
     }
@@ -366,13 +379,24 @@ impl Bus {
             return Ok(());
         }
         match addr {
-            PLIC_BASE..=PLIC_END => Ok(()),
+            PLIC_BASE..=PLIC_END => {
+                self.plic.write16(addr - PLIC_BASE, val);
+                self.sync_irqs(false);
+                Ok(())
+            }
             UART_BASE..=UART_END => {
                 self.uart.write8(addr - UART_BASE, val as u8);
                 self.sync_irqs(false);
                 Ok(())
             }
-            VIRTIO_BASE..=VIRTIO_END => Ok(()),
+            VIRTIO_BASE..=VIRTIO_END => {
+                if self.virtio.write16(addr - VIRTIO_BASE, val, &mut self.ram) {
+                    self.invalidate_icache_all();
+                    self.dma_touched = true;
+                }
+                self.sync_irqs(false);
+                Ok(())
+            }
             _ => Err(Trap::StoreAccessFault(addr)),
         }
     }
@@ -415,9 +439,9 @@ impl Bus {
             }
             VIRTIO_BASE..=VIRTIO_END => {
                 let off = addr - VIRTIO_BASE;
-                self.virtio.write32(off, val, &mut self.ram);
-                if off == 0x050 {
+                if self.virtio.write32(off, val, &mut self.ram) {
                     self.invalidate_icache_all();
+                    self.dma_touched = true;
                 }
                 self.sync_irqs(false);
                 Ok(())

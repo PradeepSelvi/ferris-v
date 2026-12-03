@@ -3,8 +3,9 @@
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::Duration;
 
 /// Emulates a minimal 8250 UART console mapped at `0x1000_0000`.
 pub struct Uart8250 {
@@ -12,6 +13,7 @@ pub struct Uart8250 {
     pending: Option<u8>,
     tx_sink: Option<Arc<Mutex<Vec<u8>>>>,
     host_exit: Arc<AtomicBool>,
+    rx_wake: Option<Arc<(Mutex<u64>, Condvar)>>,
     ier: u8,
     thre_ipending: bool,
     lcr: u8,
@@ -34,6 +36,14 @@ impl Uart8250 {
         let (tx, rx) = mpsc::channel();
         let host_exit = Arc::new(AtomicBool::new(false));
         let exit_flag = Arc::clone(&host_exit);
+        let wake = Arc::new((Mutex::new(0u64), Condvar::new()));
+        let wake_tx = Arc::clone(&wake);
+        let notify = |w: &Arc<(Mutex<u64>, Condvar)>| {
+            if let Ok(mut seq) = w.0.lock() {
+                *seq = seq.wrapping_add(1);
+                w.1.notify_one();
+            }
+        };
         thread::spawn(move || {
             let mut stdin = io::stdin();
             let mut buf = [0u8; 1];
@@ -44,11 +54,13 @@ impl Uart8250 {
                     saw_ctrl_a = false;
                     if b == b'x' || b == b'X' {
                         exit_flag.store(true, Ordering::Relaxed);
+                        notify(&wake_tx);
                         break;
                     }
                     if tx.send(0x01).is_err() || tx.send(b).is_err() {
                         break;
                     }
+                    notify(&wake_tx);
                     continue;
                 }
                 if b == 0x01 {
@@ -58,30 +70,34 @@ impl Uart8250 {
                 if tx.send(b).is_err() {
                     break;
                 }
+                notify(&wake_tx);
             }
             if saw_ctrl_a {
                 let _ = tx.send(0x01);
+                notify(&wake_tx);
             }
         });
-        Self::with_channel(Some(rx), None, host_exit)
+        Self::with_channel_wake(Some(rx), None, host_exit, Some(wake))
     }
 
     /// Creates a headless UART for tests that captures transmitted bytes in memory and reads
     /// from an optional `mpsc::Receiver<u8>`.
     pub fn new_headless(rx: Option<Receiver<u8>>, tx_sink: Option<Arc<Mutex<Vec<u8>>>>) -> Self {
-        Self::with_channel(rx, tx_sink, Arc::new(AtomicBool::new(false)))
+        Self::with_channel_wake(rx, tx_sink, Arc::new(AtomicBool::new(false)), None)
     }
 
-    fn with_channel(
+    fn with_channel_wake(
         rx: Option<Receiver<u8>>,
         tx_sink: Option<Arc<Mutex<Vec<u8>>>>,
         host_exit: Arc<AtomicBool>,
+        rx_wake: Option<Arc<(Mutex<u64>, Condvar)>>,
     ) -> Self {
         Self {
             rx,
             pending: None,
             tx_sink,
             host_exit,
+            rx_wake,
             ier: 0,
             thre_ipending: false,
             lcr: 0,
@@ -89,6 +105,20 @@ impl Uart8250 {
             scr: 0,
             dll: 0,
             dlm: 0,
+        }
+    }
+
+    /// Waits up to `timeout` for incoming UART stdin bytes (wakes immediately on arrival).
+    pub fn wait_rx_timeout(&self, timeout: Duration) {
+        if self.pending.is_some() || self.host_exit_requested() {
+            return;
+        }
+        if let Some(wake) = &self.rx_wake {
+            if let Ok(guard) = wake.0.lock() {
+                let _ = wake.1.wait_timeout(guard, timeout);
+            }
+        } else {
+            thread::sleep(timeout);
         }
     }
 
