@@ -59,9 +59,9 @@ ferris-v kernel.elf --ext-c --ext-d --smp 2 --gdb 127.0.0.1:1234
 
 ## Verification & Performance
 
-- `cargo test`: `31` integration tests + `1` doc-test
+- `cargo test`: `32` integration tests + `1` doc-test
 - Official `riscv-tests` (`rv32{ui,um,ua,uc,uf,ud,mi,si}-(p|v)-*` with `--ext-c --ext-d`): `180 / 180` passing
-- OpenSBI v1.9 + Linux 6.6.163 `Sv32` boot (`--machine virt --ext-c --disk ... --net user --stats`): `220,000,000` instructions in `5.078s` (**43.32 MIPS** on Windows release build)
+- OpenSBI v1.9 + Linux 6.6.163 `Sv32` boot (`--machine virt --ext-c --stats`): `220,000,000` instructions in `4.098s` (**53.69 MIPS** on Windows release build)
 
 ```sh
 cargo test

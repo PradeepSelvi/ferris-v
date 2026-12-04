@@ -133,7 +133,7 @@ fn parse_vcont_tid(packet: &str, harts_len: usize) -> Option<usize> {
 
 fn serve_harts_stream(harts: &mut [Hart], bus: &mut Bus, mut stream: TcpStream) -> io::Result<()> {
     stream.set_nodelay(true)?;
-    let mut breakpoints: HashSet<u32> = HashSet::new();
+    let mut breakpoints: HashSet<(u32, Option<u16>)> = HashSet::new();
     let mut g_hart: usize = 0;
     let mut c_hart: Option<usize> = None;
 
@@ -365,7 +365,13 @@ fn serve_harts_stream(harts: &mut [Hart], bus: &mut Bus, mut stream: TcpStream) 
         {
             if let Some((addr_hex, _)) = rest.split_once(',') {
                 if let Ok(addr) = u32::from_str_radix(addr_hex, 16) {
-                    breakpoints.insert(addr);
+                    let hart = &harts[g_hart];
+                    let asid_scope = if hart.priv_mode == 0 && (hart.csr.satp >> 31) != 0 {
+                        Some(((hart.csr.satp >> 22) & 0x1FF) as u16)
+                    } else {
+                        None
+                    };
+                    breakpoints.insert((addr, asid_scope));
                     send_packet(&mut stream, "OK")?;
                 } else {
                     send_packet(&mut stream, "E01")?;
@@ -379,7 +385,7 @@ fn serve_harts_stream(harts: &mut [Hart], bus: &mut Bus, mut stream: TcpStream) 
         {
             if let Some((addr_hex, _)) = rest.split_once(',') {
                 if let Ok(addr) = u32::from_str_radix(addr_hex, 16) {
-                    breakpoints.remove(&addr);
+                    breakpoints.retain(|&(bp_addr, _)| bp_addr != addr);
                     send_packet(&mut stream, "OK")?;
                 } else {
                     send_packet(&mut stream, "E01")?;
@@ -730,11 +736,25 @@ fn serve_xfer(content: &str, rest: &str) -> String {
     format!("{prefix}{chunk}")
 }
 
+fn breakpoint_matches(breakpoints: &HashSet<(u32, Option<u16>)>, hart: &Hart) -> bool {
+    if breakpoints.is_empty() {
+        return false;
+    }
+    if breakpoints.contains(&(hart.pc, None)) {
+        return true;
+    }
+    if hart.priv_mode == 0 && (hart.csr.satp >> 31) != 0 {
+        let asid = ((hart.csr.satp >> 22) & 0x1FF) as u16;
+        return breakpoints.contains(&(hart.pc, Some(asid)));
+    }
+    false
+}
+
 fn continue_harts(
     harts: &mut [Hart],
     bus: &mut Bus,
     stream: &mut TcpStream,
-    breakpoints: &HashSet<u32>,
+    breakpoints: &HashSet<(u32, Option<u16>)>,
     g_hart: &mut usize,
     c_hart: Option<usize>,
 ) -> io::Result<String> {
@@ -792,7 +812,7 @@ fn continue_harts(
                         exited = true;
                         break 'outer;
                     }
-                    if breakpoints.contains(&hart.pc) {
+                    if breakpoint_matches(breakpoints, hart) {
                         hit_hart = h;
                         hit_bp = true;
                         break 'outer;

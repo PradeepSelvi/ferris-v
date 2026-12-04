@@ -2456,19 +2456,41 @@ fn virtio_net_slirp_and_loopback_tests() {
             frame
         };
 
-    slirp.tx_frame(&build_guest_tcp(45000, srv_port, 1000, 0, 0x02, &[])); // SYN
-    let syn_ack = slirp.next_rx().expect("expected SYN-ACK");
+    slirp.tx_frame(&build_guest_tcp(45000, srv_port, 1000, 0, 0x02, &[])); // SYN (nonblocking)
+    let mut syn_ack = None;
+    for _ in 0..100 {
+        slirp.poll();
+        if let Some(pkt) = slirp.next_rx() {
+            if pkt.len() >= 54 && pkt[47] == 0x12 {
+                syn_ack = Some(pkt);
+                break;
+            }
+        }
+        thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let syn_ack = syn_ack.expect("expected async SYN-ACK");
     assert_eq!(syn_ack[47], 0x12);
     let host_isn = u32::from_be_bytes(syn_ack[38..42].try_into().unwrap());
+
+    // Send "lo" (seq=1004) OUT OF ORDER before "hel" (seq=1001) -> verify OOO reassembly!
+    slirp.tx_frame(&build_guest_tcp(
+        45000,
+        srv_port,
+        1004,
+        host_isn.wrapping_add(1),
+        0x18,
+        b"lo",
+    ));
+    let _ooo_ack = slirp.next_rx().expect("expected cumulative ACK");
     slirp.tx_frame(&build_guest_tcp(
         45000,
         srv_port,
         1001,
         host_isn.wrapping_add(1),
         0x18,
-        b"hello",
+        b"hel",
     ));
-    let _ack = slirp.next_rx().expect("expected ACK for hello");
+    let _ack = slirp.next_rx().expect("expected ACK for reassembled hello");
 
     let mut received_world = Vec::new();
     for _ in 0..100 {
@@ -2485,4 +2507,188 @@ fn virtio_net_slirp_and_loopback_tests() {
     }
     assert_eq!(&received_world, b"world");
     srv_handle.join().unwrap();
+}
+
+#[test]
+fn hardening_9p_link_and_gdb_asid_breakpoint_scoping() {
+    // 1. 9P2000.L hard link (`Tlink` = 70) roundtrip via VirtIO-9p MMIO
+    let dir = std::env::temp_dir().join("ferris_v_9p_link_test");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("orig.txt"), b"hardlink-ok").unwrap();
+
+    let mut bus = Bus::with_ram_size(512 * 1024, Uart8250::new_headless(None, None));
+    bus.virtio_9p = Virtio9p::with_root(&dir, "host").unwrap();
+    let q_base = RAM_BASE + 0x1000;
+    let desc = q_base;
+    let avail = q_base + 0x200;
+    let used = q_base + 0x400;
+    let req_buf = RAM_BASE + 0x3000;
+    let resp_buf = RAM_BASE + 0x4000;
+    bus.write32(VIRTIO_9P_BASE + 0x030, 0).unwrap();
+    bus.write32(VIRTIO_9P_BASE + 0x038, 8).unwrap();
+    bus.write32(VIRTIO_9P_BASE + 0x080, desc).unwrap();
+    bus.write32(VIRTIO_9P_BASE + 0x090, avail).unwrap();
+    bus.write32(VIRTIO_9P_BASE + 0x0A0, used).unwrap();
+    bus.write32(VIRTIO_9P_BASE + 0x044, 1).unwrap();
+
+    let p9_call = |bus: &mut Bus, mtype: u8, tag: u16, body: &[u8]| -> Vec<u8> {
+        let total = (7 + body.len()) as u32;
+        let mut req = Vec::with_capacity(total as usize);
+        req.extend_from_slice(&total.to_le_bytes());
+        req.push(mtype);
+        req.extend_from_slice(&tag.to_le_bytes());
+        req.extend_from_slice(body);
+        for (i, &b) in req.iter().enumerate() {
+            bus.write8(req_buf + i as u32, b).unwrap();
+        }
+        bus.write32(desc, req_buf).unwrap();
+        bus.write32(desc + 4, 0).unwrap();
+        bus.write32(desc + 8, req.len() as u32).unwrap();
+        bus.write16(desc + 12, 1).unwrap(); // NEXT
+        bus.write16(desc + 14, 1).unwrap();
+        bus.write32(desc + 16, resp_buf).unwrap();
+        bus.write32(desc + 20, 0).unwrap();
+        bus.write32(desc + 24, 512).unwrap();
+        bus.write16(desc + 28, 2).unwrap(); // WRITE
+        bus.write16(desc + 30, 0).unwrap();
+
+        let idx = bus.read16(avail + 2).unwrap();
+        bus.write16(avail + 4 + ((idx % 8) as u32) * 2, 0).unwrap();
+        bus.write16(avail + 2, idx.wrapping_add(1)).unwrap();
+        bus.write32(VIRTIO_9P_BASE + 0x050, 0).unwrap();
+
+        let rlen = bus.read32(used + 8).unwrap() as usize;
+        (0..rlen)
+            .map(|i| bus.read8(resp_buf + i as u32).unwrap())
+            .collect()
+    };
+
+    // Tattach fid=1
+    let mut b_attach = Vec::new();
+    b_attach.extend_from_slice(&1u32.to_le_bytes());
+    b_attach.extend_from_slice(&u32::MAX.to_le_bytes());
+    b_attach.extend_from_slice(&0u16.to_le_bytes());
+    b_attach.extend_from_slice(&4u16.to_le_bytes());
+    b_attach.extend_from_slice(b"host");
+    assert_eq!(p9_call(&mut bus, 104, 1, &b_attach)[4], 105);
+
+    // Twalk fid=1 -> newfid=2 ("orig.txt")
+    let mut b_walk = Vec::new();
+    b_walk.extend_from_slice(&1u32.to_le_bytes());
+    b_walk.extend_from_slice(&2u32.to_le_bytes());
+    b_walk.extend_from_slice(&1u16.to_le_bytes());
+    b_walk.extend_from_slice(&8u16.to_le_bytes());
+    b_walk.extend_from_slice(b"orig.txt");
+    assert_eq!(p9_call(&mut bus, 110, 2, &b_walk)[4], 111);
+
+    // Tlink (70): dfid=1, fid=2, name="linked.txt" -> Rlink (71)
+    let mut b_link = Vec::new();
+    b_link.extend_from_slice(&1u32.to_le_bytes());
+    b_link.extend_from_slice(&2u32.to_le_bytes());
+    b_link.extend_from_slice(&10u16.to_le_bytes());
+    b_link.extend_from_slice(b"linked.txt");
+    assert_eq!(p9_call(&mut bus, 70, 3, &b_link)[4], 71);
+    assert_eq!(fs::read(dir.join("linked.txt")).unwrap(), b"hardlink-ok");
+
+    let _ = fs::remove_dir_all(&dir);
+
+    // 2. GDB U-mode ASID-scoped breakpoint: set under ASID 1, skip under ASID 2, hit under ASID 1
+    let mut cpu = Cpu::new(Bus::with_ram_size(
+        128 * 1024,
+        Uart8250::new_headless(None, None),
+    ));
+    let l1_pa = RAM_BASE + 0x10000;
+    let l0_pa = RAM_BASE + 0x11000;
+    let code_pa = RAM_BASE + 0x12000;
+    // Map VA 0x0040_0000 -> code_pa (U|X|R|V|A = 0x5B)
+    cpu.bus
+        .write32(l1_pa + 4, ((l0_pa >> 12) << 10) | 0x01)
+        .unwrap();
+    cpu.bus
+        .write32(l0_pa, ((code_pa >> 12) << 10) | 0x5B)
+        .unwrap();
+    // Program at VA 0x0040_0000: 3 NOPs
+    for i in 0..4u32 {
+        cpu.bus
+            .write32(code_pa + i * 4, enc_i(0, 0, 0, 0, 0x13))
+            .unwrap();
+    }
+    cpu.priv_mode = PRIV_USER;
+    cpu.pc = 0x0040_0000;
+    let satp_asid1 = 0x8000_0000 | (1 << 22) | (l1_pa >> 12);
+    let satp_asid2 = 0x8000_0000 | (2 << 22) | (l1_pa >> 12);
+    cpu.csr.satp = satp_asid1;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        gdb::serve_stream(&mut cpu, stream)
+    });
+    let mut cli = TcpStream::connect(addr).unwrap();
+    let send_raw = |s: &mut TcpStream, body: &[u8]| {
+        let csum: u8 = body.iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        s.write_all(b"$").unwrap();
+        s.write_all(body).unwrap();
+        s.write_all(format!("#{csum:02x}").as_bytes()).unwrap();
+    };
+    let recv_pkt = |s: &mut TcpStream| -> String {
+        let mut b = [0u8; 1];
+        let mut out = String::new();
+        while s.read(&mut b).unwrap() == 1 {
+            if b[0] == b'$' {
+                out.clear();
+                while s.read(&mut b).unwrap() == 1 && b[0] != b'#' {
+                    out.push(b[0] as char);
+                }
+                let mut cs = [0u8; 2];
+                s.read_exact(&mut cs).unwrap();
+                return out;
+            }
+        }
+        out
+    };
+    // Set Z0 at 0x0040_0004 while current ASID == 1 and priv == PRIV_USER
+    send_raw(&mut cli, b"Z0,400004,4");
+    assert_eq!(recv_pkt(&mut cli), "OK");
+    // Under ASID 1, continuing from 0x0040_0000 stops cleanly at 0x0040_0004 (priv remains PRIV_USER)
+    send_raw(&mut cli, b"c");
+    assert_eq!(recv_pkt(&mut cli), "S05");
+    send_raw(&mut cli, b"p20");
+    let le_pc1 = 0x0040_0004u32.to_le_bytes();
+    assert_eq!(
+        recv_pkt(&mut cli),
+        format!(
+            "{:02x}{:02x}{:02x}{:02x}",
+            le_pc1[0], le_pc1[1], le_pc1[2], le_pc1[3]
+        )
+    );
+
+    // Switch SATP (CSR 0x180 -> regnum 65 + 0x180 = 449 = 0x1c1) to ASID 2, write EBREAK at 0x0040_0008,
+    // and continue from 0x0040_0000 -> ASID-1 breakpoint at 0x0040_0004 must NOT trigger under ASID 2!
+    let le_asid2 = satp_asid2.to_le_bytes();
+    let p_asid2 = format!(
+        "P1c1={:02x}{:02x}{:02x}{:02x}",
+        le_asid2[0], le_asid2[1], le_asid2[2], le_asid2[3]
+    );
+    send_raw(&mut cli, p_asid2.as_bytes());
+    assert_eq!(recv_pkt(&mut cli), "OK");
+    send_raw(&mut cli, b"M400008,4:73001000");
+    assert_eq!(recv_pkt(&mut cli), "OK");
+    send_raw(&mut cli, b"c400000");
+    assert_eq!(recv_pkt(&mut cli), "S05");
+    send_raw(&mut cli, b"p20"); // Must have passed 0x400004 and stopped at EBREAK 0x400008!
+    let le_pc2 = 0x0040_0008u32.to_le_bytes();
+    assert_eq!(
+        recv_pkt(&mut cli),
+        format!(
+            "{:02x}{:02x}{:02x}{:02x}",
+            le_pc2[0], le_pc2[1], le_pc2[2], le_pc2[3]
+        )
+    );
+
+    send_raw(&mut cli, b"k");
+    drop(cli);
+    srv.join().unwrap().unwrap();
 }
