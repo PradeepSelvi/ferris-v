@@ -16,9 +16,12 @@ const P9_RLERROR: u8 = 7;
 const P9_TSTATFS: u8 = 8;
 const P9_TLOPEN: u8 = 12;
 const P9_TLCREATE: u8 = 14;
+const P9_TSYMLINK: u8 = 16;
+const P9_TREADLINK: u8 = 22;
 const P9_TGETATTR: u8 = 24;
 const P9_TSETATTR: u8 = 26;
 const P9_TREADDIR: u8 = 40;
+const P9_TLINK: u8 = 70;
 const P9_TMKDIR: u8 = 72;
 const P9_TRENAMEAT: u8 = 74;
 const P9_TUNLINKAT: u8 = 76;
@@ -229,9 +232,12 @@ fn handle_9p_request(
         P9_TSETATTR => handle_setattr(fids, &mut r),
         P9_TLOPEN => handle_lopen(fids, &mut r),
         P9_TLCREATE => handle_lcreate(root, fids, &mut r),
+        P9_TSYMLINK => handle_symlink(root, fids, &mut r),
+        P9_TREADLINK => handle_readlink(fids, &mut r),
         P9_TREAD => handle_read(fids, &mut r),
         P9_TWRITE => handle_write(fids, &mut r),
         P9_TREADDIR => handle_readdir(fids, &mut r),
+        P9_TLINK => handle_link(root, fids, &mut r),
         P9_TMKDIR => handle_mkdir(root, fids, &mut r),
         P9_TUNLINKAT => handle_unlinkat(fids, &mut r),
         P9_TRENAMEAT => handle_renameat(fids, &mut r),
@@ -351,7 +357,14 @@ fn handle_getattr(fids: &HashMap<u32, FidState>, r: &mut Reader<'_>) -> Result<(
     let meta = fs::symlink_metadata(path).map_err(io_to_errno)?;
     let qid = meta_qid(path, &meta);
     let is_dir = meta.is_dir();
-    let mode: u32 = if is_dir { 0o040_755 } else { 0o100_644 };
+    let is_link = meta.file_type().is_symlink();
+    let mode: u32 = if is_dir {
+        0o040_755
+    } else if is_link {
+        0o120_777
+    } else {
+        0o100_644
+    };
     let nlink: u64 = if is_dir { 2 } else { 1 };
     let size = if is_dir { 0 } else { meta.len() };
     let blocks = size.div_ceil(512);
@@ -561,6 +574,66 @@ fn handle_mkdir(
     Ok((P9_TMKDIR + 1, path_qid(&target)?.to_vec()))
 }
 
+fn handle_symlink(
+    root: &Path,
+    fids: &HashMap<u32, FidState>,
+    r: &mut Reader<'_>,
+) -> Result<(u8, Vec<u8>), u32> {
+    let dfid = r.u32().ok_or(EINVAL)?;
+    let name = r.str().ok_or(EINVAL)?;
+    let symtgt = r.str().ok_or(EINVAL)?;
+    let _gid = r.u32().ok_or(EINVAL)?;
+    let parent = &fids.get(&dfid).ok_or(EBADF)?.path;
+    let target = safe_join_component(root, parent, name)?;
+    if !is_valid_child_name(name) || symtgt.is_empty() || symtgt.contains('\0') {
+        return Err(EINVAL);
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(symtgt, &target).map_err(io_to_errno)?;
+    #[cfg(windows)]
+    {
+        let resolved = parent.join(symtgt);
+        let res = if resolved.is_dir() {
+            std::os::windows::fs::symlink_dir(symtgt, &target)
+        } else {
+            std::os::windows::fs::symlink_file(symtgt, &target)
+        };
+        res.map_err(io_to_errno)?;
+    }
+    Ok((P9_TSYMLINK + 1, path_qid(&target)?.to_vec()))
+}
+
+fn handle_readlink(
+    fids: &HashMap<u32, FidState>,
+    r: &mut Reader<'_>,
+) -> Result<(u8, Vec<u8>), u32> {
+    let fid = r.u32().ok_or(EINVAL)?;
+    let path = &fids.get(&fid).ok_or(EBADF)?.path;
+    let link_tgt = fs::read_link(path).map_err(io_to_errno)?;
+    let s = link_tgt.to_string_lossy();
+    let mut out = Vec::with_capacity(2 + s.len());
+    push_str(&mut out, &s);
+    Ok((P9_TREADLINK + 1, out))
+}
+
+fn handle_link(
+    root: &Path,
+    fids: &HashMap<u32, FidState>,
+    r: &mut Reader<'_>,
+) -> Result<(u8, Vec<u8>), u32> {
+    let dfid = r.u32().ok_or(EINVAL)?;
+    let fid = r.u32().ok_or(EINVAL)?;
+    let name = r.str().ok_or(EINVAL)?;
+    let parent = &fids.get(&dfid).ok_or(EBADF)?.path;
+    let src = &fids.get(&fid).ok_or(EBADF)?.path;
+    let dst = safe_join_component(root, parent, name)?;
+    if !is_valid_child_name(name) {
+        return Err(EINVAL);
+    }
+    fs::hard_link(src, &dst).map_err(io_to_errno)?;
+    Ok((P9_TLINK + 1, Vec::new()))
+}
+
 fn handle_unlinkat(
     fids: &HashMap<u32, FidState>,
     r: &mut Reader<'_>,
@@ -674,7 +747,13 @@ fn path_qid(path: &Path) -> Result<[u8; 13], u32> {
 }
 
 fn meta_qid(path: &Path, meta: &fs::Metadata) -> [u8; 13] {
-    let qtype = if meta.is_dir() { 0x80u8 } else { 0x00u8 };
+    let qtype = if meta.is_dir() {
+        0x80u8
+    } else if meta.file_type().is_symlink() {
+        0x02u8
+    } else {
+        0x00u8
+    };
     // FNV-1a 64-bit hash of path for stable inode-like QID path across platforms.
     let mut hash = 0xCBF2_9CE4_8422_2325u64;
     for &b in path.to_string_lossy().as_bytes() {

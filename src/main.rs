@@ -914,8 +914,10 @@ pub fn main() -> ExitCode {
                     .clint
                     .tick(elapsed_us.saturating_mul(ticks_per_us));
                 machine.bus.sync_irqs(true);
+                let before_i: u64 = machine.harts.iter().map(|h| h.instret).sum();
                 machine.run_round(1);
-                total_steps += smp as u64;
+                let after_i: u64 = machine.harts.iter().map(|h| h.instret).sum();
+                total_steps += after_i.saturating_sub(before_i).max(1);
                 continue;
             }
 
@@ -940,8 +942,10 @@ pub fn main() -> ExitCode {
                         break;
                     }
                     let quantum = (rem as usize).min(64);
+                    let before_i: u64 = machine.harts.iter().map(|h| h.instret).sum();
                     machine.run_round(quantum);
-                    total_steps += (quantum * smp) as u64;
+                    let after_i: u64 = machine.harts.iter().map(|h| h.instret).sum();
+                    total_steps += after_i.saturating_sub(before_i).max(1);
                     rounds += 1;
                 }
             }

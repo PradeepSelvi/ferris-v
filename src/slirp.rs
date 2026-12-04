@@ -1,8 +1,9 @@
 //! Pure-Rust zero-dependency user-space SLIRP IPv4/UDP/TCP/ICMP/ARP/DHCP stack + loopback.
 
 use std::collections::VecDeque;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 pub const GUEST_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
@@ -27,6 +28,10 @@ const TCP_ACK: u8 = 0x10;
 const MAX_UDP_SESSIONS: usize = 64;
 const MAX_TCP_SESSIONS: usize = 64;
 const TCP_MSS: usize = 1460;
+const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const TCP_RTX_INTERVAL: Duration = Duration::from_millis(250);
+const TCP_MAX_RETRIES: u8 = 4;
 
 /// Host-to-guest TCP port forward rule (`hostfwd=tcp:[addr:]host_port-[guest_addr:]guest_port`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,10 +60,17 @@ struct UdpSession {
     last_active: Instant,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TcpState {
-    SynSent,
-    Established,
+    Connecting {
+        rx: mpsc::Receiver<io::Result<TcpStream>>,
+        host_isn: u32,
+        started: Instant,
+    },
+    SynSent(Option<TcpStream>),
+    Established {
+        stream: TcpStream,
+        unacked_tx: VecDeque<(u32, Vec<u8>, Instant, u8)>,
+    },
 }
 
 struct TcpSession {
@@ -69,7 +81,7 @@ struct TcpSession {
     guest_seq: u32,
     host_seq: u32,
     state: TcpState,
-    stream: TcpStream,
+    ooo_buf: Vec<(u32, Vec<u8>)>,
     last_active: Instant,
 }
 
@@ -499,15 +511,24 @@ impl SlirpBackend {
                 self.tcp_sessions.swap_remove(pos);
                 return;
             }
-            if self.tcp_sessions[pos].state == TcpState::SynSent
-                && (flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK)
-            {
-                self.tcp_sessions[pos].guest_seq = seq.wrapping_add(1);
-                self.tcp_sessions[pos].host_seq = ack;
-                self.tcp_sessions[pos].state = TcpState::Established;
-                self.tcp_sessions[pos].last_active = Instant::now();
-                let gseq = self.tcp_sessions[pos].guest_seq;
-                let hseq = self.tcp_sessions[pos].host_seq;
+            let syn_ack_promoted = match &mut self.tcp_sessions[pos].state {
+                TcpState::SynSent(slot) if (flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK) => {
+                    slot.take()
+                }
+                TcpState::Connecting { .. } => return,
+                _ => None,
+            };
+            if let Some(stream) = syn_ack_promoted {
+                let s = &mut self.tcp_sessions[pos];
+                s.guest_seq = seq.wrapping_add(1);
+                s.host_seq = ack;
+                s.state = TcpState::Established {
+                    stream,
+                    unacked_tx: VecDeque::new(),
+                };
+                s.last_active = Instant::now();
+                let gseq = s.guest_seq;
+                let hseq = s.host_seq;
                 self.push_tcp_segment(
                     (dst_ip, dst_port),
                     (src_ip, src_port),
@@ -519,14 +540,56 @@ impl SlirpBackend {
                 return;
             }
 
+            if (flags & TCP_ACK) != 0 {
+                if let TcpState::Established { unacked_tx, .. } = &mut self.tcp_sessions[pos].state
+                {
+                    while let Some((seg_seq, seg_data, _, _)) = unacked_tx.front() {
+                        let end = seg_seq.wrapping_add(seg_data.len() as u32);
+                        if (ack.wrapping_sub(end) as i32) >= 0 {
+                            unacked_tx.pop_front();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+
             if !data.is_empty() {
                 let s = &mut self.tcp_sessions[pos];
                 let expected = s.guest_seq;
+                let TcpState::Established { stream, .. } = &mut s.state else {
+                    return;
+                };
                 if seq == expected {
-                    match s.stream.write_all(data) {
+                    match stream.write_all(data) {
                         Ok(()) => {
                             s.guest_seq = expected.wrapping_add(data.len() as u32);
                             s.last_active = Instant::now();
+                            // Flush any contiguous buffered out-of-order segments.
+                            loop {
+                                let cur = s.guest_seq;
+                                let Some(ooo_pos) =
+                                    s.ooo_buf.iter().position(|(sseq, _)| *sseq == cur)
+                                else {
+                                    break;
+                                };
+                                let (_, seg_data) = s.ooo_buf.swap_remove(ooo_pos);
+                                if stream.write_all(&seg_data).is_err() {
+                                    let gseq = s.guest_seq;
+                                    let hseq = s.host_seq;
+                                    self.tcp_sessions.swap_remove(pos);
+                                    self.push_tcp_segment(
+                                        (dst_ip, dst_port),
+                                        (src_ip, src_port),
+                                        hseq,
+                                        gseq,
+                                        TCP_RST | TCP_ACK,
+                                        &[],
+                                    );
+                                    return;
+                                }
+                                s.guest_seq = cur.wrapping_add(seg_data.len() as u32);
+                            }
                             let gseq = s.guest_seq;
                             let hseq = s.host_seq;
                             self.push_tcp_segment(
@@ -554,6 +617,13 @@ impl SlirpBackend {
                         }
                     }
                 } else {
+                    if (seq.wrapping_sub(expected) as i32) > 0
+                        && s.ooo_buf.len() < 16
+                        && data.len() <= 2048
+                        && !s.ooo_buf.iter().any(|(sseq, _)| *sseq == seq)
+                    {
+                        s.ooo_buf.push((seq, data.to_vec()));
+                    }
                     let gseq = s.guest_seq;
                     let hseq = s.host_seq;
                     self.push_tcp_segment(
@@ -620,20 +690,10 @@ impl SlirpBackend {
 
         let real_ip = self.real_target_ip(dst_ip, dst_port);
         let addr = SocketAddr::V4(SocketAddrV4::new(real_ip, dst_port));
-        let Ok(stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(25)) else {
-            self.push_tcp_segment(
-                (dst_ip, dst_port),
-                (src_ip, src_port),
-                0,
-                seq.wrapping_add(1),
-                TCP_RST | TCP_ACK,
-                &[],
-            );
-            return;
-        };
-        if stream.set_nonblocking(true).is_err() {
-            return;
-        }
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(TcpStream::connect_timeout(&addr, Duration::from_secs(2)));
+        });
 
         let host_seq = self.next_isn();
         let guest_seq = seq.wrapping_add(1);
@@ -643,19 +703,15 @@ impl SlirpBackend {
             remote_ip: dst_ip,
             remote_port: dst_port,
             guest_seq,
-            host_seq: host_seq.wrapping_add(1),
-            state: TcpState::Established,
-            stream,
+            host_seq,
+            state: TcpState::Connecting {
+                rx,
+                host_isn: host_seq,
+                started: Instant::now(),
+            },
+            ooo_buf: Vec::new(),
             last_active: Instant::now(),
         });
-        self.push_tcp_segment(
-            (dst_ip, dst_port),
-            (src_ip, src_port),
-            host_seq,
-            guest_seq,
-            TCP_SYN | TCP_ACK,
-            &[],
-        );
     }
 
     fn poll_hostfwd(&mut self) {
@@ -681,8 +737,8 @@ impl SlirpBackend {
                 remote_port: rport,
                 guest_seq: 0,
                 host_seq: isn.wrapping_add(1),
-                state: TcpState::SynSent,
-                stream,
+                state: TcpState::SynSent(Some(stream)),
+                ooo_buf: Vec::new(),
                 last_active: Instant::now(),
             });
             self.push_tcp_segment((GATEWAY_IP, rport), (gip, guest_port), isn, 0, TCP_SYN, &[]);
@@ -690,6 +746,8 @@ impl SlirpBackend {
     }
 
     fn poll_udp(&mut self) {
+        self.udp_sessions
+            .retain(|s| s.last_active.elapsed() < UDP_IDLE_TIMEOUT);
         let mut buf = [0u8; 2048];
         let mut incoming = Vec::new();
         for s in &mut self.udp_sessions {
@@ -715,58 +773,139 @@ impl SlirpBackend {
         let mut closed = Vec::new();
 
         for (idx, s) in self.tcp_sessions.iter_mut().enumerate() {
-            if s.state != TcpState::Established {
-                continue;
-            }
-            loop {
-                match s.stream.read(&mut buf) {
-                    Ok(0) => {
-                        let seq = s.host_seq;
-                        s.host_seq = seq.wrapping_add(1);
-                        to_send.push((
-                            s.remote_ip,
-                            s.remote_port,
-                            s.guest_ip,
-                            s.guest_port,
-                            seq,
-                            s.guest_seq,
-                            TCP_FIN | TCP_ACK,
-                            Vec::new(),
-                        ));
-                        closed.push(idx);
-                        break;
-                    }
-                    Ok(n) => {
-                        let seq = s.host_seq;
-                        s.host_seq = seq.wrapping_add(n as u32);
+            let mut promoted = None;
+            let mut reset_close = false;
+            match &mut s.state {
+                TcpState::Connecting {
+                    rx,
+                    host_isn,
+                    started,
+                } => match rx.try_recv() {
+                    Ok(Ok(stream)) if stream.set_nonblocking(true).is_ok() => {
+                        let isn = *host_isn;
+                        s.host_seq = isn.wrapping_add(1);
                         s.last_active = Instant::now();
                         to_send.push((
                             s.remote_ip,
                             s.remote_port,
                             s.guest_ip,
                             s.guest_port,
-                            seq,
+                            isn,
                             s.guest_seq,
-                            TCP_PSH | TCP_ACK,
-                            buf[..n].to_vec(),
-                        ));
-                    }
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                    Err(_) => {
-                        to_send.push((
-                            s.remote_ip,
-                            s.remote_port,
-                            s.guest_ip,
-                            s.guest_port,
-                            s.host_seq,
-                            s.guest_seq,
-                            TCP_RST | TCP_ACK,
+                            TCP_SYN | TCP_ACK,
                             Vec::new(),
                         ));
-                        closed.push(idx);
-                        break;
+                        promoted = Some(stream);
+                    }
+                    Ok(Ok(_)) | Ok(Err(_)) => {
+                        reset_close = true;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        reset_close = true;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        if started.elapsed() > TCP_CONNECT_TIMEOUT {
+                            reset_close = true;
+                        }
+                    }
+                },
+                TcpState::SynSent(_) => {
+                    if s.last_active.elapsed() > TCP_CONNECT_TIMEOUT {
+                        reset_close = true;
                     }
                 }
+                TcpState::Established { stream, unacked_tx } => {
+                    if let Some((seg_seq, payload, last_sent, retries)) = unacked_tx.front_mut() {
+                        if last_sent.elapsed() >= TCP_RTX_INTERVAL {
+                            if *retries >= TCP_MAX_RETRIES {
+                                reset_close = true;
+                            } else {
+                                *retries += 1;
+                                *last_sent = Instant::now();
+                                to_send.push((
+                                    s.remote_ip,
+                                    s.remote_port,
+                                    s.guest_ip,
+                                    s.guest_port,
+                                    *seg_seq,
+                                    s.guest_seq,
+                                    TCP_PSH | TCP_ACK,
+                                    payload.clone(),
+                                ));
+                            }
+                        }
+                    }
+                    if !reset_close {
+                        loop {
+                            match stream.read(&mut buf) {
+                                Ok(0) => {
+                                    let seq = s.host_seq;
+                                    s.host_seq = seq.wrapping_add(1);
+                                    to_send.push((
+                                        s.remote_ip,
+                                        s.remote_port,
+                                        s.guest_ip,
+                                        s.guest_port,
+                                        seq,
+                                        s.guest_seq,
+                                        TCP_FIN | TCP_ACK,
+                                        Vec::new(),
+                                    ));
+                                    closed.push(idx);
+                                    break;
+                                }
+                                Ok(n) => {
+                                    let seq = s.host_seq;
+                                    s.host_seq = seq.wrapping_add(n as u32);
+                                    s.last_active = Instant::now();
+                                    let data = buf[..n].to_vec();
+                                    if unacked_tx.len() < 32 {
+                                        unacked_tx.push_back((
+                                            seq,
+                                            data.clone(),
+                                            Instant::now(),
+                                            0,
+                                        ));
+                                    }
+                                    to_send.push((
+                                        s.remote_ip,
+                                        s.remote_port,
+                                        s.guest_ip,
+                                        s.guest_port,
+                                        seq,
+                                        s.guest_seq,
+                                        TCP_PSH | TCP_ACK,
+                                        data,
+                                    ));
+                                }
+                                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                                Err(_) => {
+                                    reset_close = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(stream) = promoted {
+                s.state = TcpState::Established {
+                    stream,
+                    unacked_tx: VecDeque::new(),
+                };
+            } else if reset_close {
+                to_send.push((
+                    s.remote_ip,
+                    s.remote_port,
+                    s.guest_ip,
+                    s.guest_port,
+                    s.host_seq,
+                    s.guest_seq,
+                    TCP_RST | TCP_ACK,
+                    Vec::new(),
+                ));
+                closed.push(idx);
             }
         }
 
