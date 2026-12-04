@@ -2,15 +2,21 @@
 
 use crate::clint::Clint;
 use crate::plic::Plic;
+use crate::rtc::GoldfishRtc;
 use crate::trap::Trap;
 use crate::uart::Uart8250;
 use crate::virtio::VirtioBlk;
+use crate::virtio_9p::Virtio9p;
+use crate::virtio_rng::VirtioRng;
 
 pub const RAM_BASE: u32 = 0x8000_0000;
 pub const RAM_SIZE: usize = 64 * 1024 * 1024;
 
 pub const SIFIVE_TEST_BASE: u32 = 0x0010_0000;
 pub const SIFIVE_TEST_END: u32 = 0x0010_0FFF;
+
+pub const RTC_BASE: u32 = 0x0010_1000;
+pub const RTC_END: u32 = 0x0010_1FFF;
 
 pub const VIRT_CLINT_BASE: u32 = 0x0200_0000;
 pub const VIRT_CLINT_END: u32 = 0x0200_FFFF;
@@ -23,6 +29,12 @@ pub const UART_END: u32 = 0x1000_00FF;
 
 pub const VIRTIO_BASE: u32 = 0x1000_1000;
 pub const VIRTIO_END: u32 = 0x1000_1FFF;
+
+pub const VIRTIO_RNG_BASE: u32 = 0x1000_2000;
+pub const VIRTIO_RNG_END: u32 = 0x1000_2FFF;
+
+pub const VIRTIO_9P_BASE: u32 = 0x1000_3000;
+pub const VIRTIO_9P_END: u32 = 0x1000_3FFF;
 
 pub const CLINT_BASE: u32 = 0x1100_0000;
 pub const CLINT_END: u32 = 0x1100_FFFF;
@@ -58,7 +70,10 @@ pub struct Bus {
     pub uart: Uart8250,
     pub clint: Clint,
     pub plic: Plic,
+    pub rtc: GoldfishRtc,
     pub virtio: VirtioBlk,
+    pub virtio_rng: VirtioRng,
+    pub virtio_9p: Virtio9p,
     pub machine: MachineKind,
     pub syscon_action: Option<SysconAction>,
     pub tohost_addr: Option<u32>,
@@ -87,7 +102,10 @@ impl Bus {
             uart,
             clint: Clint::new(),
             plic: Plic::new(),
+            rtc: GoldfishRtc::new(),
             virtio: VirtioBlk::empty(),
+            virtio_rng: VirtioRng::empty(),
+            virtio_9p: Virtio9p::empty(),
             machine: MachineKind::Mini,
             syscon_action: None,
             tohost_addr: None,
@@ -105,7 +123,10 @@ impl Bus {
             self.uart.poll_rx();
         }
         self.plic.set_source(1, self.virtio.irq_pending());
+        self.plic.set_source(2, self.virtio_rng.irq_pending());
+        self.plic.set_source(3, self.virtio_9p.irq_pending());
         self.plic.set_source(10, self.uart.irq_pending());
+        self.plic.set_source(11, self.rtc.irq_pending());
     }
 
     /// Invalidates all decoded instruction cache entries.
@@ -231,6 +252,7 @@ impl Bus {
             return Ok(0);
         }
         match addr {
+            RTC_BASE..=RTC_END => Ok(self.rtc.read8(addr - RTC_BASE)),
             PLIC_BASE..=PLIC_END => {
                 let off = addr - PLIC_BASE;
                 let word = self.plic.read32(off & !3);
@@ -242,6 +264,8 @@ impl Bus {
                 Ok(val)
             }
             VIRTIO_BASE..=VIRTIO_END => Ok(self.virtio.read8(addr - VIRTIO_BASE)),
+            VIRTIO_RNG_BASE..=VIRTIO_RNG_END => Ok(self.virtio_rng.read8(addr - VIRTIO_RNG_BASE)),
+            VIRTIO_9P_BASE..=VIRTIO_9P_END => Ok(self.virtio_9p.read8(addr - VIRTIO_9P_BASE)),
             _ => Err(Trap::LoadAccessFault(addr)),
         }
     }
@@ -268,6 +292,7 @@ impl Bus {
             return Ok(0);
         }
         match addr {
+            RTC_BASE..=RTC_END => Ok(self.rtc.read16(addr - RTC_BASE)),
             PLIC_BASE..=PLIC_END => {
                 let off = addr - PLIC_BASE;
                 let word = self.plic.read32(off & !3);
@@ -279,6 +304,8 @@ impl Bus {
                 Ok(val)
             }
             VIRTIO_BASE..=VIRTIO_END => Ok(self.virtio.read16(addr - VIRTIO_BASE)),
+            VIRTIO_RNG_BASE..=VIRTIO_RNG_END => Ok(self.virtio_rng.read16(addr - VIRTIO_RNG_BASE)),
+            VIRTIO_9P_BASE..=VIRTIO_9P_END => Ok(self.virtio_9p.read16(addr - VIRTIO_9P_BASE)),
             _ => Err(Trap::LoadAccessFault(addr)),
         }
     }
@@ -304,6 +331,7 @@ impl Bus {
             return Ok(0);
         }
         match addr {
+            RTC_BASE..=RTC_END => Ok(self.rtc.read32(addr - RTC_BASE)),
             PLIC_BASE..=PLIC_END => {
                 let val = self.plic.read32(addr - PLIC_BASE);
                 self.sync_irqs(false);
@@ -315,6 +343,8 @@ impl Bus {
                 Ok(val)
             }
             VIRTIO_BASE..=VIRTIO_END => Ok(self.virtio.read32(addr - VIRTIO_BASE)),
+            VIRTIO_RNG_BASE..=VIRTIO_RNG_END => Ok(self.virtio_rng.read32(addr - VIRTIO_RNG_BASE)),
+            VIRTIO_9P_BASE..=VIRTIO_9P_END => Ok(self.virtio_9p.read32(addr - VIRTIO_9P_BASE)),
             _ => Err(Trap::LoadAccessFault(addr)),
         }
     }
@@ -334,6 +364,11 @@ impl Bus {
             return Ok(());
         }
         match addr {
+            RTC_BASE..=RTC_END => {
+                self.rtc.write8(addr - RTC_BASE, val);
+                self.sync_irqs(false);
+                Ok(())
+            }
             PLIC_BASE..=PLIC_END => {
                 self.plic.write8(addr - PLIC_BASE, val);
                 self.sync_irqs(false);
@@ -345,11 +380,22 @@ impl Bus {
                 Ok(())
             }
             VIRTIO_BASE..=VIRTIO_END => {
-                if self.virtio.write8(addr - VIRTIO_BASE, val, &mut self.ram) {
-                    self.invalidate_icache_all();
-                    self.dma_touched = true;
-                }
-                self.sync_irqs(false);
+                let dma = self.virtio.write8(addr - VIRTIO_BASE, val, &mut self.ram);
+                self.finish_virtio_write(dma);
+                Ok(())
+            }
+            VIRTIO_RNG_BASE..=VIRTIO_RNG_END => {
+                let dma = self
+                    .virtio_rng
+                    .write8(addr - VIRTIO_RNG_BASE, val, &mut self.ram);
+                self.finish_virtio_write(dma);
+                Ok(())
+            }
+            VIRTIO_9P_BASE..=VIRTIO_9P_END => {
+                let dma = self
+                    .virtio_9p
+                    .write8(addr - VIRTIO_9P_BASE, val, &mut self.ram);
+                self.finish_virtio_write(dma);
                 Ok(())
             }
             _ => Err(Trap::StoreAccessFault(addr)),
@@ -379,6 +425,11 @@ impl Bus {
             return Ok(());
         }
         match addr {
+            RTC_BASE..=RTC_END => {
+                self.rtc.write16(addr - RTC_BASE, val);
+                self.sync_irqs(false);
+                Ok(())
+            }
             PLIC_BASE..=PLIC_END => {
                 self.plic.write16(addr - PLIC_BASE, val);
                 self.sync_irqs(false);
@@ -390,11 +441,22 @@ impl Bus {
                 Ok(())
             }
             VIRTIO_BASE..=VIRTIO_END => {
-                if self.virtio.write16(addr - VIRTIO_BASE, val, &mut self.ram) {
-                    self.invalidate_icache_all();
-                    self.dma_touched = true;
-                }
-                self.sync_irqs(false);
+                let dma = self.virtio.write16(addr - VIRTIO_BASE, val, &mut self.ram);
+                self.finish_virtio_write(dma);
+                Ok(())
+            }
+            VIRTIO_RNG_BASE..=VIRTIO_RNG_END => {
+                let dma = self
+                    .virtio_rng
+                    .write16(addr - VIRTIO_RNG_BASE, val, &mut self.ram);
+                self.finish_virtio_write(dma);
+                Ok(())
+            }
+            VIRTIO_9P_BASE..=VIRTIO_9P_END => {
+                let dma = self
+                    .virtio_9p
+                    .write16(addr - VIRTIO_9P_BASE, val, &mut self.ram);
+                self.finish_virtio_write(dma);
                 Ok(())
             }
             _ => Err(Trap::StoreAccessFault(addr)),
@@ -427,6 +489,11 @@ impl Bus {
             return Ok(());
         }
         match addr {
+            RTC_BASE..=RTC_END => {
+                self.rtc.write32(addr - RTC_BASE, val);
+                self.sync_irqs(false);
+                Ok(())
+            }
             PLIC_BASE..=PLIC_END => {
                 self.plic.write32(addr - PLIC_BASE, val);
                 self.sync_irqs(false);
@@ -438,16 +505,35 @@ impl Bus {
                 Ok(())
             }
             VIRTIO_BASE..=VIRTIO_END => {
-                let off = addr - VIRTIO_BASE;
-                if self.virtio.write32(off, val, &mut self.ram) {
-                    self.invalidate_icache_all();
-                    self.dma_touched = true;
-                }
-                self.sync_irqs(false);
+                let dma = self.virtio.write32(addr - VIRTIO_BASE, val, &mut self.ram);
+                self.finish_virtio_write(dma);
+                Ok(())
+            }
+            VIRTIO_RNG_BASE..=VIRTIO_RNG_END => {
+                let dma = self
+                    .virtio_rng
+                    .write32(addr - VIRTIO_RNG_BASE, val, &mut self.ram);
+                self.finish_virtio_write(dma);
+                Ok(())
+            }
+            VIRTIO_9P_BASE..=VIRTIO_9P_END => {
+                let dma = self
+                    .virtio_9p
+                    .write32(addr - VIRTIO_9P_BASE, val, &mut self.ram);
+                self.finish_virtio_write(dma);
                 Ok(())
             }
             _ => Err(Trap::StoreAccessFault(addr)),
         }
+    }
+
+    #[inline]
+    fn finish_virtio_write(&mut self, dma_wrote_ram: bool) {
+        if dma_wrote_ram {
+            self.invalidate_icache_all();
+            self.dma_touched = true;
+        }
+        self.sync_irqs(false);
     }
 
     fn handle_syscon(&mut self, offset: u32, val: u32) {

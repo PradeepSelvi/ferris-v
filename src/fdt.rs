@@ -1,8 +1,9 @@
 //! Zero-dependency Flattened Device Tree (DTB v17) generator for `mini` and `virt` boards.
 
 use crate::bus::{
-    MachineKind, CLINT_BASE, PLIC_BASE, RAM_BASE, SIFIVE_TEST_BASE, SYSCON_BASE, SYSCON_POWEROFF,
-    SYSCON_REBOOT, UART_BASE, VIRTIO_BASE, VIRT_CLINT_BASE,
+    MachineKind, CLINT_BASE, PLIC_BASE, RAM_BASE, RTC_BASE, SIFIVE_TEST_BASE, SYSCON_BASE,
+    SYSCON_POWEROFF, SYSCON_REBOOT, UART_BASE, VIRTIO_9P_BASE, VIRTIO_BASE, VIRTIO_RNG_BASE,
+    VIRT_CLINT_BASE,
 };
 
 const FDT_MAGIC: u32 = 0xD00D_FEED;
@@ -20,7 +21,11 @@ pub struct FdtConfig<'a> {
     pub machine: MachineKind,
     pub ram_size: u32,
     pub enable_c: bool,
+    pub enable_b: bool,
+    pub enable_zicond: bool,
     pub has_disk: bool,
+    pub has_rng: bool,
+    pub has_9p: bool,
     pub bootargs: Option<&'a str>,
     pub initrd: Option<(u32, u32)>,
 }
@@ -206,8 +211,27 @@ pub fn generate_dtb(cfg: &FdtConfig<'_>) -> Vec<u8> {
     b.prop_u32("reg", 0);
     b.prop_str("status", "okay");
     b.prop_str("compatible", "riscv");
-    let isa = if cfg.enable_c { "rv32imac" } else { "rv32ima" };
-    b.prop_str("riscv,isa", isa);
+    let mut isa = String::from(if cfg.enable_c { "rv32imac" } else { "rv32ima" });
+    isa.push_str("_zicsr_zifencei");
+    let mut exts = vec!["i", "m", "a"];
+    if cfg.enable_c {
+        exts.push("c");
+    }
+    exts.extend_from_slice(&["zicsr", "zifencei"]);
+    if is_virt {
+        isa.push_str("_sstc");
+        exts.push("sstc");
+    }
+    if cfg.enable_b {
+        isa.push_str("_zba_zbb_zbs");
+        exts.extend_from_slice(&["zba", "zbb", "zbs"]);
+    }
+    if cfg.enable_zicond {
+        isa.push_str("_zicond");
+        exts.push("zicond");
+    }
+    b.prop_str("riscv,isa", &isa);
+    b.prop_str_list("riscv,isa-extensions", &exts);
     b.prop_str(
         "mmu-type",
         if is_virt { "riscv,sv32" } else { "riscv,none" },
@@ -263,6 +287,33 @@ pub fn generate_dtb(cfg: &FdtConfig<'_>) -> Vec<u8> {
         b.prop_u32("interrupt-parent", PHANDLE_PLIC);
         b.prop_cells("reg", &[0, VIRTIO_BASE, 0, 0x1000]);
         b.prop_str("compatible", "virtio,mmio");
+        b.end_node();
+    }
+
+    if is_virt && cfg.has_rng {
+        b.begin_node(&format!("virtio_mmio@{VIRTIO_RNG_BASE:x}"));
+        b.prop_u32("interrupts", 2);
+        b.prop_u32("interrupt-parent", PHANDLE_PLIC);
+        b.prop_cells("reg", &[0, VIRTIO_RNG_BASE, 0, 0x1000]);
+        b.prop_str("compatible", "virtio,mmio");
+        b.end_node();
+    }
+
+    if is_virt && cfg.has_9p {
+        b.begin_node(&format!("virtio_mmio@{VIRTIO_9P_BASE:x}"));
+        b.prop_u32("interrupts", 3);
+        b.prop_u32("interrupt-parent", PHANDLE_PLIC);
+        b.prop_cells("reg", &[0, VIRTIO_9P_BASE, 0, 0x1000]);
+        b.prop_str("compatible", "virtio,mmio");
+        b.end_node();
+    }
+
+    if is_virt {
+        b.begin_node(&format!("rtc@{RTC_BASE:x}"));
+        b.prop_u32("interrupts", 11);
+        b.prop_u32("interrupt-parent", PHANDLE_PLIC);
+        b.prop_cells("reg", &[0, RTC_BASE, 0, 0x1000]);
+        b.prop_str("compatible", "google,goldfish-rtc");
         b.end_node();
     }
 

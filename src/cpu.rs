@@ -2,9 +2,10 @@
 
 use crate::bus::{Bus, SysconAction, ICACHE_MASK, ICACHE_SIZE, RAM_BASE};
 use crate::csr::{
-    addr as csr_addr, CsrFile, MIP_MEIP, MIP_MSIP, MIP_MTIP, MIP_SEIP, MIP_SSIP, MIP_STIP,
-    MISA_RV32IMA, MISA_RV32IMAC, MSTATUS_MIE, MSTATUS_MPIE, MSTATUS_MPP_MASK, MSTATUS_MPRV,
-    MSTATUS_SIE, MSTATUS_SPIE, MSTATUS_SPP, MSTATUS_TSR, MSTATUS_TVM, MSTATUS_TW,
+    addr as csr_addr, CsrFile, MCONTROL_EXEC, MCONTROL_LOAD, MCONTROL_STORE, MENVCFGH_STCE,
+    MIP_MEIP, MIP_MSIP, MIP_MTIP, MIP_SEIP, MIP_SSIP, MIP_STIP, MISA_RV32IMA, MISA_RV32IMAC,
+    MSTATUS_MIE, MSTATUS_MPIE, MSTATUS_MPP_MASK, MSTATUS_MPRV, MSTATUS_SIE, MSTATUS_SPIE,
+    MSTATUS_SPP, MSTATUS_TSR, MSTATUS_TVM, MSTATUS_TW,
 };
 use crate::decode;
 use crate::disasm;
@@ -119,6 +120,17 @@ pub enum DecodedOp {
         rs1: u8,
         rs2: u8,
     },
+    UnaryB {
+        kind: u8,
+        rd: u8,
+        rs1: u8,
+    },
+    ImmB {
+        kind: u8,
+        rd: u8,
+        rs1: u8,
+        shamt: u8,
+    },
     Fence,
     FenceI,
     SfenceVma {
@@ -167,6 +179,8 @@ pub struct Cpu {
     pub instret: u64,
     pub cache_enabled: bool,
     pub enable_c: bool,
+    pub enable_b: bool,
+    pub enable_zicond: bool,
     pub trace: bool,
     pub log_flags: u8,
     pub watchpoints: Vec<Watchpoint>,
@@ -198,6 +212,8 @@ impl Cpu {
             instret: 0,
             cache_enabled: true,
             enable_c: false,
+            enable_b: false,
+            enable_zicond: false,
             trace: false,
             log_flags: 0,
             watchpoints: Vec::new(),
@@ -222,6 +238,18 @@ impl Cpu {
         self.bus.invalidate_icache_all();
     }
 
+    /// Enables or disables the `Zba`/`Zbb`/`Zbs` bit-manipulation extensions.
+    pub fn set_enable_b(&mut self, enable: bool) {
+        self.enable_b = enable;
+        self.bus.invalidate_icache_all();
+    }
+
+    /// Enables or disables the `Zicond` conditional operations extension.
+    pub fn set_enable_zicond(&mut self, enable: bool) {
+        self.enable_zicond = enable;
+        self.bus.invalidate_icache_all();
+    }
+
     /// Reads general-purpose register `x[idx]`.
     #[inline(always)]
     pub fn reg(&self, idx: u32) -> u32 {
@@ -238,6 +266,9 @@ impl Cpu {
 
     #[inline(always)]
     fn check_pmp(&self, va: u32, pa: u32, size: u32, access: AccessType) -> Result<(), Trap> {
+        if !self.csr.pmp.is_active() {
+            return Ok(());
+        }
         let eff_priv = if access != AccessType::Fetch && (self.csr.mstatus & MSTATUS_MPRV) != 0 {
             ((self.csr.mstatus & MSTATUS_MPP_MASK) >> 11) as u8
         } else {
@@ -257,6 +288,11 @@ impl Cpu {
     /// Translates `va` to a physical address (if Sv32 active) and checks PMP.
     #[inline(always)]
     fn translate(&mut self, va: u32, access: AccessType, size: u32) -> Result<u32, Trap> {
+        let pmp = if self.csr.pmp.is_active() {
+            Some(&self.csr.pmp)
+        } else {
+            None
+        };
         let pa = if Mmu::is_active(access, self.priv_mode, self.csr.mstatus, self.csr.satp) {
             self.mmu.translate_checked(
                 va,
@@ -265,12 +301,14 @@ impl Cpu {
                 self.csr.mstatus,
                 self.csr.satp,
                 &mut self.bus.ram,
-                Some(&self.csr.pmp),
+                pmp,
             )?
         } else {
             va
         };
-        self.check_pmp(va, pa, size, access)?;
+        if pmp.is_some() {
+            self.check_pmp(va, pa, size, access)?;
+        }
         Ok(pa)
     }
 
@@ -343,6 +381,9 @@ impl Cpu {
         }
         if self.bus.clint.timer_pending() {
             hw_mip |= MIP_MTIP;
+        }
+        if (self.csr.menvcfgh & MENVCFGH_STCE) != 0 && self.bus.clint.mtime >= self.csr.stimecmp {
+            hw_mip |= MIP_STIP;
         }
         if self.bus.plic.meip() {
             hw_mip |= MIP_MEIP;
@@ -427,6 +468,8 @@ impl Cpu {
             || (self.csr.mie != 0
                 && (self.bus.clint.timer_pending()
                     || self.bus.clint.software_pending()
+                    || ((self.csr.menvcfgh & MENVCFGH_STCE) != 0
+                        && self.bus.clint.mtime >= self.csr.stimecmp)
                     || self.bus.plic.meip()
                     || self.bus.plic.seip()
                     || self.csr.sw_mip != 0));
@@ -444,6 +487,15 @@ impl Cpu {
 
         if (self.pc & !self.csr.ialign_mask) != 0 {
             self.take_trap(Trap::InstructionAddressMisaligned(self.pc), self.pc);
+            self.bus.clint.tick(1);
+            return;
+        }
+
+        if self
+            .csr
+            .match_trigger(self.priv_mode, MCONTROL_EXEC, self.pc, 2)
+        {
+            self.take_trap(Trap::Breakpoint(self.pc), self.pc);
             self.bus.clint.tick(1);
             return;
         }
@@ -825,6 +877,12 @@ impl Cpu {
                     _ => 4,
                 };
                 self.check_watchpoint(va, size, 0x2);
+                if self
+                    .csr
+                    .match_trigger(self.priv_mode, MCONTROL_LOAD, va, size)
+                {
+                    return Err(Trap::Breakpoint(va));
+                }
                 let val = match f3 {
                     0x0 => {
                         let pa = self.translate(va, AccessType::Load, 1)?;
@@ -855,6 +913,12 @@ impl Cpu {
                 let val = self.reg(rs2 as u32);
                 let size = 1u32 << (f3 & 0x3);
                 self.check_watchpoint(va, size, 0x1);
+                if self
+                    .csr
+                    .match_trigger(self.priv_mode, MCONTROL_STORE, va, size)
+                {
+                    return Err(Trap::Breakpoint(va));
+                }
                 match f3 {
                     0x0 => {
                         let pa = self.translate(va, AccessType::Store, 1)?;
@@ -946,6 +1010,96 @@ impl Cpu {
                         }
                     }
                     17 => a.checked_rem(b).unwrap_or(a),
+                    18..=34 => {
+                        if !self.enable_b {
+                            return Err(Trap::IllegalInstruction(raw_ir));
+                        }
+                        match kind {
+                            18 => a.wrapping_shl(1).wrapping_add(b),
+                            19 => a.wrapping_shl(2).wrapping_add(b),
+                            20 => a.wrapping_shl(3).wrapping_add(b),
+                            21 => a & !b,
+                            22 => a | !b,
+                            23 => !(a ^ b),
+                            24 => ((a as i32).min(b as i32)) as u32,
+                            25 => a.min(b),
+                            26 => ((a as i32).max(b as i32)) as u32,
+                            27 => a.max(b),
+                            28 => a.rotate_left(b & 0x1F),
+                            29 => a.rotate_right(b & 0x1F),
+                            30 => a & !(1u32 << (b & 0x1F)),
+                            31 => (a >> (b & 0x1F)) & 1,
+                            32 => a ^ (1u32 << (b & 0x1F)),
+                            33 => a | (1u32 << (b & 0x1F)),
+                            34 => a & 0xFFFF,
+                            _ => unreachable!(),
+                        }
+                    }
+                    35 | 36 => {
+                        if !self.enable_zicond {
+                            return Err(Trap::IllegalInstruction(raw_ir));
+                        }
+                        if kind == 35 {
+                            if b == 0 {
+                                0
+                            } else {
+                                a
+                            }
+                        } else if b != 0 {
+                            0
+                        } else {
+                            a
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                self.set_reg(rd as u32, val);
+                Ok(self.pc.wrapping_add(inst_len))
+            }
+            DecodedOp::UnaryB { kind, rd, rs1 } => {
+                if !self.enable_b {
+                    return Err(Trap::IllegalInstruction(raw_ir));
+                }
+                let a = self.reg(rs1 as u32);
+                let val = match kind {
+                    0 => a.leading_zeros(),
+                    1 => a.trailing_zeros(),
+                    2 => a.count_ones(),
+                    3 => (a as i8 as i32) as u32,
+                    4 => (a as i16 as i32) as u32,
+                    5 => {
+                        let bytes = a.to_le_bytes();
+                        let out = [
+                            if bytes[0] != 0 { 0xFF } else { 0 },
+                            if bytes[1] != 0 { 0xFF } else { 0 },
+                            if bytes[2] != 0 { 0xFF } else { 0 },
+                            if bytes[3] != 0 { 0xFF } else { 0 },
+                        ];
+                        u32::from_le_bytes(out)
+                    }
+                    6 => a.swap_bytes(),
+                    _ => unreachable!(),
+                };
+                self.set_reg(rd as u32, val);
+                Ok(self.pc.wrapping_add(inst_len))
+            }
+            DecodedOp::ImmB {
+                kind,
+                rd,
+                rs1,
+                shamt,
+            } => {
+                if !self.enable_b {
+                    return Err(Trap::IllegalInstruction(raw_ir));
+                }
+                let a = self.reg(rs1 as u32);
+                let s = shamt as u32;
+                let val = match kind {
+                    0 => a.rotate_right(s),
+                    1 => a & !(1u32 << s),
+                    2 => (a >> s) & 1,
+                    3 => a ^ (1u32 << s),
+                    4 => a | (1u32 << s),
                     _ => unreachable!(),
                 };
                 self.set_reg(rd as u32, val);
@@ -972,12 +1126,6 @@ impl Cpu {
                 } else {
                     Some((self.reg(rs2 as u32) & 0x1FF) as u16)
                 };
-                if (self.log_flags & LOG_MMU) != 0 {
-                    eprintln!(
-                        "[mmu] sfence.vma pc={:#010x} va={vaddr:#x?} asid={asid:?}",
-                        self.pc
-                    );
-                }
                 if (self.log_flags & LOG_MMU) != 0 {
                     eprintln!(
                         "[mmu] sfence.vma pc={:#010x} va={vaddr:#x?} asid={asid:?}",
@@ -1041,6 +1189,9 @@ impl Cpu {
                 return Err(Trap::LoadAddressMisaligned(va));
             }
             self.check_watchpoint(va, 4, 0x2);
+            if self.csr.match_trigger(self.priv_mode, MCONTROL_LOAD, va, 4) {
+                return Err(Trap::Breakpoint(va));
+            }
             let pa = self.translate(va, AccessType::Load, 4)?;
             let val = self.bus.read32(pa)?;
             self.reservation = Some(pa);
@@ -1056,6 +1207,14 @@ impl Cpu {
         }
 
         self.check_watchpoint(va, 4, if f5 == 0x03 { 0x1 } else { 0x3 });
+        let trig_kind = if f5 == 0x03 {
+            MCONTROL_STORE
+        } else {
+            MCONTROL_LOAD | MCONTROL_STORE
+        };
+        if self.csr.match_trigger(self.priv_mode, trig_kind, va, 4) {
+            return Err(Trap::Breakpoint(va));
+        }
         let pa = self.translate(va, AccessType::Store, 4)?;
 
         let store_fault = |trap: Trap| match trap {
@@ -1098,6 +1257,12 @@ impl Cpu {
 
     fn execute_csr(&mut self, ir: u32, f3: u8, rd: u32, rs1: u32, csr_id: u32) -> Result<(), Trap> {
         if ((csr_id >> 8) & 0x3) > (self.priv_mode as u32) {
+            return Err(Trap::IllegalInstruction(ir));
+        }
+        if (csr_id == csr_addr::STIMECMP || csr_id == csr_addr::STIMECMPH)
+            && self.priv_mode == PRIV_SUPERVISOR
+            && ((self.csr.menvcfgh & MENVCFGH_STCE) == 0 || (self.csr.mcounteren & (1 << 1)) == 0)
+        {
             return Err(Trap::IllegalInstruction(ir));
         }
         if csr_id == csr_addr::SATP
@@ -1162,12 +1327,6 @@ impl Cpu {
 
         if wrote && csr_id == csr_addr::SATP {
             let new_satp = self.csr.satp;
-            if (self.log_flags & LOG_MMU) != 0 {
-                eprintln!(
-                    "[mmu] satp pc={:#010x} {old:#010x} -> {new_satp:#010x}",
-                    self.pc
-                );
-            }
             if (self.log_flags & LOG_MMU) != 0 {
                 eprintln!(
                     "[mmu] satp pc={:#010x} {old:#010x} -> {new_satp:#010x}",
@@ -1277,6 +1436,7 @@ fn decode_op(ir: u32) -> DecodedOp {
         },
         0x13 => {
             let imm = decode::imm_i(ir);
+            let raw_imm12 = ir >> 20;
             match f3 {
                 0x0 => DecodedOp::Addi { rd, rs1, imm },
                 0x2 => DecodedOp::Slti { rd, rs1, imm },
@@ -1285,6 +1445,29 @@ fn decode_op(ir: u32) -> DecodedOp {
                 0x6 => DecodedOp::Ori { rd, rs1, imm },
                 0x7 => DecodedOp::Andi { rd, rs1, imm },
                 0x1 if f7 == 0x00 => DecodedOp::Slli {
+                    rd,
+                    rs1,
+                    shamt: rs2,
+                },
+                0x1 if raw_imm12 == 0x600 => DecodedOp::UnaryB { kind: 0, rd, rs1 },
+                0x1 if raw_imm12 == 0x601 => DecodedOp::UnaryB { kind: 1, rd, rs1 },
+                0x1 if raw_imm12 == 0x602 => DecodedOp::UnaryB { kind: 2, rd, rs1 },
+                0x1 if raw_imm12 == 0x604 => DecodedOp::UnaryB { kind: 3, rd, rs1 },
+                0x1 if raw_imm12 == 0x605 => DecodedOp::UnaryB { kind: 4, rd, rs1 },
+                0x1 if f7 == 0x14 => DecodedOp::ImmB {
+                    kind: 4,
+                    rd,
+                    rs1,
+                    shamt: rs2,
+                },
+                0x1 if f7 == 0x24 => DecodedOp::ImmB {
+                    kind: 1,
+                    rd,
+                    rs1,
+                    shamt: rs2,
+                },
+                0x1 if f7 == 0x34 => DecodedOp::ImmB {
+                    kind: 3,
                     rd,
                     rs1,
                     shamt: rs2,
@@ -1299,10 +1482,32 @@ fn decode_op(ir: u32) -> DecodedOp {
                     rs1,
                     shamt: rs2,
                 },
+                0x5 if f7 == 0x30 => DecodedOp::ImmB {
+                    kind: 0,
+                    rd,
+                    rs1,
+                    shamt: rs2,
+                },
+                0x5 if f7 == 0x24 => DecodedOp::ImmB {
+                    kind: 2,
+                    rd,
+                    rs1,
+                    shamt: rs2,
+                },
+                0x5 if raw_imm12 == 0x287 => DecodedOp::UnaryB { kind: 5, rd, rs1 },
+                0x5 if raw_imm12 == 0x698 => DecodedOp::UnaryB { kind: 6, rd, rs1 },
                 _ => DecodedOp::Illegal,
             }
         }
         0x33 => {
+            if f7 == 0x04 && f3 == 0x4 && rs2 == 0 {
+                return DecodedOp::Op {
+                    kind: 34,
+                    rd,
+                    rs1,
+                    rs2: 0,
+                };
+            }
             let kind = match (f7, f3) {
                 (0x00, 0x0) => 0,
                 (0x20, 0x0) => 1,
@@ -1322,6 +1527,24 @@ fn decode_op(ir: u32) -> DecodedOp {
                 (0x01, 0x5) => 15,
                 (0x01, 0x6) => 16,
                 (0x01, 0x7) => 17,
+                (0x10, 0x2) => 18,
+                (0x10, 0x4) => 19,
+                (0x10, 0x6) => 20,
+                (0x20, 0x7) => 21,
+                (0x20, 0x6) => 22,
+                (0x20, 0x4) => 23,
+                (0x05, 0x4) => 24,
+                (0x05, 0x5) => 25,
+                (0x05, 0x6) => 26,
+                (0x05, 0x7) => 27,
+                (0x30, 0x1) => 28,
+                (0x30, 0x5) => 29,
+                (0x24, 0x1) => 30,
+                (0x24, 0x5) => 31,
+                (0x34, 0x1) => 32,
+                (0x14, 0x1) => 33,
+                (0x07, 0x5) => 35,
+                (0x07, 0x7) => 36,
                 _ => return DecodedOp::Illegal,
             };
             DecodedOp::Op { kind, rd, rs1, rs2 }

@@ -52,6 +52,18 @@ pub const MIP_MEIP: u32 = 1 << 11;
 
 pub const MIP_SW_WRITABLE: u32 = MIP_SSIP | MIP_STIP | MIP_SEIP;
 
+pub const MENVCFGH_STCE: u32 = 1 << 31;
+
+/// Number of hardware debug triggers implemented (`Sdtrig`).
+pub const NUM_TRIGGERS: usize = 4;
+
+/// Initial `tdata1` value: `type = 2` (`mcontrol`), `dmode = 0`, disabled.
+pub const MCONTROL_RESET: u32 = 2 << 28;
+pub const MCONTROL_WRITABLE_MASK: u32 = 0x0010_005F;
+pub const MCONTROL_LOAD: u32 = 1 << 0;
+pub const MCONTROL_STORE: u32 = 1 << 1;
+pub const MCONTROL_EXEC: u32 = 1 << 2;
+
 /// Architectural `misa` for RV32IMA+S+U: MXL=1, A (0), I (8), M (12), S (18), U (20).
 pub const MISA_RV32IMA: u32 = 0x4014_1101;
 /// Architectural `misa` with `C` (bit 2) enabled: RV32IMAC+S+U.
@@ -68,6 +80,8 @@ pub mod addr {
     pub const SCAUSE: u32 = 0x142;
     pub const STVAL: u32 = 0x143;
     pub const SIP: u32 = 0x144;
+    pub const STIMECMP: u32 = 0x14D;
+    pub const STIMECMPH: u32 = 0x15D;
     pub const SATP: u32 = 0x180;
 
     // Machine CSRs
@@ -91,6 +105,12 @@ pub mod addr {
     pub const PMPCFG3: u32 = 0x3A3;
     pub const PMPADDR0: u32 = 0x3B0;
     pub const PMPADDR15: u32 = 0x3BF;
+
+    pub const TSELECT: u32 = 0x7A0;
+    pub const TDATA1: u32 = 0x7A1;
+    pub const TDATA2: u32 = 0x7A2;
+    pub const TDATA3: u32 = 0x7A3;
+    pub const TINFO: u32 = 0x7A4;
 
     pub const MCYCLE: u32 = 0xB00;
     pub const MINSTRET: u32 = 0xB02;
@@ -141,6 +161,15 @@ pub struct CsrFile {
     pub scause: u32,
     pub stval: u32,
     pub satp: u32,
+    pub menvcfg: u32,
+    pub menvcfgh: u32,
+    pub stimecmp: u64,
+
+    pub tselect: u32,
+    pub tdata1: [u32; NUM_TRIGGERS],
+    pub tdata2: [u32; NUM_TRIGGERS],
+    pub tdata3: [u32; NUM_TRIGGERS],
+    pub triggers_enabled: bool,
 
     pub pmp: Pmp,
     pub ialign_mask: u32,
@@ -178,9 +207,56 @@ impl CsrFile {
             scause: 0,
             stval: 0,
             satp: 0,
+            menvcfg: 0,
+            menvcfgh: 0,
+            stimecmp: u64::MAX,
+            tselect: 0,
+            tdata1: [MCONTROL_RESET; NUM_TRIGGERS],
+            tdata2: [0; NUM_TRIGGERS],
+            tdata3: [0; NUM_TRIGGERS],
+            triggers_enabled: false,
             pmp: Pmp::new(),
             ialign_mask: !0x3,
         }
+    }
+
+    /// Returns `true` if any active `Sdtrig` `mcontrol` trigger matches `priv_mode`, access
+    /// `kind_bit` (`MCONTROL_EXEC`/`LOAD`/`STORE`), and exact byte/region `addr..addr+size`.
+    #[inline(always)]
+    pub fn match_trigger(&self, priv_mode: u8, kind_bit: u32, addr: u32, size: u32) -> bool {
+        if !self.triggers_enabled {
+            return false;
+        }
+        self.match_trigger_slow(priv_mode, kind_bit, addr, size)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn match_trigger_slow(&self, priv_mode: u8, kind_bit: u32, addr: u32, size: u32) -> bool {
+        let priv_bit = match priv_mode {
+            3 => 1 << 6,
+            1 => 1 << 4,
+            _ => 1 << 3,
+        };
+        let end = (addr as u64).saturating_add(size.max(1) as u64);
+        for i in 0..NUM_TRIGGERS {
+            let t1 = self.tdata1[i];
+            if (t1 & priv_bit) != 0 && (t1 & kind_bit) != 0 {
+                let target = self.tdata2[i] as u64;
+                if target >= addr as u64 && target < end {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[inline]
+    pub fn update_triggers_enabled(&mut self) {
+        self.triggers_enabled = self
+            .tdata1
+            .iter()
+            .any(|&t| (t & 0x58) != 0 && (t & 0x07) != 0);
     }
 
     /// Reads a CSR by 12-bit address, returning `None` if unimplemented.
@@ -195,6 +271,8 @@ impl CsrFile {
             addr::SCAUSE => Some(self.scause),
             addr::STVAL => Some(self.stval),
             addr::SIP => Some(self.mip & self.mideleg),
+            addr::STIMECMP => Some(self.stimecmp as u32),
+            addr::STIMECMPH => Some((self.stimecmp >> 32) as u32),
             addr::SATP => Some(self.satp),
 
             addr::MSTATUS => Some(self.mstatus),
@@ -204,6 +282,8 @@ impl CsrFile {
             addr::MIE => Some(self.mie),
             addr::MTVEC => Some(self.mtvec),
             addr::MCOUNTEREN => Some(self.mcounteren),
+            addr::MENVCFG => Some(self.menvcfg),
+            addr::MENVCFGH => Some(self.menvcfgh),
             addr::MCOUNTINHIBIT => Some(self.mcountinhibit),
             addr::MSCRATCH => Some(self.mscratch),
             addr::MEPC => Some(self.mepc),
@@ -216,6 +296,15 @@ impl CsrFile {
             addr::PMPADDR0..=addr::PMPADDR15 => {
                 Some(self.pmp.read_addr((csr - addr::PMPADDR0) as usize))
             }
+            addr::TSELECT => Some(self.tselect),
+            addr::TDATA1 => Some(self.tdata1.get(self.tselect as usize).copied().unwrap_or(0)),
+            addr::TDATA2 => Some(self.tdata2.get(self.tselect as usize).copied().unwrap_or(0)),
+            addr::TDATA3 => Some(self.tdata3.get(self.tselect as usize).copied().unwrap_or(0)),
+            addr::TINFO => Some(if (self.tselect as usize) < NUM_TRIGGERS {
+                1 << 2 // mcontrol (type = 2)
+            } else {
+                1 << 0 // no trigger at this tselect index
+            }),
 
             addr::MCYCLE | addr::CYCLE => Some(instret as u32),
             addr::MCYCLEH | addr::CYCLEH => Some((instret >> 32) as u32),
@@ -229,9 +318,7 @@ impl CsrFile {
             | addr::MIMPID
             | addr::MHARTID
             | addr::MCONFIGPTR
-            | addr::MSTATUSH
-            | addr::MENVCFG
-            | addr::MENVCFGH => Some(0),
+            | addr::MSTATUSH => Some(0),
             _ => None,
         }
     }
@@ -263,7 +350,12 @@ impl CsrFile {
                 Ok(())
             }
             addr::MIP => {
-                let mask = MIP_SW_WRITABLE & write_mask;
+                let sw_bits = if (self.menvcfgh & MENVCFGH_STCE) != 0 {
+                    MIP_SSIP | MIP_SEIP
+                } else {
+                    MIP_SW_WRITABLE
+                };
+                let mask = sw_bits & write_mask;
                 self.sw_mip = (self.sw_mip & !mask) | (val & mask);
                 self.mip = self.hw_mip | self.sw_mip;
                 Ok(())
@@ -309,6 +401,14 @@ impl CsrFile {
                 self.stval = val;
                 Ok(())
             }
+            addr::STIMECMP => {
+                self.stimecmp = (self.stimecmp & 0xFFFF_FFFF_0000_0000) | (val as u64);
+                Ok(())
+            }
+            addr::STIMECMPH => {
+                self.stimecmp = (self.stimecmp & 0x0000_0000_FFFF_FFFF) | ((val as u64) << 32);
+                Ok(())
+            }
             addr::SATP => {
                 // Modes 0 (Bare) and 1 (Sv32) are valid; store full ASID + PPN + MODE.
                 self.satp = val;
@@ -346,7 +446,45 @@ impl CsrFile {
                 self.mcounteren = val;
                 Ok(())
             }
-            addr::MSTATUSH | addr::MENVCFG | addr::MENVCFGH => Ok(()),
+            addr::MSTATUSH => Ok(()),
+            addr::MENVCFG => {
+                self.menvcfg = val;
+                Ok(())
+            }
+            addr::MENVCFGH => {
+                self.menvcfgh = val & MENVCFGH_STCE;
+                Ok(())
+            }
+            addr::TSELECT => {
+                self.tselect = val.min(NUM_TRIGGERS as u32);
+                Ok(())
+            }
+            addr::TDATA1 => {
+                let idx = self.tselect as usize;
+                if idx < NUM_TRIGGERS {
+                    let t = (val >> 28) & 0xF;
+                    if t == 0 || t == 2 {
+                        self.tdata1[idx] = MCONTROL_RESET | (val & MCONTROL_WRITABLE_MASK);
+                        self.update_triggers_enabled();
+                    }
+                }
+                Ok(())
+            }
+            addr::TDATA2 => {
+                let idx = self.tselect as usize;
+                if idx < NUM_TRIGGERS {
+                    self.tdata2[idx] = val;
+                }
+                Ok(())
+            }
+            addr::TDATA3 => {
+                let idx = self.tselect as usize;
+                if idx < NUM_TRIGGERS {
+                    self.tdata3[idx] = val;
+                }
+                Ok(())
+            }
+            addr::TINFO => Ok(()),
             addr::MCOUNTINHIBIT => {
                 self.mcountinhibit = val & 0x5;
                 Ok(())

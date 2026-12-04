@@ -69,6 +69,32 @@ impl Plic {
         self.seip_cached
     }
 
+    pub fn snapshot_raw(&self) -> ([u32; 32], u32, u32, [u32; 2], [u32; 2]) {
+        (
+            self.priorities,
+            self.pending,
+            self.claimed,
+            self.enable,
+            self.threshold,
+        )
+    }
+
+    pub fn restore_raw(
+        &mut self,
+        priorities: [u32; 32],
+        pending: u32,
+        claimed: u32,
+        enable: [u32; 2],
+        threshold: [u32; 2],
+    ) {
+        self.priorities = priorities;
+        self.pending = pending;
+        self.claimed = claimed;
+        self.enable = enable;
+        self.threshold = threshold;
+        self.refresh_cache();
+    }
+
     fn best_irq(&self, ctx: usize) -> u32 {
         let candidates = self.pending & !self.claimed & self.enable[ctx];
         if candidates == 0 {
