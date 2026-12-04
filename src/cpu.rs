@@ -1,6 +1,6 @@
 //! RV32IMA/IMAC (M/S/U-mode) CPU core with Sv32 MMU, direct-mapped decode cache, Zicsr, and RV32A.
 
-use crate::bus::{Bus, SysconAction, ICACHE_MASK, ICACHE_SIZE, RAM_BASE};
+use crate::bus::{Bus, CachedInst, SysconAction, ICACHE_MASK, RAM_BASE};
 use crate::csr::{
     addr as csr_addr, CsrFile, MCONTROL_EXEC, MCONTROL_LOAD, MCONTROL_STORE, MENVCFGH_STCE,
     MIP_MEIP, MIP_MSIP, MIP_MTIP, MIP_SEIP, MIP_SSIP, MIP_STIP, MISA_BIT_C, MISA_BIT_D, MISA_BIT_F,
@@ -171,20 +171,13 @@ pub enum DecodedOp {
     Illegal,
 }
 
-#[derive(Clone, Copy)]
-struct CachedInst {
-    ir: u32,
-    len: u8,
-    op: DecodedOp,
-}
-
-/// RV32IMA/IMAC processor state supporting M, S, and U privilege modes + Sv32 MMU.
-pub struct Cpu {
+/// Per-hart RV32IMA/IMAFDC processor state supporting M, S, and U privilege modes + Sv32 MMU.
+pub struct Hart {
+    pub hart_id: usize,
     pub regs: [u32; 32],
     pub fprs: [u64; 32],
     pub pc: u32,
     pub csr: CsrFile,
-    pub bus: Bus,
     pub mmu: Mmu,
     pub priv_mode: u8,
     pub reservation: Option<u32>,
@@ -203,24 +196,25 @@ pub struct Cpu {
     pub watchpoints: Vec<Watchpoint>,
     pub hit_watchpoint: Option<(u8, u32)>,
     poll_tick: u8,
-    decode_cache: Vec<CachedInst>,
 }
 
-impl Default for Cpu {
+impl Default for Hart {
     fn default() -> Self {
-        Self::new(Bus::new())
+        Self::new(0)
     }
 }
 
-impl Cpu {
-    /// Creates a new CPU reset to `RAM_BASE` (`0x8000_0000`) in Machine mode.
-    pub fn new(bus: Bus) -> Self {
+impl Hart {
+    /// Creates a new hart reset to `RAM_BASE` (`0x8000_0000`) in Machine mode.
+    pub fn new(hart_id: usize) -> Self {
+        let mut csr = CsrFile::new();
+        csr.mhartid = hart_id as u32;
         Self {
+            hart_id,
             regs: [0; 32],
             fprs: [0; 32],
             pc: RAM_BASE,
-            csr: CsrFile::new(),
-            bus,
+            csr,
             mmu: Mmu::new(),
             priv_mode: PRIV_MACHINE,
             reservation: None,
@@ -239,14 +233,6 @@ impl Cpu {
             watchpoints: Vec::new(),
             hit_watchpoint: None,
             poll_tick: 255,
-            decode_cache: vec![
-                CachedInst {
-                    ir: 0,
-                    len: 4,
-                    op: DecodedOp::Illegal,
-                };
-                ICACHE_SIZE
-            ],
         }
     }
 
@@ -263,7 +249,6 @@ impl Cpu {
         }
         self.csr.misa = misa;
         self.csr.ialign_mask = if self.enable_c { !0x1 } else { !0x3 };
-        self.bus.invalidate_icache_all();
     }
 
     /// Enables or disables the RV32C (16-bit compressed instructions) extension.
@@ -293,13 +278,11 @@ impl Cpu {
     /// Enables or disables the `Zba`/`Zbb`/`Zbs` bit-manipulation extensions.
     pub fn set_enable_b(&mut self, enable: bool) {
         self.enable_b = enable;
-        self.bus.invalidate_icache_all();
     }
 
     /// Enables or disables the `Zicond` conditional operations extension.
     pub fn set_enable_zicond(&mut self, enable: bool) {
         self.enable_zicond = enable;
-        self.bus.invalidate_icache_all();
     }
 
     /// Reads general-purpose register `x[idx]`.
@@ -339,26 +322,33 @@ impl Cpu {
 
     /// Translates `va` to a physical address (if Sv32 active) and checks PMP.
     #[inline(always)]
-    fn translate(&mut self, va: u32, access: AccessType, size: u32) -> Result<u32, Trap> {
+    fn translate(
+        &mut self,
+        bus: &mut Bus,
+        va: u32,
+        access: AccessType,
+        size: u32,
+    ) -> Result<u32, Trap> {
         let pmp = if self.csr.pmp.is_active() {
             Some(&self.csr.pmp)
         } else {
             None
         };
-        let pa = if Mmu::is_active(access, self.priv_mode, self.csr.mstatus, self.csr.satp) {
-            self.mmu.translate_checked(
-                va,
-                access,
-                self.priv_mode,
-                self.csr.mstatus,
-                self.csr.satp,
-                &mut self.bus.ram,
-                pmp,
-            )?
-        } else {
-            va
-        };
-        if pmp.is_some() {
+        let (pa, pmp_page_ok) =
+            if Mmu::is_active(access, self.priv_mode, self.csr.mstatus, self.csr.satp) {
+                self.mmu.translate_checked_fast(
+                    va,
+                    access,
+                    self.priv_mode,
+                    self.csr.mstatus,
+                    self.csr.satp,
+                    &mut bus.ram,
+                    pmp,
+                )?
+            } else {
+                (va, false)
+            };
+        if pmp.is_some() && !(pmp_page_ok && (pa & 0xFFF) + size <= 4096) {
             self.check_pmp(va, pa, size, access)?;
         }
         Ok(pa)
@@ -426,21 +416,22 @@ impl Cpu {
 
     /// Refreshes `csr.hw_mip` and `csr.mip` from CLINT and PLIC interrupt lines.
     #[inline]
-    fn refresh_hw_mip(&mut self) {
+    pub fn refresh_hw_mip(&mut self, bus: &Bus) {
         let mut hw_mip = 0u32;
-        if self.bus.clint.software_pending() {
+        if bus.clint.software_pending_hart(self.hart_id) {
             hw_mip |= MIP_MSIP;
         }
-        if self.bus.clint.timer_pending() {
+        if bus.clint.timer_pending_hart(self.hart_id) {
             hw_mip |= MIP_MTIP;
         }
-        if (self.csr.menvcfgh & MENVCFGH_STCE) != 0 && self.bus.clint.mtime >= self.csr.stimecmp {
+        if (self.csr.menvcfgh & MENVCFGH_STCE) != 0 && bus.clint.mtime >= self.csr.stimecmp {
             hw_mip |= MIP_STIP;
         }
-        if self.bus.plic.meip() {
+        let (meip, seip) = bus.plic.hart_eip(self.hart_id);
+        if meip {
             hw_mip |= MIP_MEIP;
         }
-        if self.bus.plic.seip() {
+        if seip {
             hw_mip |= MIP_SEIP;
         }
         self.csr.hw_mip = hw_mip;
@@ -450,11 +441,11 @@ impl Cpu {
     /// Synchronizes CLINT and PLIC interrupt lines into `csr.mip` and returns the
     /// highest-priority pending, enabled, and globally deliverable interrupt.
     #[inline]
-    fn check_pending_interrupt(&mut self) -> Option<Trap> {
+    fn check_pending_interrupt(&mut self, bus: &mut Bus) -> Option<Trap> {
         if self.poll_tick == 0 {
-            self.bus.sync_irqs(true);
+            bus.sync_irqs(true);
         }
-        self.refresh_hw_mip();
+        self.refresh_hw_mip(bus);
 
         let active = self.csr.mip & self.csr.mie;
         if active == 0 {
@@ -507,39 +498,47 @@ impl Cpu {
         }
     }
 
-    /// Executes a single CPU cycle (interrupt check, translation, fetch/cache lookup, decode, execute).
+    /// Executes a single hart cycle against `bus` (optionally advancing `clint.mtime`).
     #[inline(always)]
-    pub fn step(&mut self) {
+    pub fn step_with(&mut self, bus: &mut Bus, tick_clint: bool) {
         if self.halted {
             return;
         }
+        bus.active_hart = self.hart_id;
 
         self.poll_tick = self.poll_tick.wrapping_add(1);
+        let (meip, seip) = bus.plic.hart_eip(self.hart_id);
         let maybe_irq = self.wfi
             || self.poll_tick == 0
             || (self.csr.mie != 0
-                && (self.bus.clint.timer_pending()
-                    || self.bus.clint.software_pending()
+                && (bus.clint.timer_pending_hart(self.hart_id)
+                    || bus.clint.software_pending_hart(self.hart_id)
                     || ((self.csr.menvcfgh & MENVCFGH_STCE) != 0
-                        && self.bus.clint.mtime >= self.csr.stimecmp)
-                    || self.bus.plic.meip()
-                    || self.bus.plic.seip()
+                        && bus.clint.mtime >= self.csr.stimecmp)
+                    || meip
+                    || seip
                     || self.csr.sw_mip != 0));
         if maybe_irq {
-            if let Some(irq) = self.check_pending_interrupt() {
+            if let Some(irq) = self.check_pending_interrupt(bus) {
                 self.take_trap(irq, self.pc);
+                bus.clear_hart_reservation(self.hart_id);
                 return;
             }
         }
 
         if self.wfi {
-            self.bus.clint.tick(1);
+            if tick_clint {
+                bus.clint.tick(1);
+            }
             return;
         }
 
         if (self.pc & !self.csr.ialign_mask) != 0 {
             self.take_trap(Trap::InstructionAddressMisaligned(self.pc), self.pc);
-            self.bus.clint.tick(1);
+            bus.clear_hart_reservation(self.hart_id);
+            if tick_clint {
+                bus.clint.tick(1);
+            }
             return;
         }
 
@@ -548,48 +547,60 @@ impl Cpu {
             .match_trigger(self.priv_mode, MCONTROL_EXEC, self.pc, 2)
         {
             self.take_trap(Trap::Breakpoint(self.pc), self.pc);
-            self.bus.clint.tick(1);
+            bus.clear_hart_reservation(self.hart_id);
+            if tick_clint {
+                bus.clint.tick(1);
+            }
             return;
         }
 
         let fetch_size = if self.enable_c { 2 } else { 4 };
-        let fetch_pa = match self.translate(self.pc, AccessType::Fetch, fetch_size) {
+        let fetch_pa = match self.translate(bus, self.pc, AccessType::Fetch, fetch_size) {
             Ok(pa) => pa,
             Err(trap) => {
                 self.take_trap(trap, self.pc);
-                self.bus.clint.tick(1);
+                bus.clear_hart_reservation(self.hart_id);
+                if tick_clint {
+                    bus.clint.tick(1);
+                }
                 return;
             }
         };
 
         let slot = ((fetch_pa >> 1) as usize) & ICACHE_MASK;
-        let (ir, inst_len, op) = if self.cache_enabled && self.bus.icache_tags[slot] == fetch_pa {
-            let entry = self.decode_cache[slot];
+        let (ir, inst_len, op) = if self.cache_enabled && bus.icache_tags[slot] == fetch_pa {
+            let entry = bus.decode_cache[slot];
             if self.enable_c && entry.len == 4 {
                 if let Err(trap) = self.check_pmp(self.pc, fetch_pa, 4, AccessType::Fetch) {
                     self.take_trap(trap, self.pc);
-                    self.bus.clint.tick(1);
+                    bus.clear_hart_reservation(self.hart_id);
+                    if tick_clint {
+                        bus.clint.tick(1);
+                    }
                     return;
                 }
             }
             (entry.ir, entry.len, entry.op)
         } else {
-            let (ir, inst_len, op) = match self.fetch_and_decode(self.pc, fetch_pa) {
+            let (ir, inst_len, op) = match self.fetch_and_decode(bus, self.pc, fetch_pa) {
                 Ok(decoded) => decoded,
                 Err(trap) => {
                     self.take_trap(trap, self.pc);
-                    self.bus.clint.tick(1);
+                    bus.clear_hart_reservation(self.hart_id);
+                    if tick_clint {
+                        bus.clint.tick(1);
+                    }
                     return;
                 }
             };
             if self.cache_enabled && !(self.enable_c && inst_len == 4 && (self.pc & 0xFFF) == 0xFFE)
             {
-                self.decode_cache[slot] = CachedInst {
+                bus.decode_cache[slot] = CachedInst {
                     ir,
                     len: inst_len,
                     op,
                 };
-                self.bus.icache_tags[slot] = fetch_pa;
+                bus.icache_tags[slot] = fetch_pa;
             }
             (ir, inst_len, op)
         };
@@ -598,37 +609,45 @@ impl Cpu {
             self.trace_inst(ir, inst_len);
         }
 
-        match self.execute_op(op, ir, inst_len as u32) {
+        match self.execute_op(bus, op, ir, inst_len as u32) {
             Ok(next_pc) => {
                 self.pc = next_pc;
             }
             Err(trap) => {
                 self.take_trap(trap, self.pc);
+                bus.clear_hart_reservation(self.hart_id);
             }
         }
 
-        if self.bus.dma_touched {
+        if bus.dma_touched {
             self.reservation = None;
-            self.bus.dma_touched = false;
+            bus.dma_touched = false;
         }
 
         if (self.csr.mcountinhibit & 0x4) == 0 {
             self.instret = self.instret.wrapping_add(1);
         }
-        self.bus.clint.tick(1);
+        if tick_clint {
+            bus.clint.tick(1);
+        }
 
-        if let Some(action) = self.bus.syscon_action {
+        if let Some(action) = bus.syscon_action {
             self.handle_syscon_action(action);
         }
     }
 
     #[inline]
-    fn fetch_and_decode(&mut self, va: u32, pa: u32) -> Result<(u32, u8, DecodedOp), Trap> {
+    fn fetch_and_decode(
+        &mut self,
+        bus: &mut Bus,
+        va: u32,
+        pa: u32,
+    ) -> Result<(u32, u8, DecodedOp), Trap> {
         if !self.enable_c {
-            let ir = self.bus.fetch32(pa)?;
+            let ir = bus.fetch32(pa)?;
             return Ok((ir, 4, decode_op(ir)));
         }
-        let lo = self.bus.fetch16(pa)?;
+        let lo = bus.fetch16(pa)?;
         if (lo & 0x3) != 0x3 {
             let op = match rvc::expand_fd(lo, self.enable_f, self.enable_d) {
                 Some(expanded) => decode_op(expanded),
@@ -639,26 +658,16 @@ impl Cpu {
             let hi_va = va.wrapping_add(2);
             // If the 32-bit instruction straddles a 4 KiB page boundary, translate the upper halfword.
             let hi_pa = if (va & 0xFFF) == 0xFFE {
-                self.translate(hi_va, AccessType::Fetch, 2)?
+                self.translate(bus, hi_va, AccessType::Fetch, 2)?
             } else {
                 let p = pa.wrapping_add(2);
                 self.check_pmp(hi_va, p, 2, AccessType::Fetch)?;
                 p
             };
-            let hi = self.bus.fetch16(hi_pa)?;
+            let hi = bus.fetch16(hi_pa)?;
             let ir = (lo as u32) | ((hi as u32) << 16);
             Ok((ir, 4, decode_op(ir)))
         }
-    }
-
-    /// Runs up to `max_steps` instructions (or until `halted` or `tohost` is written).
-    pub fn run_steps(&mut self, max_steps: u64) -> u64 {
-        let mut count = 0;
-        while count < max_steps && !self.halted && self.bus.tohost_value.is_none() {
-            self.step();
-            count += 1;
-        }
-        count
     }
 
     /// Transitions into M-mode or delegated S-mode trap handler for `trap` occurring at `current_pc`.
@@ -759,8 +768,8 @@ impl Cpu {
     }
 
     #[inline(always)]
-    fn read_mem16(&mut self, va: u32) -> Result<u16, Trap> {
-        if self.bus.strict_align && (va & 0x1 != 0) {
+    fn read_mem16(&mut self, bus: &mut Bus, va: u32) -> Result<u16, Trap> {
+        if bus.strict_align && (va & 0x1 != 0) {
             return Err(Trap::LoadAddressMisaligned(va));
         }
         if !Mmu::is_active(
@@ -770,23 +779,23 @@ impl Cpu {
             self.csr.satp,
         ) {
             self.check_pmp(va, va, 2, AccessType::Load)?;
-            return self.bus.read16(va);
+            return bus.read16(va);
         }
         if (va & 0xFFF) <= 0xFFE {
-            let pa = self.translate(va, AccessType::Load, 2)?;
-            return self.bus.read16(pa);
+            let pa = self.translate(bus, va, AccessType::Load, 2)?;
+            return bus.read16(pa);
         }
         // Unaligned halfword straddling two virtual pages
-        let pa0 = self.translate(va, AccessType::Load, 1)?;
-        let pa1 = self.translate(va.wrapping_add(1), AccessType::Load, 1)?;
-        let b0 = self.bus.read8(pa0)? as u16;
-        let b1 = self.bus.read8(pa1)? as u16;
+        let pa0 = self.translate(bus, va, AccessType::Load, 1)?;
+        let pa1 = self.translate(bus, va.wrapping_add(1), AccessType::Load, 1)?;
+        let b0 = bus.read8(pa0)? as u16;
+        let b1 = bus.read8(pa1)? as u16;
         Ok(b0 | (b1 << 8))
     }
 
     #[inline(always)]
-    fn read_mem32(&mut self, va: u32) -> Result<u32, Trap> {
-        if self.bus.strict_align && (va & 0x3 != 0) {
+    fn read_mem32(&mut self, bus: &mut Bus, va: u32) -> Result<u32, Trap> {
+        if bus.strict_align && (va & 0x3 != 0) {
             return Err(Trap::LoadAddressMisaligned(va));
         }
         if !Mmu::is_active(
@@ -796,23 +805,23 @@ impl Cpu {
             self.csr.satp,
         ) {
             self.check_pmp(va, va, 4, AccessType::Load)?;
-            return self.bus.read32(va);
+            return bus.read32(va);
         }
         if (va & 0xFFF) <= 0xFFC {
-            let pa = self.translate(va, AccessType::Load, 4)?;
-            return self.bus.read32(pa);
+            let pa = self.translate(bus, va, AccessType::Load, 4)?;
+            return bus.read32(pa);
         }
         let mut bytes = [0u8; 4];
         for (i, slot) in bytes.iter_mut().enumerate() {
-            let pa = self.translate(va.wrapping_add(i as u32), AccessType::Load, 1)?;
-            *slot = self.bus.read8(pa)?;
+            let pa = self.translate(bus, va.wrapping_add(i as u32), AccessType::Load, 1)?;
+            *slot = bus.read8(pa)?;
         }
         Ok(u32::from_le_bytes(bytes))
     }
 
     #[inline(always)]
-    fn write_mem16(&mut self, va: u32, val: u16) -> Result<(), Trap> {
-        if self.bus.strict_align && (va & 0x1 != 0) {
+    fn write_mem16(&mut self, bus: &mut Bus, va: u32, val: u16) -> Result<(), Trap> {
+        if bus.strict_align && (va & 0x1 != 0) {
             return Err(Trap::StoreAddressMisaligned(va));
         }
         if !Mmu::is_active(
@@ -822,22 +831,22 @@ impl Cpu {
             self.csr.satp,
         ) {
             self.check_pmp(va, va, 2, AccessType::Store)?;
-            return self.bus.write16(va, val);
+            return bus.write16(va, val);
         }
         if (va & 0xFFF) <= 0xFFE {
-            let pa = self.translate(va, AccessType::Store, 2)?;
-            return self.bus.write16(pa, val);
+            let pa = self.translate(bus, va, AccessType::Store, 2)?;
+            return bus.write16(pa, val);
         }
         let bytes = val.to_le_bytes();
-        let pa0 = self.translate(va, AccessType::Store, 1)?;
-        let pa1 = self.translate(va.wrapping_add(1), AccessType::Store, 1)?;
-        self.bus.write8(pa0, bytes[0])?;
-        self.bus.write8(pa1, bytes[1])
+        let pa0 = self.translate(bus, va, AccessType::Store, 1)?;
+        let pa1 = self.translate(bus, va.wrapping_add(1), AccessType::Store, 1)?;
+        bus.write8(pa0, bytes[0])?;
+        bus.write8(pa1, bytes[1])
     }
 
     #[inline(always)]
-    fn write_mem32(&mut self, va: u32, val: u32) -> Result<(), Trap> {
-        if self.bus.strict_align && (va & 0x3 != 0) {
+    fn write_mem32(&mut self, bus: &mut Bus, va: u32, val: u32) -> Result<(), Trap> {
+        if bus.strict_align && (va & 0x3 != 0) {
             return Err(Trap::StoreAddressMisaligned(va));
         }
         if !Mmu::is_active(
@@ -847,39 +856,45 @@ impl Cpu {
             self.csr.satp,
         ) {
             self.check_pmp(va, va, 4, AccessType::Store)?;
-            return self.bus.write32(va, val);
+            return bus.write32(va, val);
         }
         if (va & 0xFFF) <= 0xFFC {
-            let pa = self.translate(va, AccessType::Store, 4)?;
-            return self.bus.write32(pa, val);
+            let pa = self.translate(bus, va, AccessType::Store, 4)?;
+            return bus.write32(pa, val);
         }
         let bytes = val.to_le_bytes();
         for (i, &b) in bytes.iter().enumerate() {
-            let pa = self.translate(va.wrapping_add(i as u32), AccessType::Store, 1)?;
-            self.bus.write8(pa, b)?;
+            let pa = self.translate(bus, va.wrapping_add(i as u32), AccessType::Store, 1)?;
+            bus.write8(pa, b)?;
         }
         Ok(())
     }
 
-    fn read_mem64(&mut self, va: u32) -> Result<u64, Trap> {
-        if self.bus.strict_align && (va & 0x7 != 0) {
+    fn read_mem64(&mut self, bus: &mut Bus, va: u32) -> Result<u64, Trap> {
+        if bus.strict_align && (va & 0x7 != 0) {
             return Err(Trap::LoadAddressMisaligned(va));
         }
-        let lo = self.read_mem32(va)? as u64;
-        let hi = self.read_mem32(va.wrapping_add(4))? as u64;
+        let lo = self.read_mem32(bus, va)? as u64;
+        let hi = self.read_mem32(bus, va.wrapping_add(4))? as u64;
         Ok(lo | (hi << 32))
     }
 
-    fn write_mem64(&mut self, va: u32, val: u64) -> Result<(), Trap> {
-        if self.bus.strict_align && (va & 0x7 != 0) {
+    fn write_mem64(&mut self, bus: &mut Bus, va: u32, val: u64) -> Result<(), Trap> {
+        if bus.strict_align && (va & 0x7 != 0) {
             return Err(Trap::StoreAddressMisaligned(va));
         }
-        self.write_mem32(va, val as u32)?;
-        self.write_mem32(va.wrapping_add(4), (val >> 32) as u32)
+        self.write_mem32(bus, va, val as u32)?;
+        self.write_mem32(bus, va.wrapping_add(4), (val >> 32) as u32)
     }
 
     #[inline(always)]
-    fn execute_op(&mut self, op: DecodedOp, raw_ir: u32, inst_len: u32) -> Result<u32, Trap> {
+    fn execute_op(
+        &mut self,
+        bus: &mut Bus,
+        op: DecodedOp,
+        raw_ir: u32,
+        inst_len: u32,
+    ) -> Result<u32, Trap> {
         let align_err_mask = if self.enable_c { 0x1 } else { 0x3 };
         match op {
             DecodedOp::Lui { rd, imm } => {
@@ -954,16 +969,16 @@ impl Cpu {
                 }
                 let val = match f3 {
                     0x0 => {
-                        let pa = self.translate(va, AccessType::Load, 1)?;
-                        self.bus.read8(pa)? as i8 as i32 as u32
+                        let pa = self.translate(bus, va, AccessType::Load, 1)?;
+                        bus.read8(pa)? as i8 as i32 as u32
                     }
-                    0x1 => self.read_mem16(va)? as i16 as i32 as u32,
-                    0x2 => self.read_mem32(va)?,
+                    0x1 => self.read_mem16(bus, va)? as i16 as i32 as u32,
+                    0x2 => self.read_mem32(bus, va)?,
                     0x4 => {
-                        let pa = self.translate(va, AccessType::Load, 1)?;
-                        self.bus.read8(pa)? as u32
+                        let pa = self.translate(bus, va, AccessType::Load, 1)?;
+                        bus.read8(pa)? as u32
                     }
-                    0x5 => self.read_mem16(va)? as u32,
+                    0x5 => self.read_mem16(bus, va)? as u32,
                     _ => unreachable!(),
                 };
                 if (self.log_flags & LOG_MMIO) != 0 && va < RAM_BASE {
@@ -990,11 +1005,11 @@ impl Cpu {
                 }
                 match f3 {
                     0x0 => {
-                        let pa = self.translate(va, AccessType::Store, 1)?;
-                        self.bus.write8(pa, val as u8)?;
+                        let pa = self.translate(bus, va, AccessType::Store, 1)?;
+                        bus.write8(pa, val as u8)?;
                     }
-                    0x1 => self.write_mem16(va, val as u16)?,
-                    0x2 => self.write_mem32(va, val)?,
+                    0x1 => self.write_mem16(bus, va, val as u16)?,
+                    0x2 => self.write_mem32(bus, va, val)?,
                     _ => unreachable!(),
                 }
                 if (self.log_flags & LOG_MMIO) != 0 && va < RAM_BASE {
@@ -1176,7 +1191,7 @@ impl Cpu {
             }
             DecodedOp::Fence => Ok(self.pc.wrapping_add(inst_len)),
             DecodedOp::FenceI => {
-                self.bus.invalidate_icache_all();
+                bus.invalidate_icache_all();
                 Ok(self.pc.wrapping_add(inst_len))
             }
             DecodedOp::SfenceVma { rs1, rs2 } => {
@@ -1205,7 +1220,7 @@ impl Cpu {
                 Ok(self.pc.wrapping_add(inst_len))
             }
             DecodedOp::Amo { f5, rd, rs1, rs2 } => {
-                self.execute_amo(raw_ir, f5, rd as u32, rs1 as u32, rs2 as u32)?;
+                self.execute_amo(bus, raw_ir, f5, rd as u32, rs1 as u32, rs2 as u32)?;
                 Ok(self.pc.wrapping_add(inst_len))
             }
             DecodedOp::Ecall => match self.priv_mode {
@@ -1240,7 +1255,7 @@ impl Cpu {
                 Ok(self.pc.wrapping_add(inst_len))
             }
             DecodedOp::Csr { op, rd, rs1, csr } => {
-                self.execute_csr(raw_ir, op, rd as u32, rs1 as u32, csr as u32)?;
+                self.execute_csr(bus, raw_ir, op, rd as u32, rs1 as u32, csr as u32)?;
                 Ok(self.pc.wrapping_add(inst_len))
             }
             DecodedOp::LoadFp {
@@ -1259,7 +1274,7 @@ impl Cpu {
                         if self.csr.match_trigger(self.priv_mode, MCONTROL_LOAD, va, 4) {
                             return Err(Trap::Breakpoint(va));
                         }
-                        let val = self.read_mem32(va)?;
+                        let val = self.read_mem32(bus, va)?;
                         self.fprs[rd as usize] = fpu::box_f32(val);
                     }
                     0x3 if self.enable_d => {
@@ -1267,7 +1282,7 @@ impl Cpu {
                         if self.csr.match_trigger(self.priv_mode, MCONTROL_LOAD, va, 8) {
                             return Err(Trap::Breakpoint(va));
                         }
-                        let val = self.read_mem64(va)?;
+                        let val = self.read_mem64(bus, va)?;
                         self.fprs[rd as usize] = val;
                     }
                     _ => return Err(Trap::IllegalInstruction(raw_ir)),
@@ -1295,7 +1310,7 @@ impl Cpu {
                         {
                             return Err(Trap::Breakpoint(va));
                         }
-                        self.write_mem32(va, val as u32)?;
+                        self.write_mem32(bus, va, val as u32)?;
                     }
                     0x3 if self.enable_d => {
                         self.check_watchpoint(va, 8, 0x1);
@@ -1305,7 +1320,7 @@ impl Cpu {
                         {
                             return Err(Trap::Breakpoint(va));
                         }
-                        self.write_mem64(va, val)?;
+                        self.write_mem64(bus, va, val)?;
                     }
                     _ => return Err(Trap::IllegalInstruction(raw_ir)),
                 }
@@ -1319,7 +1334,15 @@ impl Cpu {
         }
     }
 
-    fn execute_amo(&mut self, ir: u32, f5: u8, rd: u32, rs1: u32, rs2: u32) -> Result<(), Trap> {
+    fn execute_amo(
+        &mut self,
+        bus: &mut Bus,
+        ir: u32,
+        f5: u8,
+        rd: u32,
+        rs1: u32,
+        rs2: u32,
+    ) -> Result<(), Trap> {
         let va = self.reg(rs1);
 
         if f5 == 0x02 {
@@ -1333,9 +1356,10 @@ impl Cpu {
             if self.csr.match_trigger(self.priv_mode, MCONTROL_LOAD, va, 4) {
                 return Err(Trap::Breakpoint(va));
             }
-            let pa = self.translate(va, AccessType::Load, 4)?;
-            let val = self.bus.read32(pa)?;
+            let pa = self.translate(bus, va, AccessType::Load, 4)?;
+            let val = bus.read32(pa)?;
             self.reservation = Some(pa);
+            bus.set_hart_reservation(self.hart_id, pa);
             self.set_reg(rd, val);
             return Ok(());
         }
@@ -1343,6 +1367,7 @@ impl Cpu {
         if va & 0x3 != 0 {
             if f5 == 0x03 {
                 self.reservation = None;
+                bus.clear_hart_reservation(self.hart_id);
             }
             return Err(Trap::StoreAddressMisaligned(va));
         }
@@ -1356,7 +1381,7 @@ impl Cpu {
         if self.csr.match_trigger(self.priv_mode, trig_kind, va, 4) {
             return Err(Trap::Breakpoint(va));
         }
-        let pa = self.translate(va, AccessType::Store, 4)?;
+        let pa = self.translate(bus, va, AccessType::Store, 4)?;
 
         let store_fault = |trap: Trap| match trap {
             Trap::LoadAddressMisaligned(a) => Trap::StoreAddressMisaligned(a),
@@ -1366,10 +1391,12 @@ impl Cpu {
         };
 
         if f5 == 0x03 {
-            let reserved = self.reservation.take() == Some(pa);
+            let reserved = self.reservation.take() == Some(pa)
+                && bus.smp_reservations[self.hart_id] == Some(pa);
+            bus.clear_hart_reservation(self.hart_id);
             if reserved {
                 let val2 = self.reg(rs2);
-                self.bus.write32(pa, val2)?;
+                bus.write32(pa, val2)?;
                 self.set_reg(rd, 0);
             } else {
                 self.set_reg(rd, 1);
@@ -1378,7 +1405,7 @@ impl Cpu {
         }
 
         let val2 = self.reg(rs2);
-        let old = self.bus.read32(pa).map_err(store_fault)?;
+        let old = bus.read32(pa).map_err(store_fault)?;
         let new = match f5 {
             0x01 => val2,
             0x00 => old.wrapping_add(val2),
@@ -1391,7 +1418,7 @@ impl Cpu {
             0x1C => old.max(val2),
             _ => return Err(Trap::IllegalInstruction(ir)),
         };
-        self.bus.write32(pa, new)?;
+        bus.write32(pa, new)?;
         self.set_reg(rd, old);
         Ok(())
     }
@@ -1649,7 +1676,15 @@ impl Cpu {
         Err(Trap::IllegalInstruction(ir))
     }
 
-    fn execute_csr(&mut self, ir: u32, f3: u8, rd: u32, rs1: u32, csr_id: u32) -> Result<(), Trap> {
+    fn execute_csr(
+        &mut self,
+        bus: &Bus,
+        ir: u32,
+        f3: u8,
+        rd: u32,
+        rs1: u32,
+        csr_id: u32,
+    ) -> Result<(), Trap> {
         if ((csr_id >> 8) & 0x3) > (self.priv_mode as u32) {
             return Err(Trap::IllegalInstruction(ir));
         }
@@ -1684,12 +1719,12 @@ impl Cpu {
         let op = f3 & 0x3;
 
         if csr_id == csr_addr::MIP || csr_id == csr_addr::SIP {
-            self.refresh_hw_mip();
+            self.refresh_hw_mip(bus);
         }
 
         let old = self
             .csr
-            .read(csr_id, self.bus.clint.mtime, self.instret)
+            .read(csr_id, bus.clint.mtime, self.instret)
             .ok_or(Trap::IllegalInstruction(ir))?;
 
         let src = if is_imm { rs1 } else { self.reg(rs1) };
@@ -1748,6 +1783,215 @@ impl Cpu {
         }
 
         Ok(())
+    }
+}
+
+/// Single-hart wrapper owning one `Hart` and a `Bus`, preserving full backward compatibility.
+pub struct Cpu {
+    pub hart: Hart,
+    pub bus: Bus,
+}
+
+impl Default for Cpu {
+    fn default() -> Self {
+        Self::new(Bus::new())
+    }
+}
+
+impl core::ops::Deref for Cpu {
+    type Target = Hart;
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.hart
+    }
+}
+
+impl core::ops::DerefMut for Cpu {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.hart
+    }
+}
+
+impl Cpu {
+    /// Creates a new single-hart CPU reset to `RAM_BASE` (`0x8000_0000`) in Machine mode.
+    pub fn new(bus: Bus) -> Self {
+        Self {
+            hart: Hart::new(0),
+            bus,
+        }
+    }
+
+    /// Enables or disables the RV32C (16-bit compressed instructions) extension.
+    pub fn set_enable_c(&mut self, enable: bool) {
+        self.hart.set_enable_c(enable);
+        self.bus.invalidate_icache_all();
+    }
+
+    /// Enables or disables the RV32F (single-precision floating-point) extension.
+    pub fn set_enable_f(&mut self, enable: bool) {
+        self.hart.set_enable_f(enable);
+        self.bus.invalidate_icache_all();
+    }
+
+    /// Enables or disables the RV32D (double-precision floating-point, implies RV32F) extension.
+    pub fn set_enable_d(&mut self, enable: bool) {
+        self.hart.set_enable_d(enable);
+        self.bus.invalidate_icache_all();
+    }
+
+    /// Enables or disables the `Zba`/`Zbb`/`Zbs` bit-manipulation extensions.
+    pub fn set_enable_b(&mut self, enable: bool) {
+        self.hart.set_enable_b(enable);
+        self.bus.invalidate_icache_all();
+    }
+
+    /// Enables or disables the `Zicond` conditional operations extension.
+    pub fn set_enable_zicond(&mut self, enable: bool) {
+        self.hart.set_enable_zicond(enable);
+        self.bus.invalidate_icache_all();
+    }
+
+    /// Executes a single CPU cycle (interrupt check, translation, fetch/cache lookup, decode, execute).
+    #[inline(always)]
+    pub fn step(&mut self) {
+        self.hart.step_with(&mut self.bus, true);
+    }
+
+    /// Runs up to `max_steps` instructions (or until `halted` or `tohost` is written).
+    pub fn run_steps(&mut self, max_steps: u64) -> u64 {
+        let mut count = 0;
+        while count < max_steps && !self.hart.halted && self.bus.tohost_value.is_none() {
+            self.step();
+            count += 1;
+        }
+        count
+    }
+}
+
+/// Multi-hart RV32IMA/IMAFDC machine coordinating `1..=8` harts over a shared coherent `Bus`.
+pub struct Machine {
+    pub harts: Vec<Hart>,
+    pub bus: Bus,
+}
+
+impl Machine {
+    /// Creates an SMP machine with `smp_cpus` (`1..=8`) harts sharing `bus`.
+    pub fn new(bus: Bus, smp_cpus: usize) -> Self {
+        let n = smp_cpus.clamp(1, crate::clint::MAX_HARTS);
+        let mut harts = Vec::with_capacity(n);
+        for hart_id in 0..n {
+            harts.push(Hart::new(hart_id));
+        }
+        Self { harts, bus }
+    }
+
+    /// Enables or disables RV32C across all harts.
+    pub fn set_enable_c(&mut self, enable: bool) {
+        for hart in &mut self.harts {
+            hart.set_enable_c(enable);
+        }
+        self.bus.invalidate_icache_all();
+    }
+
+    /// Enables or disables RV32F across all harts.
+    pub fn set_enable_f(&mut self, enable: bool) {
+        for hart in &mut self.harts {
+            hart.set_enable_f(enable);
+        }
+        self.bus.invalidate_icache_all();
+    }
+
+    /// Enables or disables RV32D across all harts.
+    pub fn set_enable_d(&mut self, enable: bool) {
+        for hart in &mut self.harts {
+            hart.set_enable_d(enable);
+        }
+        self.bus.invalidate_icache_all();
+    }
+
+    /// Enables or disables `Zba`/`Zbb`/`Zbs` across all harts.
+    pub fn set_enable_b(&mut self, enable: bool) {
+        for hart in &mut self.harts {
+            hart.set_enable_b(enable);
+        }
+        self.bus.invalidate_icache_all();
+    }
+
+    /// Enables or disables `Zicond` across all harts.
+    pub fn set_enable_zicond(&mut self, enable: bool) {
+        for hart in &mut self.harts {
+            hart.set_enable_zicond(enable);
+        }
+        self.bus.invalidate_icache_all();
+    }
+
+    /// Executes a single step on `hart_id` without advancing `clint.mtime`.
+    #[inline(always)]
+    pub fn step_hart(&mut self, hart_id: usize) {
+        if let Some(hart) = self.harts.get_mut(hart_id) {
+            hart.step_with(&mut self.bus, false);
+            if self.bus.smp_reservations[hart_id].is_none() {
+                hart.reservation = None;
+            }
+        }
+    }
+
+    /// Executes one round-robin slice across all harts and advances `clint.mtime`.
+    pub fn run_round(&mut self, quantum: usize) {
+        let quantum = quantum.max(1);
+        let n = self.harts.len();
+        if n == 1 {
+            for _ in 0..quantum {
+                if self.harts[0].halted || self.bus.tohost_value.is_some() {
+                    break;
+                }
+                self.harts[0].step_with(&mut self.bus, true);
+            }
+            return;
+        }
+        for (h, hart) in self.harts.iter_mut().enumerate() {
+            if hart.halted {
+                continue;
+            }
+            for _ in 0..quantum {
+                if hart.halted || self.bus.tohost_value.is_some() {
+                    break;
+                }
+                let prev_wfi = hart.wfi;
+                hart.step_with(&mut self.bus, false);
+                if self.bus.smp_reservations[h].is_none() {
+                    hart.reservation = None;
+                }
+                if prev_wfi && hart.wfi {
+                    break;
+                }
+            }
+            if self.bus.syscon_action.is_some() {
+                break;
+            }
+        }
+        self.bus.clint.tick(quantum as u64);
+    }
+
+    /// Returns true if all harts are halted.
+    pub fn all_halted(&self) -> bool {
+        self.harts.iter().all(|h| h.halted)
+    }
+
+    /// Returns true if any hart requested a reboot.
+    pub fn any_reboot_requested(&self) -> bool {
+        self.harts.iter().any(|h| h.reboot_requested)
+    }
+
+    /// Returns true when the machine should exit its run loop.
+    pub fn should_stop(&self) -> bool {
+        self.bus.syscon_action.is_some() || self.bus.tohost_value.is_some() || self.all_halted()
+    }
+
+    /// Returns true when all runnable harts are idle in WFI.
+    pub fn all_wfi(&self) -> bool {
+        !self.should_stop() && self.harts.iter().all(|h| h.wfi || h.halted)
     }
 }
 
