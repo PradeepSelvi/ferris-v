@@ -193,6 +193,45 @@ pub fn disassemble(ir: u32, pc: u32) -> String {
                 reg_name(rs2)
             )
         }
+        0x07 => {
+            let mnem = match f3 {
+                0x2 => "flw",
+                0x3 => "fld",
+                _ => return format!(".word {ir:#010x}"),
+            };
+            format!(
+                "{mnem} f{rd}, {}({})",
+                decode::imm_i(ir) as i32,
+                reg_name(rs1)
+            )
+        }
+        0x27 => {
+            let mnem = match f3 {
+                0x2 => "fsw",
+                0x3 => "fsd",
+                _ => return format!(".word {ir:#010x}"),
+            };
+            format!(
+                "{mnem} f{rs2}, {}({})",
+                decode::imm_s(ir) as i32,
+                reg_name(rs1)
+            )
+        }
+        0x43 | 0x47 | 0x4B | 0x4F => {
+            let mnem = match op {
+                0x43 => "fmadd",
+                0x47 => "fmsub",
+                0x4B => "fnmsub",
+                _ => "fnmadd",
+            };
+            let suffix = if (f7 & 0x3) == 1 { "d" } else { "s" };
+            let rs3 = f7 >> 2;
+            format!("{mnem}.{suffix} f{rd}, f{rs1}, f{rs2}, f{rs3}")
+        }
+        0x53 => {
+            let suffix = if (f7 & 0x3) == 1 { "d" } else { "s" };
+            format!("fp.{suffix} (0x{f7:02x}) f{rd}, f{rs1}, f{rs2}")
+        }
         0x0F => match f3 {
             0x0 => "fence".to_string(),
             0x1 => "fence.i".to_string(),

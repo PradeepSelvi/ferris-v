@@ -9,6 +9,8 @@ pub const MSTATUS_MPIE: u32 = 1 << 7;
 pub const MSTATUS_SPP: u32 = 1 << 8;
 pub const MSTATUS_MPP_MASK: u32 = 3 << 11;
 pub const MSTATUS_MPP_M: u32 = 3 << 11;
+pub const MSTATUS_FS_MASK: u32 = 3 << 13;
+pub const MSTATUS_FS_DIRTY: u32 = 3 << 13;
 pub const MSTATUS_MPRV: u32 = 1 << 17;
 pub const MSTATUS_SUM: u32 = 1 << 18;
 pub const MSTATUS_MXR: u32 = 1 << 19;
@@ -68,8 +70,15 @@ pub const MCONTROL_EXEC: u32 = 1 << 2;
 pub const MISA_RV32IMA: u32 = 0x4014_1101;
 /// Architectural `misa` with `C` (bit 2) enabled: RV32IMAC+S+U.
 pub const MISA_RV32IMAC: u32 = 0x4014_1105;
+pub const MISA_BIT_C: u32 = 1 << 2;
+pub const MISA_BIT_D: u32 = 1 << 3;
+pub const MISA_BIT_F: u32 = 1 << 5;
 
 pub mod addr {
+    // User / Floating-Point CSRs
+    pub const FFLAGS: u32 = 0x001;
+    pub const FRM: u32 = 0x002;
+    pub const FCSR: u32 = 0x003;
     // Supervisor CSRs
     pub const SSTATUS: u32 = 0x100;
     pub const SIE: u32 = 0x104;
@@ -172,6 +181,8 @@ pub struct CsrFile {
     pub triggers_enabled: bool,
 
     pub pmp: Pmp,
+    pub fcsr: u32,
+    pub mhartid: u32,
     pub ialign_mask: u32,
 }
 
@@ -216,6 +227,8 @@ impl CsrFile {
             tdata3: [0; NUM_TRIGGERS],
             triggers_enabled: false,
             pmp: Pmp::new(),
+            fcsr: 0,
+            mhartid: 0,
             ialign_mask: !0x3,
         }
     }
@@ -262,6 +275,10 @@ impl CsrFile {
     /// Reads a CSR by 12-bit address, returning `None` if unimplemented.
     pub fn read(&self, csr: u32, mtime: u64, instret: u64) -> Option<u32> {
         match csr {
+            addr::FFLAGS => Some(self.fcsr & 0x1F),
+            addr::FRM => Some((self.fcsr >> 5) & 0x7),
+            addr::FCSR => Some(self.fcsr & 0xFF),
+
             addr::SSTATUS => Some(self.mstatus & SSTATUS_MASK),
             addr::SIE => Some(self.mie & self.mideleg),
             addr::STVEC => Some(self.stvec),
@@ -313,12 +330,10 @@ impl CsrFile {
             addr::MINSTRET | addr::INSTRET => Some(instret as u32),
             addr::MINSTRETH | addr::INSTRETH => Some((instret >> 32) as u32),
 
-            addr::MVENDORID
-            | addr::MARCHID
-            | addr::MIMPID
-            | addr::MHARTID
-            | addr::MCONFIGPTR
-            | addr::MSTATUSH => Some(0),
+            addr::MHARTID => Some(self.mhartid),
+            addr::MVENDORID | addr::MARCHID | addr::MIMPID | addr::MCONFIGPTR | addr::MSTATUSH => {
+                Some(0)
+            }
             _ => None,
         }
     }
@@ -366,6 +381,18 @@ impl CsrFile {
 
     fn write_unmasked(&mut self, csr: u32, val: u32) -> Result<(), CsrWriteError> {
         match csr {
+            addr::FFLAGS => {
+                self.fcsr = (self.fcsr & !0x1F) | (val & 0x1F);
+                Ok(())
+            }
+            addr::FRM => {
+                self.fcsr = (self.fcsr & !0xE0) | ((val & 0x7) << 5);
+                Ok(())
+            }
+            addr::FCSR => {
+                self.fcsr = val & 0xFF;
+                Ok(())
+            }
             addr::SSTATUS => {
                 self.mstatus = (self.mstatus & !SSTATUS_MASK) | (val & SSTATUS_MASK);
                 Ok(())

@@ -6,19 +6,46 @@ use std::net::{TcpListener, TcpStream};
 use std::thread;
 use std::time::Duration;
 
-use crate::cpu::{Cpu, Watchpoint};
+use crate::bus::Bus;
+use crate::cpu::{Cpu, Hart, Machine, Watchpoint};
 use crate::csr::addr as csr_addr;
 
-const TARGET_XML: &str = r#"<?xml version="1.0"?>
+const TARGET_XML_BASE: &str = r#"<?xml version="1.0"?>
 <!DOCTYPE target SYSTEM "gdb-target.dtd">
 <target version="1.0">
   <architecture>riscv:rv32</architecture>
   <xi:include href="csr.xml"/>
 </target>"#;
 
+const TARGET_XML_FPU: &str = r#"<?xml version="1.0"?>
+<!DOCTYPE target SYSTEM "gdb-target.dtd">
+<target version="1.0">
+  <architecture>riscv:rv32</architecture>
+  <xi:include href="fpu.xml"/>
+  <xi:include href="csr.xml"/>
+</target>"#;
+
+fn build_fpu_xml(enable_d: bool) -> String {
+    let bits = if enable_d { 64 } else { 32 };
+    let mut s = String::from(
+        "<?xml version=\"1.0\"?>\n<!DOCTYPE feature SYSTEM \"gdb-target.dtd\">\n<feature name=\"org.gnu.gdb.riscv.fpu\">\n",
+    );
+    for i in 0..32u32 {
+        s.push_str(&format!(
+            "  <reg name=\"f{i}\" bitsize=\"{bits}\" regnum=\"{}\"/>\n",
+            33 + i
+        ));
+    }
+    s.push_str("</feature>");
+    s
+}
+
 const CSR_XML: &str = r#"<?xml version="1.0"?>
 <!DOCTYPE feature SYSTEM "gdb-target.dtd">
 <feature name="org.gnu.gdb.riscv.csr">
+  <reg name="fflags" bitsize="32" regnum="66"/>
+  <reg name="frm" bitsize="32" regnum="67"/>
+  <reg name="fcsr" bitsize="32" regnum="68"/>
   <reg name="sstatus" bitsize="32" regnum="321"/>
   <reg name="sie" bitsize="32" regnum="325"/>
   <reg name="stvec" bitsize="32" regnum="326"/>
@@ -59,34 +86,79 @@ const CSR_REG_OFFSET: u32 = 65;
 
 /// Listens on `addr` (e.g., `"127.0.0.1:1234"`), accepts one GDB client, and drives `cpu`.
 pub fn serve(cpu: &mut Cpu, addr: &str) -> io::Result<()> {
+    serve_harts_listen(std::slice::from_mut(&mut cpu.hart), &mut cpu.bus, addr)
+}
+
+/// Listens on `addr`, accepts one GDB client, and drives an SMP `Machine` (`1..=8` harts).
+pub fn serve_machine(machine: &mut Machine, addr: &str) -> io::Result<()> {
+    serve_harts_listen(&mut machine.harts, &mut machine.bus, addr)
+}
+
+fn serve_harts_listen(harts: &mut [Hart], bus: &mut Bus, addr: &str) -> io::Result<()> {
     let listener = TcpListener::bind(addr)?;
     eprintln!("GDB RSP listening on {addr}...");
     let (stream, peer) = listener.accept()?;
     eprintln!("GDB client connected from {peer}");
-    serve_stream(cpu, stream)
+    serve_harts_stream(harts, bus, stream)
 }
 
-/// Drives `cpu` over an established RSP `TcpStream` (exposed for integration testing).
-pub fn serve_stream(cpu: &mut Cpu, mut stream: TcpStream) -> io::Result<()> {
+/// Drives a single-hart `Cpu` over an established RSP `TcpStream` (exposed for integration testing).
+pub fn serve_stream(cpu: &mut Cpu, stream: TcpStream) -> io::Result<()> {
+    serve_harts_stream(std::slice::from_mut(&mut cpu.hart), &mut cpu.bus, stream)
+}
+
+/// Drives an SMP `Machine` over an established RSP `TcpStream` (exposed for integration testing).
+pub fn serve_machine_stream(machine: &mut Machine, stream: TcpStream) -> io::Result<()> {
+    serve_harts_stream(&mut machine.harts, &mut machine.bus, stream)
+}
+
+fn parse_gdb_tid(s: &str) -> Option<isize> {
+    if let Some(neg) = s.strip_prefix('-') {
+        let v = isize::from_str_radix(neg, 16).ok()?;
+        Some(-v)
+    } else {
+        isize::from_str_radix(s, 16).ok()
+    }
+}
+
+fn parse_vcont_tid(packet: &str, harts_len: usize) -> Option<usize> {
+    let (_, tid_hex) = packet.split_once(':')?;
+    let tid = parse_gdb_tid(tid_hex)?;
+    if tid >= 1 && (tid as usize) <= harts_len {
+        Some((tid - 1) as usize)
+    } else {
+        None
+    }
+}
+
+fn serve_harts_stream(harts: &mut [Hart], bus: &mut Bus, mut stream: TcpStream) -> io::Result<()> {
     stream.set_nodelay(true)?;
     let mut breakpoints: HashSet<u32> = HashSet::new();
+    let mut g_hart: usize = 0;
+    let mut c_hart: Option<usize> = None;
 
     while let Some(raw_packet) = read_packet(&mut stream)? {
         if raw_packet.first() == Some(&b'X') {
-            let reply = handle_binary_write(cpu, &raw_packet[1..]);
+            let reply = handle_binary_write(&harts[g_hart], bus, &raw_packet[1..]);
             send_packet(&mut stream, reply)?;
             continue;
         }
 
         let packet = String::from_utf8_lossy(&raw_packet);
         if packet == "?" {
-            send_packet(&mut stream, "S05")?;
+            let reply = if harts.len() > 1 {
+                format!("T05thread:{:x};", g_hart + 1)
+            } else {
+                "S05".to_string()
+            };
+            send_packet(&mut stream, &reply)?;
         } else if packet == "g" {
+            let hart = &harts[g_hart];
             let mut out = String::with_capacity(33 * 8);
-            for &reg in &cpu.regs {
+            for &reg in &hart.regs {
                 push_le_u32(&mut out, reg);
             }
-            push_le_u32(&mut out, cpu.pc);
+            push_le_u32(&mut out, hart.pc);
             send_packet(&mut stream, &out)?;
         } else if let Some(hex) = packet.strip_prefix('G') {
             if hex.len() < 33 * 8 {
@@ -103,30 +175,41 @@ pub fn serve_stream(cpu: &mut Cpu, mut stream: TcpStream) -> io::Result<()> {
                     }
                 }
                 if ok {
+                    let hart = &mut harts[g_hart];
                     for (i, &val) in vals.iter().take(32).enumerate() {
-                        cpu.set_reg(i as u32, val);
+                        hart.set_reg(i as u32, val);
                     }
-                    cpu.pc = vals[32];
+                    hart.pc = vals[32];
                     send_packet(&mut stream, "OK")?;
                 } else {
                     send_packet(&mut stream, "E01")?;
                 }
             }
         } else if let Some(reg_hex) = packet.strip_prefix('p') {
+            let hart = &harts[g_hart];
             match u32::from_str_radix(reg_hex, 16) {
                 Ok(idx) if idx < 32 => {
                     let mut out = String::with_capacity(8);
-                    push_le_u32(&mut out, cpu.regs[idx as usize]);
+                    push_le_u32(&mut out, hart.regs[idx as usize]);
                     send_packet(&mut stream, &out)?;
                 }
                 Ok(32) => {
                     let mut out = String::with_capacity(8);
-                    push_le_u32(&mut out, cpu.pc);
+                    push_le_u32(&mut out, hart.pc);
+                    send_packet(&mut stream, &out)?;
+                }
+                Ok(idx @ 33..=64) => {
+                    let fval = hart.fprs[(idx - 33) as usize];
+                    let out = if hart.enable_d {
+                        encode_hex(&fval.to_le_bytes())
+                    } else {
+                        encode_hex(&(fval as u32).to_le_bytes())
+                    };
                     send_packet(&mut stream, &out)?;
                 }
                 Ok(idx) if idx >= CSR_REG_OFFSET => {
                     let csr_id = idx - CSR_REG_OFFSET;
-                    if let Some(val) = cpu.csr.read(csr_id, cpu.bus.clint.mtime, cpu.instret) {
+                    if let Some(val) = hart.csr.read(csr_id, bus.clint.mtime, hart.instret) {
                         let mut out = String::with_capacity(8);
                         push_le_u32(&mut out, val);
                         send_packet(&mut stream, &out)?;
@@ -138,20 +221,42 @@ pub fn serve_stream(cpu: &mut Cpu, mut stream: TcpStream) -> io::Result<()> {
             }
         } else if let Some(rest) = packet.strip_prefix('P') {
             if let Some((reg_hex, val_hex)) = rest.split_once('=') {
+                let hart = &mut harts[g_hart];
                 match (u32::from_str_radix(reg_hex, 16), parse_le_u32(val_hex)) {
                     (Ok(idx), Some(val)) if idx < 32 => {
-                        cpu.set_reg(idx, val);
+                        hart.set_reg(idx, val);
                         send_packet(&mut stream, "OK")?;
                     }
                     (Ok(32), Some(val)) => {
-                        cpu.pc = val;
+                        hart.pc = val;
                         send_packet(&mut stream, "OK")?;
+                    }
+                    _ if matches!(u32::from_str_radix(reg_hex, 16), Ok(33..=64)) => {
+                        let idx = u32::from_str_radix(reg_hex, 16).unwrap();
+                        if hart.enable_d {
+                            if let Some(bytes) = decode_hex(val_hex) {
+                                if bytes.len() == 8 {
+                                    hart.fprs[(idx - 33) as usize] =
+                                        u64::from_le_bytes(bytes.try_into().unwrap());
+                                    send_packet(&mut stream, "OK")?;
+                                } else {
+                                    send_packet(&mut stream, "E01")?;
+                                }
+                            } else {
+                                send_packet(&mut stream, "E01")?;
+                            }
+                        } else if let Some(val) = parse_le_u32(val_hex) {
+                            hart.fprs[(idx - 33) as usize] = 0xFFFF_FFFF_0000_0000 | (val as u64);
+                            send_packet(&mut stream, "OK")?;
+                        } else {
+                            send_packet(&mut stream, "E01")?;
+                        }
                     }
                     (Ok(idx), Some(val)) if idx >= CSR_REG_OFFSET => {
                         let csr_id = idx - CSR_REG_OFFSET;
-                        if cpu.csr.write(csr_id, val).is_ok() {
+                        if hart.csr.write(csr_id, val).is_ok() {
                             if csr_id == csr_addr::SATP {
-                                cpu.mmu.flush_all();
+                                hart.mmu.flush_all();
                             }
                             send_packet(&mut stream, "OK")?;
                         } else {
@@ -169,18 +274,19 @@ pub fn serve_stream(cpu: &mut Cpu, mut stream: TcpStream) -> io::Result<()> {
                     u32::from_str_radix(addr_hex, 16),
                     usize::from_str_radix(len_hex, 16),
                 ) {
+                    let hart = &harts[g_hart];
                     let mut out = String::with_capacity(len * 2);
                     let mut fault = false;
                     for i in 0..len {
                         let va = addr.wrapping_add(i as u32);
                         let Some(pa) =
-                            cpu.mmu
-                                .peek_translate(va, cpu.priv_mode, cpu.csr.satp, &cpu.bus.ram)
+                            hart.mmu
+                                .peek_translate(va, hart.priv_mode, hart.csr.satp, &bus.ram)
                         else {
                             fault = true;
                             break;
                         };
-                        match cpu.bus.read8(pa) {
+                        match bus.read8(pa) {
                             Ok(b) => {
                                 out.push_str(&format!("{b:02x}"));
                             }
@@ -211,22 +317,23 @@ pub fn serve_stream(cpu: &mut Cpu, mut stream: TcpStream) -> io::Result<()> {
                         if data_hex.len() < len * 2 {
                             send_packet(&mut stream, "E01")?;
                         } else {
+                            let hart = &harts[g_hart];
                             let mut ok = true;
                             for i in 0..len {
                                 let byte_str = &data_hex[i * 2..i * 2 + 2];
                                 let va = addr.wrapping_add(i as u32);
-                                let Some(pa) = cpu.mmu.peek_translate(
+                                let Some(pa) = hart.mmu.peek_translate(
                                     va,
-                                    cpu.priv_mode,
-                                    cpu.csr.satp,
-                                    &cpu.bus.ram,
+                                    hart.priv_mode,
+                                    hart.csr.satp,
+                                    &bus.ram,
                                 ) else {
                                     ok = false;
                                     break;
                                 };
                                 match u8::from_str_radix(byte_str, 16) {
                                     Ok(b) => {
-                                        if cpu.bus.write8(pa, b).is_err() {
+                                        if bus.write8(pa, b).is_err() {
                                             ok = false;
                                             break;
                                         }
@@ -280,31 +387,40 @@ pub fn serve_stream(cpu: &mut Cpu, mut stream: TcpStream) -> io::Result<()> {
             } else {
                 send_packet(&mut stream, "E01")?;
             }
-        } else if let Some(reply) = handle_watchpoint(cpu, &packet) {
+        } else if let Some(reply) = handle_watchpoint(harts, &packet) {
             send_packet(&mut stream, reply)?;
         } else if packet == "vCont?" {
             send_packet(&mut stream, "vCont;c;C;s;S")?;
         } else if packet.starts_with("vCont;s") || packet.starts_with("vCont;S") {
-            let reply = step_once(cpu);
+            let target = parse_vcont_tid(&packet, harts.len())
+                .or(c_hart)
+                .unwrap_or(g_hart);
+            g_hart = target;
+            let reply = step_once_harts(harts, bus, target);
             send_packet(&mut stream, &reply)?;
         } else if packet.starts_with("vCont;c") || packet.starts_with("vCont;C") {
-            let reply = continue_cpu(cpu, &mut stream, &breakpoints)?;
+            let target = parse_vcont_tid(&packet, harts.len()).or(c_hart);
+            let reply = continue_harts(harts, bus, &mut stream, &breakpoints, &mut g_hart, target)?;
             send_packet(&mut stream, &reply)?;
         } else if let Some(addr_hex) = packet.strip_prefix('s') {
+            let target = c_hart.unwrap_or(g_hart);
+            g_hart = target;
             if !addr_hex.is_empty() {
                 if let Ok(addr) = u32::from_str_radix(addr_hex, 16) {
-                    cpu.pc = addr;
+                    harts[target].pc = addr;
                 }
             }
-            let reply = step_once(cpu);
+            let reply = step_once_harts(harts, bus, target);
             send_packet(&mut stream, &reply)?;
         } else if let Some(addr_hex) = packet.strip_prefix('c') {
+            let target = c_hart;
             if !addr_hex.is_empty() {
                 if let Ok(addr) = u32::from_str_radix(addr_hex, 16) {
-                    cpu.pc = addr;
+                    let h = target.unwrap_or(g_hart);
+                    harts[h].pc = addr;
                 }
             }
-            let reply = continue_cpu(cpu, &mut stream, &breakpoints)?;
+            let reply = continue_harts(harts, bus, &mut stream, &breakpoints, &mut g_hart, target)?;
             send_packet(&mut stream, &reply)?;
         } else if packet.starts_with("qSupported") {
             send_packet(
@@ -312,29 +428,70 @@ pub fn serve_stream(cpu: &mut Cpu, mut stream: TcpStream) -> io::Result<()> {
                 "PacketSize=4096;swbreak+;hwbreak+;qXfer:features:read+;vContSupported+",
             )?;
         } else if let Some(rest) = packet.strip_prefix("qXfer:features:read:target.xml:") {
-            let reply = serve_xfer(TARGET_XML, rest);
+            let hart = &harts[g_hart];
+            let xml = if hart.enable_f || hart.enable_d {
+                TARGET_XML_FPU
+            } else {
+                TARGET_XML_BASE
+            };
+            let reply = serve_xfer(xml, rest);
+            send_packet(&mut stream, &reply)?;
+        } else if let Some(rest) = packet.strip_prefix("qXfer:features:read:fpu.xml:") {
+            let fpu_xml = build_fpu_xml(harts[g_hart].enable_d);
+            let reply = serve_xfer(&fpu_xml, rest);
             send_packet(&mut stream, &reply)?;
         } else if let Some(rest) = packet.strip_prefix("qXfer:features:read:csr.xml:") {
             let reply = serve_xfer(CSR_XML, rest);
             send_packet(&mut stream, &reply)?;
         } else if let Some(cmd_hex) = packet.strip_prefix("qRcmd,") {
-            let reply = handle_rcmd(cpu, cmd_hex);
+            let reply = handle_rcmd(&harts[g_hart], bus, cmd_hex);
             send_packet(&mut stream, &reply)?;
         } else if packet == "qAttached" {
             send_packet(&mut stream, "1")?;
         } else if packet == "qC" {
-            send_packet(&mut stream, "QC1")?;
+            send_packet(&mut stream, &format!("QC{:x}", g_hart + 1))?;
         } else if packet == "qfThreadInfo" {
-            send_packet(&mut stream, "m1")?;
+            let mut out = String::from("m");
+            for h in 0..harts.len() {
+                if h > 0 {
+                    out.push(',');
+                }
+                out.push_str(&format!("{:x}", h + 1));
+            }
+            send_packet(&mut stream, &out)?;
         } else if packet == "qsThreadInfo" {
             send_packet(&mut stream, "l")?;
-        } else if packet.starts_with("Hg") || packet.starts_with("Hc") {
-            send_packet(&mut stream, "OK")?;
+        } else if let Some(tid_hex) = packet.strip_prefix("Hg") {
+            match parse_gdb_tid(tid_hex) {
+                Some(0) | Some(-1) => {
+                    g_hart = 0;
+                    send_packet(&mut stream, "OK")?;
+                }
+                Some(t) if t >= 1 && (t as usize) <= harts.len() => {
+                    g_hart = (t - 1) as usize;
+                    send_packet(&mut stream, "OK")?;
+                }
+                _ => send_packet(&mut stream, "E01")?,
+            }
+        } else if let Some(tid_hex) = packet.strip_prefix("Hc") {
+            match parse_gdb_tid(tid_hex) {
+                Some(0) | Some(-1) => {
+                    c_hart = None;
+                    send_packet(&mut stream, "OK")?;
+                }
+                Some(t) if t >= 1 && (t as usize) <= harts.len() => {
+                    c_hart = Some((t - 1) as usize);
+                    send_packet(&mut stream, "OK")?;
+                }
+                _ => send_packet(&mut stream, "E01")?,
+            }
         } else if packet == "D" {
             send_packet(&mut stream, "OK")?;
             break;
         } else if packet == "k" {
-            cpu.halted = true;
+            for hart in harts.iter_mut() {
+                hart.halted = true;
+            }
             break;
         } else {
             send_packet(&mut stream, "")?;
@@ -344,7 +501,7 @@ pub fn serve_stream(cpu: &mut Cpu, mut stream: TcpStream) -> io::Result<()> {
     Ok(())
 }
 
-fn handle_rcmd(cpu: &Cpu, cmd_hex: &str) -> String {
+fn handle_rcmd(hart: &Hart, bus: &Bus, cmd_hex: &str) -> String {
     let Some(bytes) = decode_hex(cmd_hex) else {
         return "E01".to_string();
     };
@@ -354,54 +511,54 @@ fn handle_rcmd(cpu: &Cpu, cmd_hex: &str) -> String {
         "help" | "" => "monitor commands: stats | regs | csr | pmp | mmu\n".to_string(),
         "stats" => format!(
             "pc={:#010x} priv={} instret={} mtime={} mtimecmp={:#018x}\n",
-            cpu.pc, cpu.priv_mode, cpu.instret, cpu.bus.clint.mtime, cpu.bus.clint.mtimecmp
+            hart.pc, hart.priv_mode, hart.instret, bus.clint.mtime, bus.clint.mtimecmps[hart.hart_id]
         ),
         "regs" => {
-            let mut s = format!("pc={:#010x} priv={}\n", cpu.pc, cpu.priv_mode);
+            let mut s = format!("hart={} pc={:#010x} priv={}\n", hart.hart_id, hart.pc, hart.priv_mode);
             for row in 0..8 {
                 let b = row * 4;
                 s.push_str(&format!(
                     "x{:02}={:#010x} x{:02}={:#010x} x{:02}={:#010x} x{:02}={:#010x}\n",
                     b,
-                    cpu.regs[b],
+                    hart.regs[b],
                     b + 1,
-                    cpu.regs[b + 1],
+                    hart.regs[b + 1],
                     b + 2,
-                    cpu.regs[b + 2],
+                    hart.regs[b + 2],
                     b + 3,
-                    cpu.regs[b + 3]
+                    hart.regs[b + 3]
                 ));
             }
             s
         }
         "csr" => format!(
             "mstatus={:#010x} misa={:#010x} mie={:#010x} mip={:#010x}\nmtvec={:#010x} stvec={:#010x} satp={:#010x} stimecmp={:#018x}\n",
-            cpu.csr.mstatus,
-            cpu.csr.misa,
-            cpu.csr.mie,
-            cpu.csr.mip,
-            cpu.csr.mtvec,
-            cpu.csr.stvec,
-            cpu.csr.satp,
-            cpu.csr.stimecmp
+            hart.csr.mstatus,
+            hart.csr.misa,
+            hart.csr.mie,
+            hart.csr.mip,
+            hart.csr.mtvec,
+            hart.csr.stvec,
+            hart.csr.satp,
+            hart.csr.stimecmp
         ),
         "pmp" => {
-            let mut s = format!("pmp active={} strict={}\n", cpu.csr.pmp.is_active(), cpu.csr.pmp.strict_unconfigured);
+            let mut s = format!("pmp active={} strict={}\n", hart.csr.pmp.is_active(), hart.csr.pmp.strict_unconfigured);
             for i in 0..16 {
-                let c = cpu.csr.pmp.cfg[i];
+                let c = hart.csr.pmp.cfg[i];
                 if (c & 0x18) != 0 {
                     s.push_str(&format!(
                         "  pmp[{i:02}] cfg={c:#04x} addr={:#010x}\n",
-                        cpu.csr.pmp.addr[i]
+                        hart.csr.pmp.addr[i]
                     ));
                 }
             }
             s
         }
         "mmu" => {
-            let mode = if (cpu.csr.satp >> 31) != 0 { "Sv32" } else { "Bare" };
-            let asid = (cpu.csr.satp >> 22) & 0x1FF;
-            let ppn = cpu.csr.satp & 0x3F_FFFF;
+            let mode = if (hart.csr.satp >> 31) != 0 { "Sv32" } else { "Bare" };
+            let asid = (hart.csr.satp >> 22) & 0x1FF;
+            let ppn = hart.csr.satp & 0x3F_FFFF;
             format!("mode={mode} asid={asid} root_ppn={ppn:#08x}\n")
         }
         other => format!("unknown monitor command '{other}' (try 'help')\n"),
@@ -428,32 +585,39 @@ fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn step_once(cpu: &mut Cpu) -> String {
-    cpu.hit_watchpoint = None;
-    cpu.step();
-    if cpu.csr.mcause == 3 && cpu.csr.mtvec == 0 && cpu.pc == 0 {
-        cpu.pc = cpu.csr.mepc;
-        cpu.csr.mcause = 0;
+fn step_once_harts(harts: &mut [Hart], bus: &mut Bus, target: usize) -> String {
+    let smp = harts.len() > 1;
+    let hart = &mut harts[target];
+    hart.hit_watchpoint = None;
+    hart.step_with(bus, true);
+    if hart.csr.mcause == 3 && hart.csr.mtvec == 0 && hart.pc == 0 {
+        hart.pc = hart.csr.mepc;
+        hart.csr.mcause = 0;
     }
-    if cpu.halted || cpu.bus.tohost_value.is_some() {
+    if hart.halted || bus.tohost_value.is_some() {
         "W00".to_string()
-    } else if let Some((kind, addr)) = cpu.hit_watchpoint.take() {
-        format_watch_reply(kind, addr)
+    } else if let Some((kind, addr)) = hart.hit_watchpoint.take() {
+        format_watch_reply(kind, addr, if smp { Some(target + 1) } else { None })
+    } else if smp {
+        format!("T05thread:{:x};", target + 1)
     } else {
         "S05".to_string()
     }
 }
 
-fn format_watch_reply(kind: u8, addr: u32) -> String {
+fn format_watch_reply(kind: u8, addr: u32, tid: Option<usize>) -> String {
     let tag = match kind {
         2 => "watch",
         3 => "rwatch",
         _ => "awatch",
     };
-    format!("T05{tag}:{addr:x};")
+    match tid {
+        Some(t) => format!("T05{tag}:{addr:x};thread:{t:x};"),
+        None => format!("T05{tag}:{addr:x};"),
+    }
 }
 
-fn handle_watchpoint(cpu: &mut Cpu, packet: &str) -> Option<&'static str> {
+fn handle_watchpoint(harts: &mut [Hart], packet: &str) -> Option<&'static str> {
     let (insert, kind, rest) = if let Some(r) = packet.strip_prefix("Z2,") {
         (true, 0x1u8, r)
     } else if let Some(r) = packet.strip_prefix("Z3,") {
@@ -476,23 +640,25 @@ fn handle_watchpoint(cpu: &mut Cpu, packet: &str) -> Option<&'static str> {
     let Ok(len) = u32::from_str_radix(len_hex, 16) else {
         return Some("E01");
     };
-    if insert {
-        let wp = Watchpoint {
-            addr,
-            len: len.max(1),
-            kind,
-        };
-        if !cpu.watchpoints.contains(&wp) {
-            cpu.watchpoints.push(wp);
+    for hart in harts.iter_mut() {
+        if insert {
+            let wp = Watchpoint {
+                addr,
+                len: len.max(1),
+                kind,
+            };
+            if !hart.watchpoints.contains(&wp) {
+                hart.watchpoints.push(wp);
+            }
+        } else {
+            hart.watchpoints
+                .retain(|wp| !(wp.addr == addr && wp.len == len.max(1) && wp.kind == kind));
         }
-    } else {
-        cpu.watchpoints
-            .retain(|wp| !(wp.addr == addr && wp.len == len.max(1) && wp.kind == kind));
     }
     Some("OK")
 }
 
-fn handle_binary_write(cpu: &mut Cpu, rest: &[u8]) -> &'static str {
+fn handle_binary_write(hart: &Hart, bus: &mut Bus, rest: &[u8]) -> &'static str {
     let Some(colon_pos) = rest.iter().position(|&b| b == b':') else {
         return "E01";
     };
@@ -531,13 +697,13 @@ fn handle_binary_write(cpu: &mut Cpu, rest: &[u8]) -> &'static str {
 
     for (off, &b) in data.iter().enumerate() {
         let va = addr.wrapping_add(off as u32);
-        let Some(pa) = cpu
+        let Some(pa) = hart
             .mmu
-            .peek_translate(va, cpu.priv_mode, cpu.csr.satp, &cpu.bus.ram)
+            .peek_translate(va, hart.priv_mode, hart.csr.satp, &bus.ram)
         else {
             return "E01";
         };
-        if cpu.bus.write8(pa, b).is_err() {
+        if bus.write8(pa, b).is_err() {
             return "E01";
         }
     }
@@ -564,53 +730,106 @@ fn serve_xfer(content: &str, rest: &str) -> String {
     format!("{prefix}{chunk}")
 }
 
-fn continue_cpu(
-    cpu: &mut Cpu,
+fn continue_harts(
+    harts: &mut [Hart],
+    bus: &mut Bus,
     stream: &mut TcpStream,
     breakpoints: &HashSet<u32>,
+    g_hart: &mut usize,
+    c_hart: Option<usize>,
 ) -> io::Result<String> {
     stream.set_nonblocking(true)?;
-    cpu.hit_watchpoint = None;
+    let smp = harts.len() > 1;
+    for hart in harts.iter_mut() {
+        hart.hit_watchpoint = None;
+    }
+    let mut hit_hart: usize = c_hart.unwrap_or(*g_hart);
     let mut hit_ebreak = false;
+    let mut hit_bp = false;
+    let mut watch_hit: Option<(u8, u32)> = None;
+    let mut exited = false;
+
     let result = loop {
-        // Step at least once before re-checking the current breakpoint PC so `c` moves past it.
-        if cpu.wfi {
+        let all_wfi = match c_hart {
+            Some(h) => harts[h].wfi,
+            None => harts.iter().all(|h| h.wfi || h.halted),
+        };
+        if all_wfi {
             thread::sleep(Duration::from_millis(1));
-            cpu.bus.clint.tick(1000);
-            cpu.step();
-        } else {
-            for _ in 0..1024 {
-                cpu.step();
-                if cpu.csr.mcause == 3 && cpu.csr.mtvec == 0 && cpu.pc == 0 {
-                    cpu.pc = cpu.csr.mepc;
-                    cpu.csr.mcause = 0;
-                    hit_ebreak = true;
-                    break;
+            bus.clint.tick(1000);
+            if let Some(h) = c_hart {
+                harts[h].step_with(bus, false);
+            } else {
+                for hart in harts.iter_mut() {
+                    hart.step_with(bus, false);
                 }
-                if cpu.hit_watchpoint.is_some()
-                    || cpu.halted
-                    || cpu.bus.tohost_value.is_some()
-                    || breakpoints.contains(&cpu.pc)
-                    || cpu.wfi
-                {
+            }
+        } else {
+            'outer: for _ in 0..1024 {
+                let (start, end) = match c_hart {
+                    Some(h) => (h, h + 1),
+                    None => (0, harts.len()),
+                };
+                for (h, hart) in harts.iter_mut().enumerate().take(end).skip(start) {
+                    if hart.halted {
+                        continue;
+                    }
+                    hart.step_with(bus, false);
+                    if hart.csr.mcause == 3 && hart.csr.mtvec == 0 && hart.pc == 0 {
+                        hart.pc = hart.csr.mepc;
+                        hart.csr.mcause = 0;
+                        hit_hart = h;
+                        hit_ebreak = true;
+                        break 'outer;
+                    }
+                    if let Some(wp) = hart.hit_watchpoint.take() {
+                        hit_hart = h;
+                        watch_hit = Some(wp);
+                        break 'outer;
+                    }
+                    if hart.halted || bus.tohost_value.is_some() {
+                        hit_hart = h;
+                        exited = true;
+                        break 'outer;
+                    }
+                    if breakpoints.contains(&hart.pc) {
+                        hit_hart = h;
+                        hit_bp = true;
+                        break 'outer;
+                    }
+                }
+                bus.clint.tick(1);
+                if harts.iter().all(|h| h.wfi || h.halted) {
                     break;
                 }
             }
         }
 
-        if cpu.halted || cpu.bus.tohost_value.is_some() {
+        if exited || bus.tohost_value.is_some() || harts.iter().all(|h| h.halted) {
             break "W00".to_string();
         }
-        if let Some((kind, addr)) = cpu.hit_watchpoint.take() {
-            break format_watch_reply(kind, addr);
+        if let Some((kind, addr)) = watch_hit.take() {
+            *g_hart = hit_hart;
+            break format_watch_reply(kind, addr, if smp { Some(hit_hart + 1) } else { None });
         }
-        if hit_ebreak || breakpoints.contains(&cpu.pc) {
-            break "S05".to_string();
+        if hit_ebreak || hit_bp {
+            *g_hart = hit_hart;
+            break if smp {
+                format!("T05thread:{:x};", hit_hart + 1)
+            } else {
+                "S05".to_string()
+            };
         }
 
         let mut b = [0u8; 1];
         match stream.read(&mut b) {
-            Ok(1) if b[0] == 0x03 => break "S02".to_string(), // Ctrl+C interrupt
+            Ok(1) if b[0] == 0x03 => {
+                break if smp {
+                    format!("T02thread:{:x};", *g_hart + 1)
+                } else {
+                    "S02".to_string()
+                };
+            }
             Ok(0) => break "W00".to_string(),
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}

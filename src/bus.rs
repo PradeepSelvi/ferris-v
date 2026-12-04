@@ -1,12 +1,14 @@
 //! Physical memory bus routing RAM, PLIC, 8250 UART, VirtIO-blk, CLINT, SYSCON/SiFive-test, and `tohost`.
 
-use crate::clint::Clint;
+use crate::clint::{Clint, MAX_HARTS};
+use crate::cpu::DecodedOp;
 use crate::plic::Plic;
 use crate::rtc::GoldfishRtc;
 use crate::trap::Trap;
 use crate::uart::Uart8250;
 use crate::virtio::VirtioBlk;
 use crate::virtio_9p::Virtio9p;
+use crate::virtio_net::VirtioNet;
 use crate::virtio_rng::VirtioRng;
 
 pub const RAM_BASE: u32 = 0x8000_0000;
@@ -36,6 +38,9 @@ pub const VIRTIO_RNG_END: u32 = 0x1000_2FFF;
 pub const VIRTIO_9P_BASE: u32 = 0x1000_3000;
 pub const VIRTIO_9P_END: u32 = 0x1000_3FFF;
 
+pub const VIRTIO_NET_BASE: u32 = 0x1000_4000;
+pub const VIRTIO_NET_END: u32 = 0x1000_4FFF;
+
 pub const CLINT_BASE: u32 = 0x1100_0000;
 pub const CLINT_END: u32 = 0x1100_FFFF;
 
@@ -48,6 +53,14 @@ pub const SIFIVE_TEST_FAIL: u32 = 0x3333;
 
 pub const ICACHE_SIZE: usize = 32768;
 pub const ICACHE_MASK: usize = ICACHE_SIZE - 1;
+
+/// Pre-decoded instruction entry stored in the shared coherent instruction decode cache.
+#[derive(Clone, Copy)]
+pub struct CachedInst {
+    pub ir: u32,
+    pub len: u8,
+    pub op: DecodedOp,
+}
 
 /// Board memory-map profile (`Mini` = `mini-rv32ima`, `Virt` = QEMU-virt layout for OpenSBI).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -74,13 +87,18 @@ pub struct Bus {
     pub virtio: VirtioBlk,
     pub virtio_rng: VirtioRng,
     pub virtio_9p: Virtio9p,
+    pub virtio_net: VirtioNet,
     pub machine: MachineKind,
     pub syscon_action: Option<SysconAction>,
     pub tohost_addr: Option<u32>,
     pub tohost_value: Option<u32>,
     pub strict_align: bool,
     pub dma_touched: bool,
+    pub active_hart: usize,
+    pub smp_reservations: [Option<u32>; MAX_HARTS],
+    pub smp_res_mask: u8,
     pub icache_tags: Vec<u32>,
+    pub decode_cache: Vec<CachedInst>,
 }
 
 impl Default for Bus {
@@ -106,13 +124,59 @@ impl Bus {
             virtio: VirtioBlk::empty(),
             virtio_rng: VirtioRng::empty(),
             virtio_9p: Virtio9p::empty(),
+            virtio_net: VirtioNet::empty(),
             machine: MachineKind::Mini,
             syscon_action: None,
             tohost_addr: None,
             tohost_value: None,
             strict_align: false,
             dma_touched: false,
+            active_hart: 0,
+            smp_reservations: [None; MAX_HARTS],
+            smp_res_mask: 0,
             icache_tags: vec![u32::MAX; ICACHE_SIZE],
+            decode_cache: vec![
+                CachedInst {
+                    ir: 0,
+                    len: 4,
+                    op: DecodedOp::Illegal,
+                };
+                ICACHE_SIZE
+            ],
+        }
+    }
+
+    /// Registers an `LR.W` reservation on physical word `pa` for `hart_id`.
+    #[inline(always)]
+    pub fn set_hart_reservation(&mut self, hart_id: usize, pa: u32) {
+        if hart_id < MAX_HARTS {
+            self.smp_reservations[hart_id] = Some(pa);
+            self.smp_res_mask |= 1u8 << hart_id;
+        }
+    }
+
+    /// Clears `hart_id`'s reservation after `SC.W`.
+    #[inline(always)]
+    pub fn clear_hart_reservation(&mut self, hart_id: usize) {
+        if hart_id < MAX_HARTS {
+            self.smp_reservations[hart_id] = None;
+            self.smp_res_mask &= !(1u8 << hart_id);
+        }
+    }
+
+    /// Clears all other harts' `LR.W` reservations matching word `addr & !3`.
+    #[inline(always)]
+    fn invalidate_competing_reservations(&mut self, addr: u32) {
+        if self.smp_res_mask == 0 {
+            return;
+        }
+        let word = addr & !3;
+        let active = self.active_hart;
+        for h in 0..MAX_HARTS {
+            if h != active && self.smp_reservations[h] == Some(word) {
+                self.smp_reservations[h] = None;
+                self.smp_res_mask &= !(1u8 << h);
+            }
         }
     }
 
@@ -121,10 +185,17 @@ impl Bus {
     pub fn sync_irqs(&mut self, poll_uart: bool) {
         if poll_uart {
             self.uart.poll_rx();
+            if self.virtio_net.poll(&mut self.ram) {
+                self.invalidate_icache_all();
+                self.dma_touched = true;
+                self.smp_reservations = [None; MAX_HARTS];
+                self.smp_res_mask = 0;
+            }
         }
         self.plic.set_source(1, self.virtio.irq_pending());
         self.plic.set_source(2, self.virtio_rng.irq_pending());
         self.plic.set_source(3, self.virtio_9p.irq_pending());
+        self.plic.set_source(4, self.virtio_net.irq_pending());
         self.plic.set_source(10, self.uart.irq_pending());
         self.plic.set_source(11, self.rtc.irq_pending());
     }
@@ -266,6 +337,7 @@ impl Bus {
             VIRTIO_BASE..=VIRTIO_END => Ok(self.virtio.read8(addr - VIRTIO_BASE)),
             VIRTIO_RNG_BASE..=VIRTIO_RNG_END => Ok(self.virtio_rng.read8(addr - VIRTIO_RNG_BASE)),
             VIRTIO_9P_BASE..=VIRTIO_9P_END => Ok(self.virtio_9p.read8(addr - VIRTIO_9P_BASE)),
+            VIRTIO_NET_BASE..=VIRTIO_NET_END => Ok(self.virtio_net.read8(addr - VIRTIO_NET_BASE)),
             _ => Err(Trap::LoadAccessFault(addr)),
         }
     }
@@ -306,6 +378,7 @@ impl Bus {
             VIRTIO_BASE..=VIRTIO_END => Ok(self.virtio.read16(addr - VIRTIO_BASE)),
             VIRTIO_RNG_BASE..=VIRTIO_RNG_END => Ok(self.virtio_rng.read16(addr - VIRTIO_RNG_BASE)),
             VIRTIO_9P_BASE..=VIRTIO_9P_END => Ok(self.virtio_9p.read16(addr - VIRTIO_9P_BASE)),
+            VIRTIO_NET_BASE..=VIRTIO_NET_END => Ok(self.virtio_net.read16(addr - VIRTIO_NET_BASE)),
             _ => Err(Trap::LoadAccessFault(addr)),
         }
     }
@@ -345,6 +418,7 @@ impl Bus {
             VIRTIO_BASE..=VIRTIO_END => Ok(self.virtio.read32(addr - VIRTIO_BASE)),
             VIRTIO_RNG_BASE..=VIRTIO_RNG_END => Ok(self.virtio_rng.read32(addr - VIRTIO_RNG_BASE)),
             VIRTIO_9P_BASE..=VIRTIO_9P_END => Ok(self.virtio_9p.read32(addr - VIRTIO_9P_BASE)),
+            VIRTIO_NET_BASE..=VIRTIO_NET_END => Ok(self.virtio_net.read32(addr - VIRTIO_NET_BASE)),
             _ => Err(Trap::LoadAccessFault(addr)),
         }
     }
@@ -354,6 +428,7 @@ impl Bus {
         if let Some(off) = self.ram_offset(addr, 1) {
             self.ram[off] = val;
             self.invalidate_icache_addr(addr, 1);
+            self.invalidate_competing_reservations(addr);
             return Ok(());
         }
         if let Some(off) = self.clint_offset(addr) {
@@ -398,6 +473,13 @@ impl Bus {
                 self.finish_virtio_write(dma);
                 Ok(())
             }
+            VIRTIO_NET_BASE..=VIRTIO_NET_END => {
+                let dma = self
+                    .virtio_net
+                    .write8(addr - VIRTIO_NET_BASE, val, &mut self.ram);
+                self.finish_virtio_write(dma);
+                Ok(())
+            }
             _ => Err(Trap::StoreAccessFault(addr)),
         }
     }
@@ -410,6 +492,7 @@ impl Bus {
         if let Some(off) = self.ram_offset(addr, 2) {
             self.ram[off..off + 2].copy_from_slice(&val.to_le_bytes());
             self.invalidate_icache_addr(addr, 2);
+            self.invalidate_competing_reservations(addr);
             return Ok(());
         }
         if addr & 0x1 != 0 {
@@ -459,6 +542,13 @@ impl Bus {
                 self.finish_virtio_write(dma);
                 Ok(())
             }
+            VIRTIO_NET_BASE..=VIRTIO_NET_END => {
+                let dma = self
+                    .virtio_net
+                    .write16(addr - VIRTIO_NET_BASE, val, &mut self.ram);
+                self.finish_virtio_write(dma);
+                Ok(())
+            }
             _ => Err(Trap::StoreAccessFault(addr)),
         }
     }
@@ -472,6 +562,7 @@ impl Bus {
         if let Some(off) = self.ram_offset(addr, 4) {
             self.ram[off..off + 4].copy_from_slice(&val.to_le_bytes());
             self.invalidate_icache_addr(addr, 4);
+            self.invalidate_competing_reservations(addr);
             if self.tohost_addr == Some(addr) && val != 0 {
                 self.tohost_value = Some(val);
             }
@@ -523,6 +614,13 @@ impl Bus {
                 self.finish_virtio_write(dma);
                 Ok(())
             }
+            VIRTIO_NET_BASE..=VIRTIO_NET_END => {
+                let dma = self
+                    .virtio_net
+                    .write32(addr - VIRTIO_NET_BASE, val, &mut self.ram);
+                self.finish_virtio_write(dma);
+                Ok(())
+            }
             _ => Err(Trap::StoreAccessFault(addr)),
         }
     }
@@ -532,6 +630,8 @@ impl Bus {
         if dma_wrote_ram {
             self.invalidate_icache_all();
             self.dma_touched = true;
+            self.smp_reservations = [None; MAX_HARTS];
+            self.smp_res_mask = 0;
         }
         self.sync_irqs(false);
     }

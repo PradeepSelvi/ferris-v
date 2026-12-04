@@ -7,26 +7,29 @@ use std::thread;
 
 use rv32ima_rs::bus::{
     Bus, MachineKind, CLINT_BASE, PLIC_BASE, RAM_BASE, RTC_BASE, SIFIVE_TEST_BASE, SYSCON_BASE,
-    SYSCON_POWEROFF, SYSCON_REBOOT, UART_BASE, VIRTIO_9P_BASE, VIRTIO_BASE, VIRTIO_RNG_BASE,
-    VIRT_CLINT_BASE,
+    SYSCON_POWEROFF, SYSCON_REBOOT, UART_BASE, VIRTIO_9P_BASE, VIRTIO_BASE, VIRTIO_NET_BASE,
+    VIRTIO_RNG_BASE, VIRT_CLINT_BASE,
 };
-use rv32ima_rs::cpu::{Cpu, PRIV_MACHINE, PRIV_SUPERVISOR, PRIV_USER};
+use rv32ima_rs::cpu::{Cpu, Machine, PRIV_MACHINE, PRIV_SUPERVISOR, PRIV_USER};
 use rv32ima_rs::csr::{
-    addr as csr_addr, MCONTROL_EXEC, MCONTROL_LOAD, MENVCFGH_STCE, MIP_SEIP, MIP_STIP, MSTATUS_TSR,
-    MSTATUS_TVM, MSTATUS_TW,
+    addr as csr_addr, MCONTROL_EXEC, MCONTROL_LOAD, MENVCFGH_STCE, MIP_SEIP, MIP_STIP,
+    MSTATUS_FS_DIRTY, MSTATUS_FS_MASK, MSTATUS_TSR, MSTATUS_TVM, MSTATUS_TW,
 };
 use rv32ima_rs::decode;
 use rv32ima_rs::disasm;
 use rv32ima_rs::elf;
 use rv32ima_rs::fdt::{self, FdtConfig};
+use rv32ima_rs::fpu;
 use rv32ima_rs::gdb;
 use rv32ima_rs::mmu::{AccessType, Mmu};
 use rv32ima_rs::pmp::Pmp;
 use rv32ima_rs::rvc;
+use rv32ima_rs::slirp::{self, NetMode, GATEWAY_IP, GATEWAY_MAC, GUEST_IP, GUEST_MAC};
 use rv32ima_rs::snapshot;
 use rv32ima_rs::uart::Uart8250;
 use rv32ima_rs::virtio::VirtioBlk;
 use rv32ima_rs::virtio_9p::Virtio9p;
+use rv32ima_rs::virtio_net::VirtioNet;
 use rv32ima_rs::virtio_rng::VirtioRng;
 
 // --- Minimal RV32IMA Instruction Encoders for Self-Contained Tests ---
@@ -1243,12 +1246,16 @@ fn fdt_auto_generates_valid_mini_and_virt_dtbs() {
     let dtb_virt = fdt::generate_dtb(&FdtConfig {
         machine: MachineKind::Virt,
         ram_size: 64 * 1024 * 1024,
+        smp_cpus: 1,
         enable_c: true,
+        enable_f: true,
+        enable_d: true,
         enable_b: true,
         enable_zicond: true,
         has_disk: true,
         has_rng: true,
         has_9p: true,
+        has_net: true,
         bootargs: Some("console=ttyS0 root=/dev/vda rw"),
         initrd: Some((0x8300_0000, 0x8310_0000)),
     });
@@ -1263,7 +1270,7 @@ fn fdt_auto_generates_valid_mini_and_virt_dtbs() {
     );
     assert_eq!(u32::from_be_bytes(dtb_virt[20..24].try_into().unwrap()), 17);
     assert!(dtb_virt.windows(9).any(|w| w == b"riscv,sv3"));
-    assert!(dtb_virt.windows(8).any(|w| w == b"rv32imac"));
+    assert!(dtb_virt.windows(10).any(|w| w == b"rv32imafdc"));
     assert!(dtb_virt.windows(16).any(|w| w == b"_zba_zbb_zbs_zic"));
     assert!(dtb_virt.windows(19).any(|w| w == b"google,goldfish-rtc"));
     assert!(dtb_virt.windows(10).any(|w| w == b"virtio,mmi"));
@@ -1273,12 +1280,16 @@ fn fdt_auto_generates_valid_mini_and_virt_dtbs() {
     let dtb_mini = fdt::generate_dtb(&FdtConfig {
         machine: MachineKind::Mini,
         ram_size: 64 * 1024 * 1024,
+        smp_cpus: 1,
         enable_c: false,
+        enable_f: false,
+        enable_d: false,
         enable_b: false,
         enable_zicond: false,
         has_disk: false,
         has_rng: false,
         has_9p: false,
+        has_net: false,
         bootargs: None,
         initrd: None,
     });
@@ -1559,6 +1570,110 @@ fn gdb_rsp_csr_xml_vcont_binary_x_and_watchpoints() {
         format!("T05watch:{:x};", RAM_BASE + 0x40)
     );
 
+    send_raw(&mut cli, b"k");
+    drop(cli);
+    srv.join().unwrap().unwrap();
+}
+
+#[test]
+fn rv32f_rv32d_fpu_rvc_nanbox_mstatus_fs_and_gdb_xml() {
+    // 1. mstatus.FS == 0 traps FP access as IllegalInstruction (mcause = 2)
+    let mut cpu = Cpu::new(Bus::with_ram_size(
+        64 * 1024,
+        Uart8250::new_headless(None, None),
+    ));
+    cpu.set_enable_d(true);
+    cpu.set_enable_c(true);
+    assert_eq!(cpu.csr.mstatus & MSTATUS_FS_MASK, 0);
+    // fmv.w.x f1, x10 (0xF005_00D3)
+    cpu.bus.write32(RAM_BASE, 0xF005_00D3).unwrap();
+    cpu.bus
+        .write32(RAM_BASE + 0x40, enc_csr(csr_addr::MCAUSE, 0, 2, 11))
+        .unwrap();
+    cpu.csr.mtvec = RAM_BASE + 0x40;
+    cpu.run_steps(2);
+    assert_eq!(cpu.reg(11), 2);
+
+    // 2. Enable FS = Initial (1 << 13), run F/D instructions, verify NaN-boxing & FS Dirty
+    let mut cpu2 = Cpu::new(Bus::with_ram_size(
+        64 * 1024,
+        Uart8250::new_headless(None, None),
+    ));
+    cpu2.set_enable_d(true);
+    cpu2.set_enable_c(true);
+    cpu2.csr.mstatus |= 1 << 13; // FS = Initial
+    cpu2.regs[10] = 3; // x10 = 3
+    cpu2.regs[11] = 2; // x11 = 2
+    let prog = [
+        // fcvt.s.w f1, x10 (3.0f) -> f7=0x68, rs2=0, rs1=10, rm=0, rd=1, op=0x53
+        enc_r(0x68, 0, 10, 0, 1, 0x53),
+        // fcvt.s.w f2, x11 (2.0f)
+        enc_r(0x68, 0, 11, 0, 2, 0x53),
+        // fmadd.s f3, f1, f2, f1 (3.0*2.0 + 3.0 = 9.0f = 0x4110_0000)
+        (1 << 27) | (2 << 20) | (1 << 15) | (3 << 7) | 0x43,
+        // fcvt.d.s f4, f3 (9.0d = 0x4022_0000_0000_0000)
+        enc_r(0x21, 0, 3, 0, 4, 0x53),
+        // fsqrt.d f5, f4 (3.0d = 0x4008_0000_0000_0000)
+        enc_r(0x2D, 0, 4, 0, 5, 0x53),
+        // fcvt.w.d x12, f5, rtz (3)
+        enc_r(0x61, 0, 5, 1, 12, 0x53),
+        // fmv.x.w x13, f3 (0x4110_0000)
+        enc_r(0x70, 0, 3, 0, 13, 0x53),
+    ];
+    for (i, w) in prog.iter().enumerate() {
+        cpu2.bus.write32(RAM_BASE + (i as u32) * 4, *w).unwrap();
+    }
+    cpu2.run_steps(prog.len() as u64);
+    assert_eq!(cpu2.csr.mstatus & MSTATUS_FS_MASK, MSTATUS_FS_DIRTY);
+    assert_eq!(cpu2.reg(12), 3);
+    assert_eq!(cpu2.reg(13), 0x4110_0000);
+    assert_eq!(cpu2.fprs[3], fpu::box_f32(0x4110_0000));
+    assert_eq!(cpu2.fprs[5], 3.0f64.to_bits());
+
+    // Verify compressed C.FSD + C.FLD roundtrip + NaN-box rejection when unboxed
+    assert_eq!(fpu::unbox_f32(0x4008_0000_0000_0000), fpu::CANON_QNAN_F32);
+    let c_fsd = 0xA000u16 | (1 << 2); // C.FSD f9, 0(x8)
+    let c_fld = 0x2000u16 | (2 << 2); // C.FLD f10, 0(x8)
+    assert!(rvc::expand_fd(c_fsd, true, true).is_some());
+    assert!(rvc::expand_fd(c_fld, true, true).is_some());
+
+    // 3. GDB RSP target.xml includes fpu.xml and 64-bit f5 register reads 3.0d
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        gdb::serve_stream(&mut cpu2, stream)
+    });
+    let mut cli = TcpStream::connect(addr).unwrap();
+    let send_raw = |s: &mut TcpStream, body: &[u8]| {
+        let csum: u8 = body.iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        s.write_all(b"$").unwrap();
+        s.write_all(body).unwrap();
+        s.write_all(format!("#{csum:02x}").as_bytes()).unwrap();
+    };
+    let recv_pkt = |s: &mut TcpStream| -> String {
+        let mut b = [0u8; 1];
+        let mut out = String::new();
+        while s.read(&mut b).unwrap() == 1 {
+            if b[0] == b'$' {
+                out.clear();
+                while s.read(&mut b).unwrap() == 1 && b[0] != b'#' {
+                    out.push(b[0] as char);
+                }
+                let mut cs = [0u8; 2];
+                s.read_exact(&mut cs).unwrap();
+                return out;
+            }
+        }
+        out
+    };
+    send_raw(&mut cli, b"qXfer:features:read:target.xml:0,fff");
+    assert!(recv_pkt(&mut cli).contains("fpu.xml"));
+    send_raw(&mut cli, b"qXfer:features:read:fpu.xml:0,fff");
+    assert!(recv_pkt(&mut cli).contains("bitsize=\"64\""));
+    // f5 = regnum 33 + 5 = 38 = 0x26 -> 3.0f64.to_le_bytes() = 0000000000000840
+    send_raw(&mut cli, b"p26");
+    assert_eq!(recv_pkt(&mut cli), "0000000000000840");
     send_raw(&mut cli, b"k");
     drop(cli);
     srv.join().unwrap().unwrap();
@@ -1984,4 +2099,390 @@ fn vm_snapshot_and_gdb_rcmd_monitor() {
     send_raw(&mut cli, b"k");
     drop(cli);
     srv.join().unwrap().unwrap();
+}
+
+#[test]
+fn smp_multi_hart_ipi_lr_sc_plic_snapshot_fdt_and_gdb() {
+    // 1. Multi-hart mhartid check + CLINT MSIP IPI wakeup from WFI
+    let mut m = Machine::new(
+        Bus::with_ram_size(128 * 1024, Uart8250::new_headless(None, None)),
+        2,
+    );
+    let mhartid_csr = enc_csr(csr_addr::MHARTID, 0, 2, 10); // CSRR x10, mhartid
+    assert_eq!(m.harts[0].csr.mhartid, 0);
+    assert_eq!(m.harts[1].csr.mhartid, 1);
+
+    // Boot both harts: read mhartid into x10; branch to hart0/hart1 path.
+    // 0x00: CSRR x10, mhartid
+    // 0x04: BNE x10, x0, +24 (to 0x1C)
+    // --- hart 0 ---
+    // 0x08: LUI x1, 0x02000 (CLINT_BASE)
+    // 0x0C: ADDI x2, x0, 1
+    // 0x10: SW x2, 4(x1)   -> sets MSIP for hart 1!
+    // 0x14: WFI
+    // 0x18: JAL x0, -4
+    // --- hart 1 ---
+    // 0x1C: ADDI x3, x0, 8 (MIP_MSIP = 1 << 3)
+    // 0x20: CSRW mie, x3
+    // 0x24: LUI x4, 0x80001 -> mtvec / target
+    // 0x28: ADDI x4, x4, 0 (actually use 0x8000_0040 for shared buf and 0x8000_0034 for trap)
+    // Simplify: enable MIE (mstatus.MIE=8) + mie.MSIE=8, set mtvec=0x8000_0034, wait in WFI,
+    // trap handler clears MSIP for hart 1, writes 0xBEEF_1111 to 0x8000_0400, halts via WFI.
+    let prog = [
+        mhartid_csr,                  // 0x00: x10 = mhartid
+        enc_b(0x1C - 0x04, 0, 10, 1), // 0x04: BNE x10, x0, +24 -> 0x1C
+        enc_u(CLINT_BASE, 1, 0x37),   // 0x08: LUI x1, CLINT_BASE
+        enc_i(1, 0, 0, 2, 0x13),      // 0x0C: ADDI x2, x0, 1
+        enc_s(4, 2, 1, 2, 0x23),      // 0x10: SW x2, 4(x1) (msips[1] = 1)
+        0x1050_0073,                  // 0x14: WFI
+        enc_j(-4, 0),                 // 0x18: loop
+        // hart 1 @ 0x1C:
+        enc_u(RAM_BASE, 5, 0x37),            // 0x1C: LUI x5, RAM_BASE
+        enc_i(0x38, 5, 0, 5, 0x13),          // 0x20: ADDI x5, x5, 0x38 (trap handler)
+        enc_csr(csr_addr::MTVEC, 5, 1, 0),   // 0x24: CSRW mtvec, x5
+        enc_i(8, 0, 0, 3, 0x13),             // 0x28: ADDI x3, x0, 8 (MSIP/MIE bit 3)
+        enc_csr(csr_addr::MIE, 3, 1, 0),     // 0x2C: CSRW mie, x3
+        enc_csr(csr_addr::MSTATUS, 3, 1, 0), // 0x30: CSRW mstatus, x3
+        0x1050_0073,                         // 0x34: WFI (trap vector will be 0x38!)
+        // trap handler @ 0x38:
+        enc_u(CLINT_BASE, 6, 0x37),  // 0x38: LUI x6, CLINT_BASE
+        enc_s(4, 0, 6, 2, 0x23),     // 0x3C: SW x0, 4(x6) (clear MSIP[1])
+        enc_u(RAM_BASE, 7, 0x37),    // 0x40: LUI x7, RAM_BASE
+        enc_i(0x2A, 0, 0, 8, 0x13),  // 0x44: ADDI x8, x0, 0x2A
+        enc_s(0x400, 8, 7, 2, 0x23), // 0x48: SW x8, 0x400(x7)
+        0x1050_0073,                 // 0x4C: WFI
+    ];
+    for (i, w) in prog.iter().enumerate() {
+        m.bus.write32(RAM_BASE + (i as u32) * 4, *w).unwrap();
+    }
+    m.run_round(32);
+    assert_eq!(m.harts[0].reg(10), 0);
+    assert_eq!(m.harts[1].reg(10), 1);
+    assert_eq!(m.bus.read32(RAM_BASE + 0x400).unwrap(), 0x2A);
+
+    // 2. Cross-hart LR.W / SC.W invalidation
+    let mut m_amo = Machine::new(
+        Bus::with_ram_size(64 * 1024, Uart8250::new_headless(None, None)),
+        2,
+    );
+    let shared_word = RAM_BASE + 0x200;
+    m_amo.bus.write32(shared_word, 0x1111_2222).unwrap();
+    // Hart 0: LR.W x2, (x1); SC.W x3, x4, (x1)
+    m_amo.harts[0].regs[1] = shared_word;
+    m_amo.harts[0].regs[4] = 0x3333_4444;
+    m_amo.bus.write32(RAM_BASE, enc_amo(0x02, 0, 1, 2)).unwrap(); // LR.W
+    m_amo
+        .bus
+        .write32(RAM_BASE + 4, enc_amo(0x03, 4, 1, 3))
+        .unwrap(); // SC.W
+                   // Hart 1: SW x6, 0(x5) to same word
+    m_amo.harts[1].pc = RAM_BASE + 0x20;
+    m_amo.harts[1].regs[5] = shared_word;
+    m_amo.harts[1].regs[6] = 0xCAFE_BABE;
+    m_amo
+        .bus
+        .write32(RAM_BASE + 0x20, enc_s(0, 6, 5, 2, 0x23))
+        .unwrap();
+
+    m_amo.step_hart(0); // hart 0 LR.W -> reservation acquired
+    assert_eq!(m_amo.harts[0].reg(2), 0x1111_2222);
+    assert_eq!(m_amo.bus.smp_reservations[0], Some(shared_word));
+
+    m_amo.step_hart(1); // hart 1 SW -> invalidates hart 0 reservation!
+    assert_eq!(m_amo.bus.smp_reservations[0], None);
+
+    m_amo.step_hart(0); // hart 0 SC.W -> MUST fail with rd=1!
+    assert_eq!(m_amo.harts[0].reg(3), 1);
+    assert_eq!(m_amo.bus.read32(shared_word).unwrap(), 0xCAFE_BABE);
+
+    // 3. Multi-context PLIC isolation: enable UART IRQ 10 on context 3 (hart 1 S-mode) only
+    m_amo.bus.plic.write32(4 * 10, 1); // priority[10] = 1
+    m_amo.bus.plic.write32(0x2180, 1 << 10); // context 3 enable bit 10 (0x2000 + 3*0x80)
+    m_amo.bus.plic.write32(0x200000 + 3 * 0x1000, 0); // context 3 threshold = 0
+    m_amo.bus.uart.write8(1, 0x02); // IER.ETBEI -> THRE IRQ pending
+    m_amo.bus.sync_irqs(false);
+    assert_eq!(m_amo.bus.plic.hart_eip(0), (false, false));
+    assert_eq!(m_amo.bus.plic.hart_eip(1), (false, true));
+
+    // 4. SMP FDT generation (4 harts)
+    let dtb = fdt::generate_dtb(&FdtConfig {
+        machine: MachineKind::Virt,
+        ram_size: 64 * 1024 * 1024,
+        smp_cpus: 4,
+        enable_c: true,
+        enable_f: false,
+        enable_d: false,
+        enable_b: false,
+        enable_zicond: false,
+        has_disk: false,
+        has_rng: true,
+        has_9p: false,
+        has_net: false,
+        bootargs: None,
+        initrd: None,
+    });
+    for node in [b"cpu@0", b"cpu@1", b"cpu@2", b"cpu@3"] {
+        assert!(dtb.windows(5).any(|w| w == node));
+    }
+
+    // 5. FVSNAP03 multi-hart snapshot save/restore
+    let snap = std::env::temp_dir().join("ferris_v_smp_test.snap");
+    snapshot::save_machine_snapshot(&m_amo, &snap).unwrap();
+    let mut m_restored = Machine::new(
+        Bus::with_ram_size(16 * 1024, Uart8250::new_headless(None, None)),
+        1,
+    );
+    snapshot::load_machine_snapshot(&mut m_restored, &snap).unwrap();
+    let _ = fs::remove_file(&snap);
+    assert_eq!(m_restored.harts.len(), 2);
+    assert_eq!(m_restored.harts[1].reg(6), 0xCAFE_BABE);
+    assert_eq!(m_restored.bus.read32(shared_word).unwrap(), 0xCAFE_BABE);
+
+    // 6. GDB RSP multi-thread protocol (`qfThreadInfo`, `qC`, `Hg`, `k`)
+    m_restored.harts[0].pc = RAM_BASE + 0x10;
+    m_restored.harts[1].pc = RAM_BASE + 0x44;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        gdb::serve_machine_stream(&mut m_restored, stream)
+    });
+    let mut cli = TcpStream::connect(addr).unwrap();
+    let send_raw = |s: &mut TcpStream, body: &[u8]| {
+        let csum: u8 = body.iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        s.write_all(b"$").unwrap();
+        s.write_all(body).unwrap();
+        s.write_all(format!("#{csum:02x}").as_bytes()).unwrap();
+    };
+    let recv_pkt = |s: &mut TcpStream| -> String {
+        let mut b = [0u8; 1];
+        let mut out = String::new();
+        while s.read(&mut b).unwrap() == 1 {
+            if b[0] == b'$' {
+                out.clear();
+                while s.read(&mut b).unwrap() == 1 && b[0] != b'#' {
+                    out.push(b[0] as char);
+                }
+                let mut cs = [0u8; 2];
+                s.read_exact(&mut cs).unwrap();
+                return out;
+            }
+        }
+        out
+    };
+    send_raw(&mut cli, b"qfThreadInfo");
+    assert_eq!(recv_pkt(&mut cli), "m1,2");
+    send_raw(&mut cli, b"qsThreadInfo");
+    assert_eq!(recv_pkt(&mut cli), "l");
+    send_raw(&mut cli, b"qC");
+    assert_eq!(recv_pkt(&mut cli), "QC1");
+    send_raw(&mut cli, b"Hg2");
+    assert_eq!(recv_pkt(&mut cli), "OK");
+    send_raw(&mut cli, b"qC");
+    assert_eq!(recv_pkt(&mut cli), "QC2");
+    send_raw(&mut cli, b"p20"); // PC (regnum 32 = 0x20) of thread 2 (hart 1)
+    let le = (RAM_BASE + 0x44).to_le_bytes();
+    assert_eq!(
+        recv_pkt(&mut cli),
+        format!("{:02x}{:02x}{:02x}{:02x}", le[0], le[1], le[2], le[3])
+    );
+    send_raw(&mut cli, b"k");
+    drop(cli);
+    srv.join().unwrap().unwrap();
+}
+
+#[test]
+fn virtio_net_slirp_and_loopback_tests() {
+    // Helper to configure queue `q_sel` on VirtIO-Net MMIO at VIRTIO_NET_BASE.
+    let setup_queue = |bus: &mut Bus, q_sel: u32, base: u32| {
+        let desc = base;
+        let avail = base + 0x200;
+        let used = base + 0x400;
+        bus.write32(VIRTIO_NET_BASE + 0x030, q_sel).unwrap();
+        assert_eq!(bus.read32(VIRTIO_NET_BASE + 0x034).unwrap(), 128);
+        bus.write32(VIRTIO_NET_BASE + 0x038, 8).unwrap();
+        bus.write32(VIRTIO_NET_BASE + 0x080, desc).unwrap();
+        bus.write32(VIRTIO_NET_BASE + 0x084, 0).unwrap();
+        bus.write32(VIRTIO_NET_BASE + 0x090, avail).unwrap();
+        bus.write32(VIRTIO_NET_BASE + 0x094, 0).unwrap();
+        bus.write32(VIRTIO_NET_BASE + 0x0A0, used).unwrap();
+        bus.write32(VIRTIO_NET_BASE + 0x0A4, 0).unwrap();
+        bus.write32(VIRTIO_NET_BASE + 0x044, 1).unwrap();
+    };
+    let post_desc = |bus: &mut Bus, base: u32, slot: u16, buf: u32, len: u32, write: bool| {
+        let desc = base + (slot as u32) * 16;
+        bus.write32(desc, buf).unwrap();
+        bus.write32(desc + 4, 0).unwrap();
+        bus.write32(desc + 8, len).unwrap();
+        bus.write16(desc + 12, if write { 2 } else { 0 }).unwrap();
+        bus.write16(desc + 14, 0).unwrap();
+        let avail = base + 0x200;
+        let idx = bus.read16(avail + 2).unwrap();
+        bus.write16(avail + 4 + ((idx % 8) as u32) * 2, slot)
+            .unwrap();
+        bus.write16(avail + 2, idx.wrapping_add(1)).unwrap();
+    };
+
+    // 1. Loopback MMIO roundtrip
+    let mut bus = Bus::with_ram_size(512 * 1024, Uart8250::new_headless(None, None));
+    bus.virtio_net = VirtioNet::with_mode(NetMode::Loopback).unwrap();
+    assert_eq!(bus.read32(VIRTIO_NET_BASE).unwrap(), 0x7472_6976);
+    assert_eq!(bus.read32(VIRTIO_NET_BASE + 0x008).unwrap(), 1); // DeviceID = Net
+    for (i, &b) in GUEST_MAC.iter().enumerate() {
+        assert_eq!(bus.read8(VIRTIO_NET_BASE + 0x100 + i as u32).unwrap(), b);
+    }
+    assert_eq!(bus.read16(VIRTIO_NET_BASE + 0x106).unwrap(), 1); // LINK_UP
+
+    let rx_q = RAM_BASE + 0x1000;
+    let tx_q = RAM_BASE + 0x2000;
+    let rx_buf = RAM_BASE + 0x4000;
+    let tx_buf = RAM_BASE + 0x5000;
+    setup_queue(&mut bus, 0, rx_q);
+    setup_queue(&mut bus, 1, tx_q);
+    post_desc(&mut bus, rx_q, 0, rx_buf, 1600, true);
+
+    let mut test_pkt = [0u8; 12 + 14 + 4];
+    test_pkt[12..18].copy_from_slice(&[0xFF; 6]);
+    test_pkt[18..24].copy_from_slice(&GUEST_MAC);
+    test_pkt[24..26].copy_from_slice(&0x88B5u16.to_be_bytes());
+    test_pkt[26..30].copy_from_slice(b"PING");
+    for (i, &b) in test_pkt.iter().enumerate() {
+        bus.write8(tx_buf + i as u32, b).unwrap();
+    }
+    post_desc(&mut bus, tx_q, 0, tx_buf, test_pkt.len() as u32, false);
+    bus.write32(VIRTIO_NET_BASE + 0x050, 1).unwrap(); // kick TX
+    assert!(bus.dma_touched);
+    assert_eq!(bus.read16(rx_q + 0x402).unwrap(), 1); // RX used_idx == 1
+    assert_eq!(bus.read32(rx_q + 0x408).unwrap(), test_pkt.len() as u32);
+    assert_eq!(
+        bus.read32(rx_buf + 26).unwrap(),
+        u32::from_le_bytes(*b"PING")
+    );
+    assert!(bus.virtio_net.irq_pending());
+    assert!(bus.plic.snapshot_raw().1 & (1 << 4) != 0);
+
+    // 2. SLIRP backend: ARP, DHCP, ICMP echo, and live TCP echo over localhost
+    let mut slirp = slirp::SlirpBackend::new(slirp::parse_net_spec("user").unwrap()).unwrap();
+
+    // ARP request for GATEWAY_IP
+    let mut arp = Vec::new();
+    arp.extend_from_slice(&[0xFF; 6]);
+    arp.extend_from_slice(&GUEST_MAC);
+    arp.extend_from_slice(&0x0806u16.to_be_bytes());
+    arp.extend_from_slice(&1u16.to_be_bytes());
+    arp.extend_from_slice(&0x0800u16.to_be_bytes());
+    arp.extend_from_slice(&[6, 4]);
+    arp.extend_from_slice(&1u16.to_be_bytes()); // REQUEST
+    arp.extend_from_slice(&GUEST_MAC);
+    arp.extend_from_slice(&GUEST_IP);
+    arp.extend_from_slice(&[0u8; 6]);
+    arp.extend_from_slice(&GATEWAY_IP);
+    slirp.tx_frame(&arp);
+    let arp_reply = slirp.next_rx().expect("expected ARP reply");
+    assert_eq!(&arp_reply[6..12], &GATEWAY_MAC);
+    assert_eq!(u16::from_be_bytes([arp_reply[20], arp_reply[21]]), 2); // REPLY
+
+    // DHCP DISCOVER -> OFFER
+    let mut dhcp_frame = vec![0u8; 14 + 20 + 8 + 244];
+    dhcp_frame[..6].copy_from_slice(&[0xFF; 6]);
+    dhcp_frame[6..12].copy_from_slice(&GUEST_MAC);
+    dhcp_frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+    dhcp_frame[14] = 0x45;
+    let total_len = (20 + 8 + 244) as u16;
+    dhcp_frame[16..18].copy_from_slice(&total_len.to_be_bytes());
+    dhcp_frame[23] = 17; // UDP
+    dhcp_frame[30..34].copy_from_slice(&[255; 4]);
+    dhcp_frame[34..36].copy_from_slice(&68u16.to_be_bytes());
+    dhcp_frame[36..38].copy_from_slice(&67u16.to_be_bytes());
+    dhcp_frame[38..40].copy_from_slice(&(8 + 244u16).to_be_bytes());
+    dhcp_frame[42] = 1; // BOOTREQUEST
+    dhcp_frame[43] = 1;
+    dhcp_frame[44] = 6;
+    dhcp_frame[46..50].copy_from_slice(&0x1234_5678u32.to_be_bytes());
+    dhcp_frame[42 + 236..42 + 240].copy_from_slice(b"\x63\x82\x53\x63");
+    dhcp_frame[42 + 240..42 + 244].copy_from_slice(&[53, 1, 1, 255]); // DISCOVER
+    slirp.tx_frame(&dhcp_frame);
+    let dhcp_offer = slirp.next_rx().expect("expected DHCP OFFER");
+    assert_eq!(&dhcp_offer[42 + 16..42 + 20], &GUEST_IP);
+
+    // ICMP Echo Request -> Reply
+    let mut icmp_frame = vec![0u8; 14 + 20 + 12];
+    icmp_frame[..6].copy_from_slice(&GATEWAY_MAC);
+    icmp_frame[6..12].copy_from_slice(&GUEST_MAC);
+    icmp_frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+    icmp_frame[14] = 0x45;
+    icmp_frame[16..18].copy_from_slice(&32u16.to_be_bytes());
+    icmp_frame[23] = 1; // ICMP
+    icmp_frame[26..30].copy_from_slice(&GUEST_IP);
+    icmp_frame[30..34].copy_from_slice(&GATEWAY_IP);
+    icmp_frame[34] = 8; // Echo request
+    icmp_frame[38..46].copy_from_slice(b"\x00\x01\x00\x02ECHO");
+    slirp.tx_frame(&icmp_frame);
+    let icmp_reply = slirp.next_rx().expect("expected ICMP echo reply");
+    assert_eq!(icmp_reply[34], 0); // Echo reply
+    assert_eq!(slirp::internet_checksum(&icmp_reply[14..34]), 0);
+    assert_eq!(slirp::internet_checksum(&icmp_reply[34..]), 0);
+
+    // TCP echo over SLIRP NAT to local TcpListener (via 10.0.2.2 -> 127.0.0.1)
+    let tcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let srv_port = tcp_listener.local_addr().unwrap().port();
+    let srv_handle = thread::spawn(move || {
+        let (mut sock, _) = tcp_listener.accept().unwrap();
+        let mut buf = [0u8; 5];
+        sock.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"hello");
+        sock.write_all(b"world").unwrap();
+    });
+
+    let build_guest_tcp =
+        |sport: u16, dport: u16, seq: u32, ack: u32, flags: u8, payload: &[u8]| {
+            let mut frame = vec![0u8; 14 + 20 + 20 + payload.len()];
+            frame[..6].copy_from_slice(&GATEWAY_MAC);
+            frame[6..12].copy_from_slice(&GUEST_MAC);
+            frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+            frame[14] = 0x45;
+            frame[16..18].copy_from_slice(&((40 + payload.len()) as u16).to_be_bytes());
+            frame[23] = 6; // TCP
+            frame[26..30].copy_from_slice(&GUEST_IP);
+            frame[30..34].copy_from_slice(&GATEWAY_IP);
+            frame[34..36].copy_from_slice(&sport.to_be_bytes());
+            frame[36..38].copy_from_slice(&dport.to_be_bytes());
+            frame[38..42].copy_from_slice(&seq.to_be_bytes());
+            frame[42..46].copy_from_slice(&ack.to_be_bytes());
+            frame[46] = 0x50;
+            frame[47] = flags;
+            frame[48..50].copy_from_slice(&65535u16.to_be_bytes());
+            frame[54..].copy_from_slice(payload);
+            frame
+        };
+
+    slirp.tx_frame(&build_guest_tcp(45000, srv_port, 1000, 0, 0x02, &[])); // SYN
+    let syn_ack = slirp.next_rx().expect("expected SYN-ACK");
+    assert_eq!(syn_ack[47], 0x12);
+    let host_isn = u32::from_be_bytes(syn_ack[38..42].try_into().unwrap());
+    slirp.tx_frame(&build_guest_tcp(
+        45000,
+        srv_port,
+        1001,
+        host_isn.wrapping_add(1),
+        0x18,
+        b"hello",
+    ));
+    let _ack = slirp.next_rx().expect("expected ACK for hello");
+
+    let mut received_world = Vec::new();
+    for _ in 0..100 {
+        slirp.poll();
+        while let Some(pkt) = slirp.next_rx() {
+            if pkt.len() > 54 && (pkt[47] & 0x08) != 0 {
+                received_world.extend_from_slice(&pkt[54..]);
+            }
+        }
+        if !received_world.is_empty() {
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(&received_world, b"world");
+    srv_handle.join().unwrap();
 }

@@ -3,12 +3,13 @@
 use crate::bus::{Bus, SysconAction, ICACHE_MASK, ICACHE_SIZE, RAM_BASE};
 use crate::csr::{
     addr as csr_addr, CsrFile, MCONTROL_EXEC, MCONTROL_LOAD, MCONTROL_STORE, MENVCFGH_STCE,
-    MIP_MEIP, MIP_MSIP, MIP_MTIP, MIP_SEIP, MIP_SSIP, MIP_STIP, MISA_RV32IMA, MISA_RV32IMAC,
-    MSTATUS_MIE, MSTATUS_MPIE, MSTATUS_MPP_MASK, MSTATUS_MPRV, MSTATUS_SIE, MSTATUS_SPIE,
-    MSTATUS_SPP, MSTATUS_TSR, MSTATUS_TVM, MSTATUS_TW,
+    MIP_MEIP, MIP_MSIP, MIP_MTIP, MIP_SEIP, MIP_SSIP, MIP_STIP, MISA_BIT_C, MISA_BIT_D, MISA_BIT_F,
+    MISA_RV32IMA, MSTATUS_FS_DIRTY, MSTATUS_FS_MASK, MSTATUS_MIE, MSTATUS_MPIE, MSTATUS_MPP_MASK,
+    MSTATUS_MPRV, MSTATUS_SIE, MSTATUS_SPIE, MSTATUS_SPP, MSTATUS_TSR, MSTATUS_TVM, MSTATUS_TW,
 };
 use crate::decode;
 use crate::disasm;
+use crate::fpu;
 use crate::mmu::{AccessType, Mmu};
 use crate::rvc;
 use crate::trap::Trap;
@@ -154,6 +155,19 @@ pub enum DecodedOp {
         rs1: u8,
         csr: u16,
     },
+    LoadFp {
+        f3: u8,
+        rd: u8,
+        rs1: u8,
+        offset: u32,
+    },
+    StoreFp {
+        f3: u8,
+        rs1: u8,
+        rs2: u8,
+        offset: u32,
+    },
+    Fp,
     Illegal,
 }
 
@@ -167,6 +181,7 @@ struct CachedInst {
 /// RV32IMA/IMAC processor state supporting M, S, and U privilege modes + Sv32 MMU.
 pub struct Cpu {
     pub regs: [u32; 32],
+    pub fprs: [u64; 32],
     pub pc: u32,
     pub csr: CsrFile,
     pub bus: Bus,
@@ -179,6 +194,8 @@ pub struct Cpu {
     pub instret: u64,
     pub cache_enabled: bool,
     pub enable_c: bool,
+    pub enable_f: bool,
+    pub enable_d: bool,
     pub enable_b: bool,
     pub enable_zicond: bool,
     pub trace: bool,
@@ -200,6 +217,7 @@ impl Cpu {
     pub fn new(bus: Bus) -> Self {
         Self {
             regs: [0; 32],
+            fprs: [0; 32],
             pc: RAM_BASE,
             csr: CsrFile::new(),
             bus,
@@ -212,6 +230,8 @@ impl Cpu {
             instret: 0,
             cache_enabled: true,
             enable_c: false,
+            enable_f: false,
+            enable_d: false,
             enable_b: false,
             enable_zicond: false,
             trace: false,
@@ -230,12 +250,44 @@ impl Cpu {
         }
     }
 
+    fn sync_misa(&mut self) {
+        let mut misa = MISA_RV32IMA;
+        if self.enable_c {
+            misa |= MISA_BIT_C;
+        }
+        if self.enable_f {
+            misa |= MISA_BIT_F;
+        }
+        if self.enable_d {
+            misa |= MISA_BIT_D;
+        }
+        self.csr.misa = misa;
+        self.csr.ialign_mask = if self.enable_c { !0x1 } else { !0x3 };
+        self.bus.invalidate_icache_all();
+    }
+
     /// Enables or disables the RV32C (16-bit compressed instructions) extension.
     pub fn set_enable_c(&mut self, enable: bool) {
         self.enable_c = enable;
-        self.csr.misa = if enable { MISA_RV32IMAC } else { MISA_RV32IMA };
-        self.csr.ialign_mask = if enable { !0x1 } else { !0x3 };
-        self.bus.invalidate_icache_all();
+        self.sync_misa();
+    }
+
+    /// Enables or disables the RV32F (single-precision floating-point) extension.
+    pub fn set_enable_f(&mut self, enable: bool) {
+        self.enable_f = enable;
+        if !enable {
+            self.enable_d = false;
+        }
+        self.sync_misa();
+    }
+
+    /// Enables or disables the RV32D (double-precision floating-point, implies RV32F) extension.
+    pub fn set_enable_d(&mut self, enable: bool) {
+        self.enable_d = enable;
+        if enable {
+            self.enable_f = true;
+        }
+        self.sync_misa();
     }
 
     /// Enables or disables the `Zba`/`Zbb`/`Zbs` bit-manipulation extensions.
@@ -432,7 +484,7 @@ impl Cpu {
     #[inline(never)]
     fn trace_inst(&self, ir: u32, inst_len: u8) {
         let dis = if inst_len == 2 {
-            if let Some(exp) = rvc::expand(ir as u16) {
+            if let Some(exp) = rvc::expand_fd(ir as u16, self.enable_f, self.enable_d) {
                 format!("c: {}", disasm::disassemble(exp, self.pc))
             } else {
                 format!(".half {ir:#06x}")
@@ -578,7 +630,7 @@ impl Cpu {
         }
         let lo = self.bus.fetch16(pa)?;
         if (lo & 0x3) != 0x3 {
-            let op = match rvc::expand(lo) {
+            let op = match rvc::expand_fd(lo, self.enable_f, self.enable_d) {
                 Some(expanded) => decode_op(expanded),
                 None => DecodedOp::Illegal,
             };
@@ -807,6 +859,23 @@ impl Cpu {
             self.bus.write8(pa, b)?;
         }
         Ok(())
+    }
+
+    fn read_mem64(&mut self, va: u32) -> Result<u64, Trap> {
+        if self.bus.strict_align && (va & 0x7 != 0) {
+            return Err(Trap::LoadAddressMisaligned(va));
+        }
+        let lo = self.read_mem32(va)? as u64;
+        let hi = self.read_mem32(va.wrapping_add(4))? as u64;
+        Ok(lo | (hi << 32))
+    }
+
+    fn write_mem64(&mut self, va: u32, val: u64) -> Result<(), Trap> {
+        if self.bus.strict_align && (va & 0x7 != 0) {
+            return Err(Trap::StoreAddressMisaligned(va));
+        }
+        self.write_mem32(va, val as u32)?;
+        self.write_mem32(va.wrapping_add(4), (val >> 32) as u32)
     }
 
     #[inline(always)]
@@ -1174,6 +1243,78 @@ impl Cpu {
                 self.execute_csr(raw_ir, op, rd as u32, rs1 as u32, csr as u32)?;
                 Ok(self.pc.wrapping_add(inst_len))
             }
+            DecodedOp::LoadFp {
+                f3,
+                rd,
+                rs1,
+                offset,
+            } => {
+                if (self.csr.mstatus & MSTATUS_FS_MASK) == 0 {
+                    return Err(Trap::IllegalInstruction(raw_ir));
+                }
+                let va = self.reg(rs1 as u32).wrapping_add(offset);
+                match f3 {
+                    0x2 if self.enable_f => {
+                        self.check_watchpoint(va, 4, 0x2);
+                        if self.csr.match_trigger(self.priv_mode, MCONTROL_LOAD, va, 4) {
+                            return Err(Trap::Breakpoint(va));
+                        }
+                        let val = self.read_mem32(va)?;
+                        self.fprs[rd as usize] = fpu::box_f32(val);
+                    }
+                    0x3 if self.enable_d => {
+                        self.check_watchpoint(va, 8, 0x2);
+                        if self.csr.match_trigger(self.priv_mode, MCONTROL_LOAD, va, 8) {
+                            return Err(Trap::Breakpoint(va));
+                        }
+                        let val = self.read_mem64(va)?;
+                        self.fprs[rd as usize] = val;
+                    }
+                    _ => return Err(Trap::IllegalInstruction(raw_ir)),
+                }
+                self.csr.mstatus |= MSTATUS_FS_DIRTY;
+                Ok(self.pc.wrapping_add(inst_len))
+            }
+            DecodedOp::StoreFp {
+                f3,
+                rs1,
+                rs2,
+                offset,
+            } => {
+                if (self.csr.mstatus & MSTATUS_FS_MASK) == 0 {
+                    return Err(Trap::IllegalInstruction(raw_ir));
+                }
+                let va = self.reg(rs1 as u32).wrapping_add(offset);
+                let val = self.fprs[rs2 as usize];
+                match f3 {
+                    0x2 if self.enable_f => {
+                        self.check_watchpoint(va, 4, 0x1);
+                        if self
+                            .csr
+                            .match_trigger(self.priv_mode, MCONTROL_STORE, va, 4)
+                        {
+                            return Err(Trap::Breakpoint(va));
+                        }
+                        self.write_mem32(va, val as u32)?;
+                    }
+                    0x3 if self.enable_d => {
+                        self.check_watchpoint(va, 8, 0x1);
+                        if self
+                            .csr
+                            .match_trigger(self.priv_mode, MCONTROL_STORE, va, 8)
+                        {
+                            return Err(Trap::Breakpoint(va));
+                        }
+                        self.write_mem64(va, val)?;
+                    }
+                    _ => return Err(Trap::IllegalInstruction(raw_ir)),
+                }
+                Ok(self.pc.wrapping_add(inst_len))
+            }
+            DecodedOp::Fp => {
+                self.execute_fp(raw_ir)?;
+                Ok(self.pc.wrapping_add(inst_len))
+            }
             DecodedOp::Illegal => Err(Trap::IllegalInstruction(raw_ir)),
         }
     }
@@ -1255,8 +1396,266 @@ impl Cpu {
         Ok(())
     }
 
+    #[inline]
+    fn resolve_rm(&self, rm_field: u32, ir: u32) -> Result<u8, Trap> {
+        let rm = if rm_field == 7 {
+            (self.csr.fcsr >> 5) & 0x7
+        } else {
+            rm_field
+        };
+        if rm <= 4 {
+            Ok(rm as u8)
+        } else {
+            Err(Trap::IllegalInstruction(ir))
+        }
+    }
+
+    fn execute_fp(&mut self, ir: u32) -> Result<(), Trap> {
+        if (!self.enable_f && !self.enable_d) || (self.csr.mstatus & MSTATUS_FS_MASK) == 0 {
+            return Err(Trap::IllegalInstruction(ir));
+        }
+        let op = decode::opcode(ir);
+        let rd = decode::rd(ir);
+        let f3 = decode::funct3(ir);
+        let rs1 = decode::rs1(ir);
+        let rs2 = decode::rs2(ir);
+        let f7 = decode::funct7(ir);
+        let fmt = f7 & 0x3;
+
+        if matches!(op, 0x43 | 0x47 | 0x4B | 0x4F) {
+            let rm = self.resolve_rm(f3, ir)?;
+            let rs3 = (f7 >> 2) as usize;
+            let neg_ab = op == 0x4B || op == 0x4F;
+            let neg_c = op == 0x47 || op == 0x4F;
+            match fmt {
+                0 if self.enable_f => {
+                    let a = fpu::unbox_f32(self.fprs[rs1 as usize]);
+                    let b = fpu::unbox_f32(self.fprs[rs2 as usize]);
+                    let c = fpu::unbox_f32(self.fprs[rs3]);
+                    let (res, flags) = fpu::f32_fma(rm, a, b, c, neg_ab, neg_c);
+                    self.fprs[rd as usize] = fpu::box_f32(res);
+                    self.csr.fcsr |= flags & 0x1F;
+                    self.csr.mstatus |= MSTATUS_FS_DIRTY;
+                    return Ok(());
+                }
+                1 if self.enable_d => {
+                    let (res, flags) = fpu::f64_fma(
+                        rm,
+                        self.fprs[rs1 as usize],
+                        self.fprs[rs2 as usize],
+                        self.fprs[rs3],
+                        neg_ab,
+                        neg_c,
+                    );
+                    self.fprs[rd as usize] = res;
+                    self.csr.fcsr |= flags & 0x1F;
+                    self.csr.mstatus |= MSTATUS_FS_DIRTY;
+                    return Ok(());
+                }
+                _ => return Err(Trap::IllegalInstruction(ir)),
+            }
+        }
+
+        // OP-FP (0x53)
+        let f5 = f7 >> 2;
+        if fmt == 0 && self.enable_f {
+            let a = fpu::unbox_f32(self.fprs[rs1 as usize]);
+            let b = fpu::unbox_f32(self.fprs[rs2 as usize]);
+            match f5 {
+                0x00..=0x03 => {
+                    let rm = self.resolve_rm(f3, ir)?;
+                    let (res, flags) = match f5 {
+                        0x00 => fpu::f32_add(rm, a, b),
+                        0x01 => fpu::f32_sub(rm, a, b),
+                        0x02 => fpu::f32_mul(rm, a, b),
+                        _ => fpu::f32_div(rm, a, b),
+                    };
+                    self.fprs[rd as usize] = fpu::box_f32(res);
+                    self.csr.fcsr |= flags & 0x1F;
+                    self.csr.mstatus |= MSTATUS_FS_DIRTY;
+                }
+                0x0B if rs2 == 0 => {
+                    let rm = self.resolve_rm(f3, ir)?;
+                    let (res, flags) = fpu::f32_sqrt(rm, a);
+                    self.fprs[rd as usize] = fpu::box_f32(res);
+                    self.csr.fcsr |= flags & 0x1F;
+                    self.csr.mstatus |= MSTATUS_FS_DIRTY;
+                }
+                0x04 => {
+                    let sbit = match f3 {
+                        0x0 => b & (1 << 31),
+                        0x1 => (b ^ (1 << 31)) & (1 << 31),
+                        0x2 => (a ^ b) & (1 << 31),
+                        _ => return Err(Trap::IllegalInstruction(ir)),
+                    };
+                    let res = (a & !(1 << 31)) | sbit;
+                    self.fprs[rd as usize] = fpu::box_f32(res);
+                    self.csr.mstatus |= MSTATUS_FS_DIRTY;
+                }
+                0x05 => {
+                    let (res, flags) = match f3 {
+                        0x0 => fpu::f32_min(a, b),
+                        0x1 => fpu::f32_max(a, b),
+                        _ => return Err(Trap::IllegalInstruction(ir)),
+                    };
+                    self.fprs[rd as usize] = fpu::box_f32(res);
+                    self.csr.fcsr |= flags & 0x1F;
+                    self.csr.mstatus |= MSTATUS_FS_DIRTY;
+                }
+                0x08 if rs2 == 1 && self.enable_d => {
+                    let rm = self.resolve_rm(f3, ir)?;
+                    let (res, flags) = fpu::f64_to_f32(rm, self.fprs[rs1 as usize]);
+                    self.fprs[rd as usize] = fpu::box_f32(res);
+                    self.csr.fcsr |= flags & 0x1F;
+                    self.csr.mstatus |= MSTATUS_FS_DIRTY;
+                }
+                0x14 => {
+                    let (res, flags) = match f3 {
+                        0x0 => fpu::f32_le(a, b),
+                        0x1 => fpu::f32_lt(a, b),
+                        0x2 => fpu::f32_eq(a, b),
+                        _ => return Err(Trap::IllegalInstruction(ir)),
+                    };
+                    self.set_reg(rd, res);
+                    self.csr.fcsr |= flags & 0x1F;
+                }
+                0x18 if rs2 <= 1 => {
+                    let rm = self.resolve_rm(f3, ir)?;
+                    let (res, flags) = if rs2 == 0 {
+                        fpu::f32_to_i32(rm, a)
+                    } else {
+                        fpu::f32_to_u32(rm, a)
+                    };
+                    self.set_reg(rd, res);
+                    self.csr.fcsr |= flags & 0x1F;
+                }
+                0x1A if rs2 <= 1 => {
+                    let rm = self.resolve_rm(f3, ir)?;
+                    let x = self.reg(rs1);
+                    let (res, flags) = if rs2 == 0 {
+                        fpu::i32_to_f32(rm, x)
+                    } else {
+                        fpu::u32_to_f32(rm, x)
+                    };
+                    self.fprs[rd as usize] = fpu::box_f32(res);
+                    self.csr.fcsr |= flags & 0x1F;
+                    self.csr.mstatus |= MSTATUS_FS_DIRTY;
+                }
+                0x1C if rs2 == 0 => match f3 {
+                    0x0 => self.set_reg(rd, self.fprs[rs1 as usize] as u32),
+                    0x1 => self.set_reg(rd, fpu::f32_class(a)),
+                    _ => return Err(Trap::IllegalInstruction(ir)),
+                },
+                0x1E if rs2 == 0 && f3 == 0 => {
+                    self.fprs[rd as usize] = fpu::box_f32(self.reg(rs1));
+                    self.csr.mstatus |= MSTATUS_FS_DIRTY;
+                }
+                _ => return Err(Trap::IllegalInstruction(ir)),
+            }
+            return Ok(());
+        }
+
+        if fmt == 1 && self.enable_d {
+            let a = self.fprs[rs1 as usize];
+            let b = self.fprs[rs2 as usize];
+            match f5 {
+                0x00..=0x03 => {
+                    let rm = self.resolve_rm(f3, ir)?;
+                    let (res, flags) = match f5 {
+                        0x00 => fpu::f64_add(rm, a, b),
+                        0x01 => fpu::f64_sub(rm, a, b),
+                        0x02 => fpu::f64_mul(rm, a, b),
+                        _ => fpu::f64_div(rm, a, b),
+                    };
+                    self.fprs[rd as usize] = res;
+                    self.csr.fcsr |= flags & 0x1F;
+                    self.csr.mstatus |= MSTATUS_FS_DIRTY;
+                }
+                0x0B if rs2 == 0 => {
+                    let rm = self.resolve_rm(f3, ir)?;
+                    let (res, flags) = fpu::f64_sqrt(rm, a);
+                    self.fprs[rd as usize] = res;
+                    self.csr.fcsr |= flags & 0x1F;
+                    self.csr.mstatus |= MSTATUS_FS_DIRTY;
+                }
+                0x04 => {
+                    let sbit = match f3 {
+                        0x0 => b & (1u64 << 63),
+                        0x1 => (b ^ (1u64 << 63)) & (1u64 << 63),
+                        0x2 => (a ^ b) & (1u64 << 63),
+                        _ => return Err(Trap::IllegalInstruction(ir)),
+                    };
+                    self.fprs[rd as usize] = (a & !(1u64 << 63)) | sbit;
+                    self.csr.mstatus |= MSTATUS_FS_DIRTY;
+                }
+                0x05 => {
+                    let (res, flags) = match f3 {
+                        0x0 => fpu::f64_min(a, b),
+                        0x1 => fpu::f64_max(a, b),
+                        _ => return Err(Trap::IllegalInstruction(ir)),
+                    };
+                    self.fprs[rd as usize] = res;
+                    self.csr.fcsr |= flags & 0x1F;
+                    self.csr.mstatus |= MSTATUS_FS_DIRTY;
+                }
+                0x08 if rs2 == 0 => {
+                    let rm = self.resolve_rm(f3, ir)?;
+                    let src = fpu::unbox_f32(a);
+                    let (res, flags) = fpu::f32_to_f64(rm, src);
+                    self.fprs[rd as usize] = res;
+                    self.csr.fcsr |= flags & 0x1F;
+                    self.csr.mstatus |= MSTATUS_FS_DIRTY;
+                }
+                0x14 => {
+                    let (res, flags) = match f3 {
+                        0x0 => fpu::f64_le(a, b),
+                        0x1 => fpu::f64_lt(a, b),
+                        0x2 => fpu::f64_eq(a, b),
+                        _ => return Err(Trap::IllegalInstruction(ir)),
+                    };
+                    self.set_reg(rd, res);
+                    self.csr.fcsr |= flags & 0x1F;
+                }
+                0x18 if rs2 <= 1 => {
+                    let rm = self.resolve_rm(f3, ir)?;
+                    let (res, flags) = if rs2 == 0 {
+                        fpu::f64_to_i32(rm, a)
+                    } else {
+                        fpu::f64_to_u32(rm, a)
+                    };
+                    self.set_reg(rd, res);
+                    self.csr.fcsr |= flags & 0x1F;
+                }
+                0x1A if rs2 <= 1 => {
+                    let rm = self.resolve_rm(f3, ir)?;
+                    let x = self.reg(rs1);
+                    let (res, flags) = if rs2 == 0 {
+                        fpu::i32_to_f64(rm, x)
+                    } else {
+                        fpu::u32_to_f64(rm, x)
+                    };
+                    self.fprs[rd as usize] = res;
+                    self.csr.fcsr |= flags & 0x1F;
+                    self.csr.mstatus |= MSTATUS_FS_DIRTY;
+                }
+                0x1C if rs2 == 0 && f3 == 1 => {
+                    self.set_reg(rd, fpu::f64_class(a));
+                }
+                _ => return Err(Trap::IllegalInstruction(ir)),
+            }
+            return Ok(());
+        }
+
+        Err(Trap::IllegalInstruction(ir))
+    }
+
     fn execute_csr(&mut self, ir: u32, f3: u8, rd: u32, rs1: u32, csr_id: u32) -> Result<(), Trap> {
         if ((csr_id >> 8) & 0x3) > (self.priv_mode as u32) {
+            return Err(Trap::IllegalInstruction(ir));
+        }
+        if matches!(csr_id, csr_addr::FFLAGS | csr_addr::FRM | csr_addr::FCSR)
+            && ((!self.enable_f && !self.enable_d) || (self.csr.mstatus & MSTATUS_FS_MASK) == 0)
+        {
             return Err(Trap::IllegalInstruction(ir));
         }
         if (csr_id == csr_addr::STIMECMP || csr_id == csr_addr::STIMECMPH)
@@ -1339,6 +1738,8 @@ impl Cpu {
             if mode_changed || old_asid == new_asid {
                 self.mmu.flush_all();
             }
+        } else if wrote && matches!(csr_id, csr_addr::FFLAGS | csr_addr::FRM | csr_addr::FCSR) {
+            self.csr.mstatus |= MSTATUS_FS_DIRTY;
         } else if wrote
             && ((csr_addr::PMPCFG0..=csr_addr::PMPCFG3).contains(&csr_id)
                 || (csr_addr::PMPADDR0..=csr_addr::PMPADDR15).contains(&csr_id))
@@ -1563,6 +1964,19 @@ fn decode_op(ir: u32) -> DecodedOp {
                 _ => DecodedOp::Illegal,
             }
         }
+        0x07 if f3 == 0x2 || f3 == 0x3 => DecodedOp::LoadFp {
+            f3,
+            rd,
+            rs1,
+            offset: decode::imm_i(ir),
+        },
+        0x27 if f3 == 0x2 || f3 == 0x3 => DecodedOp::StoreFp {
+            f3,
+            rs1,
+            rs2,
+            offset: decode::imm_s(ir),
+        },
+        0x43 | 0x47 | 0x4B | 0x4F | 0x53 => DecodedOp::Fp,
         0x73 => {
             if f3 == 0 {
                 if (ir & 0xFE00_7FFF) == 0x1200_0073 {

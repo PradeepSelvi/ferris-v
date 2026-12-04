@@ -68,8 +68,14 @@ fn enc_j(imm: u32, rd: u32) -> u32 {
 }
 
 /// Expands a 16-bit RV32C instruction (`inst & 0x3 != 0x3`) into its equivalent 32-bit
-/// RV32I instruction, or returns `None` for illegal/reserved encodings.
+/// RV32IMA instruction, or returns `None` for illegal/reserved encodings.
 pub fn expand(inst: u16) -> Option<u32> {
+    expand_fd(inst, false, false)
+}
+
+/// Expands a 16-bit RV32C instruction including optional compressed single- (`F`) and
+/// double-precision (`D`) floating-point loads and stores.
+pub fn expand_fd(inst: u16, enable_f: bool, enable_d: bool) -> Option<u32> {
     let op = inst & 0x3;
     let f3 = (inst >> 13) & 0x7;
     let u = inst as u32;
@@ -99,6 +105,46 @@ pub fn expand(inst: u16) -> Option<u32> {
                 let imm =
                     (((u >> 5) & 0x1) << 6) | (((u >> 10) & 0x7) << 3) | (((u >> 6) & 0x1) << 2);
                 Some(enc_s(imm, creg(inst >> 2), creg(inst >> 7), 0x2))
+            }
+            // C.FLD (D enabled)
+            0b001 if enable_d => {
+                let imm = (((u >> 5) & 0x3) << 6) | (((u >> 10) & 0x7) << 3);
+                Some(enc_i(imm, creg(inst >> 7), 0x3, creg(inst >> 2), 0x07))
+            }
+            // C.FLW (RV32 F enabled)
+            0b011 if enable_f => {
+                let imm =
+                    (((u >> 5) & 0x1) << 6) | (((u >> 10) & 0x7) << 3) | (((u >> 6) & 0x1) << 2);
+                Some(enc_i(imm, creg(inst >> 7), 0x2, creg(inst >> 2), 0x07))
+            }
+            // C.FSD (D enabled)
+            0b101 if enable_d => {
+                let imm = (((u >> 5) & 0x3) << 6) | (((u >> 10) & 0x7) << 3);
+                let rd = creg(inst >> 2);
+                let rs1 = creg(inst >> 7);
+                Some(
+                    (((imm >> 5) & 0x7F) << 25)
+                        | (rd << 20)
+                        | (rs1 << 15)
+                        | (0x3 << 12)
+                        | ((imm & 0x1F) << 7)
+                        | 0x27,
+                )
+            }
+            // C.FSW (RV32 F enabled)
+            0b111 if enable_f => {
+                let imm =
+                    (((u >> 5) & 0x1) << 6) | (((u >> 10) & 0x7) << 3) | (((u >> 6) & 0x1) << 2);
+                let rd = creg(inst >> 2);
+                let rs1 = creg(inst >> 7);
+                Some(
+                    (((imm >> 5) & 0x7F) << 25)
+                        | (rd << 20)
+                        | (rs1 << 15)
+                        | (0x2 << 12)
+                        | ((imm & 0x1F) << 7)
+                        | 0x27,
+                )
             }
             _ => None,
         },
@@ -256,6 +302,44 @@ pub fn expand(inst: u16) -> Option<u32> {
                 let rs2 = (u >> 2) & 0x1F;
                 let imm = (((u >> 7) & 0x3) << 6) | (((u >> 9) & 0xF) << 2);
                 Some(enc_s(imm, rs2, 2, 0x2))
+            }
+            // C.FLDSP (D enabled)
+            0b001 if enable_d => {
+                let imm =
+                    (((u >> 2) & 0x7) << 6) | (((u >> 12) & 1) << 5) | (((u >> 5) & 0x3) << 3);
+                Some(enc_i(imm, 2, 0x3, (u >> 7) & 0x1F, 0x07))
+            }
+            // C.FLWSP (RV32 F enabled)
+            0b011 if enable_f => {
+                let imm =
+                    (((u >> 2) & 0x3) << 6) | (((u >> 12) & 1) << 5) | (((u >> 4) & 0x7) << 2);
+                Some(enc_i(imm, 2, 0x2, (u >> 7) & 0x1F, 0x07))
+            }
+            // C.FSDSP (D enabled)
+            0b101 if enable_d => {
+                let rs2 = (u >> 2) & 0x1F;
+                let imm = (((u >> 7) & 0x7) << 6) | (((u >> 10) & 0x7) << 3);
+                Some(
+                    (((imm >> 5) & 0x7F) << 25)
+                        | (rs2 << 20)
+                        | (2 << 15)
+                        | (0x3 << 12)
+                        | ((imm & 0x1F) << 7)
+                        | 0x27,
+                )
+            }
+            // C.FSWSP (RV32 F enabled)
+            0b111 if enable_f => {
+                let rs2 = (u >> 2) & 0x1F;
+                let imm = (((u >> 7) & 0x3) << 6) | (((u >> 9) & 0xF) << 2);
+                Some(
+                    (((imm >> 5) & 0x7F) << 25)
+                        | (rs2 << 20)
+                        | (2 << 15)
+                        | (0x2 << 12)
+                        | ((imm & 0x1F) << 7)
+                        | 0x27,
+                )
             }
             _ => None,
         },

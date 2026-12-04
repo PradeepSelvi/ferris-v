@@ -2,8 +2,8 @@
 
 use crate::bus::{
     MachineKind, CLINT_BASE, PLIC_BASE, RAM_BASE, RTC_BASE, SIFIVE_TEST_BASE, SYSCON_BASE,
-    SYSCON_POWEROFF, SYSCON_REBOOT, UART_BASE, VIRTIO_9P_BASE, VIRTIO_BASE, VIRTIO_RNG_BASE,
-    VIRT_CLINT_BASE,
+    SYSCON_POWEROFF, SYSCON_REBOOT, UART_BASE, VIRTIO_9P_BASE, VIRTIO_BASE, VIRTIO_NET_BASE,
+    VIRTIO_RNG_BASE, VIRT_CLINT_BASE,
 };
 
 const FDT_MAGIC: u32 = 0xD00D_FEED;
@@ -20,12 +20,16 @@ const FDT_END: u32 = 9;
 pub struct FdtConfig<'a> {
     pub machine: MachineKind,
     pub ram_size: u32,
+    pub smp_cpus: usize,
     pub enable_c: bool,
+    pub enable_f: bool,
+    pub enable_d: bool,
     pub enable_b: bool,
     pub enable_zicond: bool,
     pub has_disk: bool,
     pub has_rng: bool,
     pub has_9p: bool,
+    pub has_net: bool,
     pub bootargs: Option<&'a str>,
     pub initrd: Option<(u32, u32)>,
 }
@@ -156,10 +160,11 @@ impl FdtBuilder {
 
 /// Builds a valid Flattened Device Tree Blob matching `cfg`.
 pub fn generate_dtb(cfg: &FdtConfig<'_>) -> Vec<u8> {
-    const PHANDLE_INTC: u32 = 1;
-    const PHANDLE_PLIC: u32 = 2;
-    const PHANDLE_SYSCON: u32 = 3;
+    const PHANDLE_INTC_BASE: u32 = 1;
+    const PHANDLE_PLIC: u32 = 16;
+    const PHANDLE_SYSCON: u32 = 17;
 
+    let smp = cfg.smp_cpus.clamp(1, crate::clint::MAX_HARTS);
     let mut b = FdtBuilder::new();
     let is_virt = cfg.machine == MachineKind::Virt;
 
@@ -206,17 +211,21 @@ pub fn generate_dtb(cfg: &FdtConfig<'_>) -> Vec<u8> {
         "timebase-frequency",
         if is_virt { 10_000_000 } else { 1_000_000 },
     );
-    b.begin_node("cpu@0");
-    b.prop_str("device_type", "cpu");
-    b.prop_u32("reg", 0);
-    b.prop_str("status", "okay");
-    b.prop_str("compatible", "riscv");
-    let mut isa = String::from(if cfg.enable_c { "rv32imac" } else { "rv32ima" });
-    isa.push_str("_zicsr_zifencei");
+    let mut isa = String::from("rv32ima");
     let mut exts = vec!["i", "m", "a"];
+    if cfg.enable_f || cfg.enable_d {
+        isa.push('f');
+        exts.push("f");
+    }
+    if cfg.enable_d {
+        isa.push('d');
+        exts.push("d");
+    }
     if cfg.enable_c {
+        isa.push('c');
         exts.push("c");
     }
+    isa.push_str("_zicsr_zifencei");
     exts.extend_from_slice(&["zicsr", "zifencei"]);
     if is_virt {
         isa.push_str("_sstc");
@@ -230,19 +239,27 @@ pub fn generate_dtb(cfg: &FdtConfig<'_>) -> Vec<u8> {
         isa.push_str("_zicond");
         exts.push("zicond");
     }
-    b.prop_str("riscv,isa", &isa);
-    b.prop_str_list("riscv,isa-extensions", &exts);
-    b.prop_str(
-        "mmu-type",
-        if is_virt { "riscv,sv32" } else { "riscv,none" },
-    );
-    b.begin_node("interrupt-controller");
-    b.prop_u32("#interrupt-cells", 1);
-    b.prop_empty("interrupt-controller");
-    b.prop_str("compatible", "riscv,cpu-intc");
-    b.prop_u32("phandle", PHANDLE_INTC);
-    b.end_node(); // interrupt-controller
-    b.end_node(); // cpu@0
+
+    for hart in 0..smp {
+        b.begin_node(&format!("cpu@{hart}"));
+        b.prop_str("device_type", "cpu");
+        b.prop_u32("reg", hart as u32);
+        b.prop_str("status", "okay");
+        b.prop_str("compatible", "riscv");
+        b.prop_str("riscv,isa", &isa);
+        b.prop_str_list("riscv,isa-extensions", &exts);
+        b.prop_str(
+            "mmu-type",
+            if is_virt { "riscv,sv32" } else { "riscv,none" },
+        );
+        b.begin_node("interrupt-controller");
+        b.prop_u32("#interrupt-cells", 1);
+        b.prop_empty("interrupt-controller");
+        b.prop_str("compatible", "riscv,cpu-intc");
+        b.prop_u32("phandle", PHANDLE_INTC_BASE + hart as u32);
+        b.end_node(); // interrupt-controller
+        b.end_node(); // cpu@{hart}
+    }
     b.end_node(); // cpus
 
     // /soc
@@ -252,10 +269,18 @@ pub fn generate_dtb(cfg: &FdtConfig<'_>) -> Vec<u8> {
     b.prop_str("compatible", "simple-bus");
     b.prop_empty("ranges");
 
+    let mut clint_irqs = Vec::with_capacity(smp * 4);
+    let mut plic_irqs = Vec::with_capacity(smp * 4);
+    for hart in 0..smp {
+        let intc = PHANDLE_INTC_BASE + hart as u32;
+        clint_irqs.extend_from_slice(&[intc, 3, intc, 7]);
+        plic_irqs.extend_from_slice(&[intc, 11, intc, 9]);
+    }
+
     let clint_base = if is_virt { VIRT_CLINT_BASE } else { CLINT_BASE };
     b.begin_node(&format!("clint@{clint_base:x}"));
     b.prop_str("compatible", "riscv,clint0");
-    b.prop_cells("interrupts-extended", &[PHANDLE_INTC, 3, PHANDLE_INTC, 7]);
+    b.prop_cells("interrupts-extended", &clint_irqs);
     b.prop_cells("reg", &[0, clint_base, 0, 0x10000]);
     b.end_node();
 
@@ -264,7 +289,7 @@ pub fn generate_dtb(cfg: &FdtConfig<'_>) -> Vec<u8> {
         b.prop_u32("phandle", PHANDLE_PLIC);
         b.prop_u32("riscv,ndev", 0x20);
         b.prop_cells("reg", &[0, PLIC_BASE, 0, 0x60_0000]);
-        b.prop_cells("interrupts-extended", &[PHANDLE_INTC, 11, PHANDLE_INTC, 9]);
+        b.prop_cells("interrupts-extended", &plic_irqs);
         b.prop_empty("interrupt-controller");
         b.prop_str("compatible", "riscv,plic0");
         b.prop_u32("#interrupt-cells", 1);
@@ -304,6 +329,15 @@ pub fn generate_dtb(cfg: &FdtConfig<'_>) -> Vec<u8> {
         b.prop_u32("interrupts", 3);
         b.prop_u32("interrupt-parent", PHANDLE_PLIC);
         b.prop_cells("reg", &[0, VIRTIO_9P_BASE, 0, 0x1000]);
+        b.prop_str("compatible", "virtio,mmio");
+        b.end_node();
+    }
+
+    if is_virt && cfg.has_net {
+        b.begin_node(&format!("virtio_mmio@{VIRTIO_NET_BASE:x}"));
+        b.prop_u32("interrupts", 4);
+        b.prop_u32("interrupt-parent", PHANDLE_PLIC);
+        b.prop_cells("reg", &[0, VIRTIO_NET_BASE, 0, 0x1000]);
         b.prop_str("compatible", "virtio,mmio");
         b.end_node();
     }

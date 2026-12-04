@@ -1,11 +1,13 @@
-//! Core Local Interruptor (CLINT) implementing `msip`, `mtime`, and `mtimecmp`.
+//! Core Local Interruptor (CLINT) implementing per-hart `msip`, `mtimecmp`, and shared `mtime`.
 
-/// Memory-mapped Core Local Interruptor (SiFive / `mini-rv32ima` layout).
+pub const MAX_HARTS: usize = 8;
+
+/// Memory-mapped Core Local Interruptor (SiFive / QEMU `virt` & `mini-rv32ima` layout).
 #[derive(Debug, Clone)]
 pub struct Clint {
-    pub msip: u32,
+    pub msips: [u32; MAX_HARTS],
     pub mtime: u64,
-    pub mtimecmp: u64,
+    pub mtimecmps: [u64; MAX_HARTS],
 }
 
 impl Default for Clint {
@@ -15,13 +17,13 @@ impl Default for Clint {
 }
 
 impl Clint {
-    /// Creates a new CLINT with `mtime = 0` and `mtimecmp = u64::MAX` so timer interrupts
-    /// remain deasserted until programmed by guest software.
+    /// Creates a new CLINT with `mtime = 0` and all `mtimecmps = u64::MAX` so timer
+    /// interrupts remain deasserted until programmed by guest software.
     pub fn new() -> Self {
         Self {
-            msip: 0,
+            msips: [0; MAX_HARTS],
             mtime: 0,
-            mtimecmp: u64::MAX,
+            mtimecmps: [u64::MAX; MAX_HARTS],
         }
     }
 
@@ -31,24 +33,64 @@ impl Clint {
         self.mtime = self.mtime.wrapping_add(ticks);
     }
 
-    /// Returns `true` when the Machine Timer Interrupt (`MTIP`) line is asserted.
+    /// Returns `true` when hart 0's Machine Timer Interrupt (`MTIP`) line is asserted.
     #[inline(always)]
     pub fn timer_pending(&self) -> bool {
-        self.mtime >= self.mtimecmp
+        self.timer_pending_hart(0)
     }
 
-    /// Returns `true` when the Machine Software Interrupt (`MSIP`) line is asserted.
+    /// Returns `true` when `hart_id`'s Machine Timer Interrupt (`MTIP`) line is asserted.
+    #[inline(always)]
+    pub fn timer_pending_hart(&self, hart_id: usize) -> bool {
+        self.mtimecmps
+            .get(hart_id)
+            .is_some_and(|&cmp| self.mtime >= cmp)
+    }
+
+    /// Returns `true` when hart 0's Machine Software Interrupt (`MSIP`) line is asserted.
     #[inline(always)]
     pub fn software_pending(&self) -> bool {
-        (self.msip & 1) != 0
+        self.software_pending_hart(0)
+    }
+
+    /// Returns `true` when `hart_id`'s Machine Software Interrupt (`MSIP`) line is asserted.
+    #[inline(always)]
+    pub fn software_pending_hart(&self, hart_id: usize) -> bool {
+        self.msips.get(hart_id).is_some_and(|&v| (v & 1) != 0)
+    }
+
+    /// Earliest upcoming `mtimecmp` across active `0..num_harts` (used for `WFI` wait cap).
+    pub fn next_deadline(&self, num_harts: usize) -> u64 {
+        let count = num_harts.clamp(1, MAX_HARTS);
+        let mut best = u64::MAX;
+        for &cmp in &self.mtimecmps[..count] {
+            if cmp < best {
+                best = cmp;
+            }
+        }
+        best
     }
 
     /// Reads an aligned 32-bit CLINT register at `offset` relative to `CLINT_BASE`.
     pub fn read32(&self, offset: u32) -> u32 {
         match offset {
-            0x0000 => self.msip & 1,
-            0x4000 => self.mtimecmp as u32,
-            0x4004 => (self.mtimecmp >> 32) as u32,
+            0x0000..=0x3FFC => {
+                let hart = (offset / 4) as usize;
+                self.msips.get(hart).map_or(0, |&v| v & 1)
+            }
+            0x4000..=0xBFF0 => {
+                let rel = offset - 0x4000;
+                let hart = (rel / 8) as usize;
+                if let Some(&cmp) = self.mtimecmps.get(hart) {
+                    if (rel & 4) == 0 {
+                        cmp as u32
+                    } else {
+                        (cmp >> 32) as u32
+                    }
+                } else {
+                    0
+                }
+            }
             0xBFF8 => self.mtime as u32,
             0xBFFC => (self.mtime >> 32) as u32,
             _ => 0,
@@ -58,12 +100,22 @@ impl Clint {
     /// Writes an aligned 32-bit CLINT register at `offset` relative to `CLINT_BASE`.
     pub fn write32(&mut self, offset: u32, val: u32) {
         match offset {
-            0x0000 => self.msip = val & 1,
-            0x4000 => {
-                self.mtimecmp = (self.mtimecmp & 0xFFFF_FFFF_0000_0000) | (val as u64);
+            0x0000..=0x3FFC => {
+                let hart = (offset / 4) as usize;
+                if let Some(slot) = self.msips.get_mut(hart) {
+                    *slot = val & 1;
+                }
             }
-            0x4004 => {
-                self.mtimecmp = (self.mtimecmp & 0x0000_0000_FFFF_FFFF) | ((val as u64) << 32);
+            0x4000..=0xBFF0 => {
+                let rel = offset - 0x4000;
+                let hart = (rel / 8) as usize;
+                if let Some(slot) = self.mtimecmps.get_mut(hart) {
+                    if (rel & 4) == 0 {
+                        *slot = (*slot & 0xFFFF_FFFF_0000_0000) | (val as u64);
+                    } else {
+                        *slot = (*slot & 0x0000_0000_FFFF_FFFF) | ((val as u64) << 32);
+                    }
+                }
             }
             0xBFF8 => {
                 self.mtime = (self.mtime & 0xFFFF_FFFF_0000_0000) | (val as u64);

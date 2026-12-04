@@ -34,9 +34,37 @@ struct TlbEntry {
     valid: bool,
 }
 
-/// Direct-mapped software TLB for Sv32 translation.
+#[derive(Clone, Copy)]
+struct FastTlbEntry {
+    vpn: u32,
+    satp: u32,
+    mstatus_flags: u32,
+    ppn_base: u32,
+    eff_priv: u8,
+    global: bool,
+    pmp_page_ok: bool,
+}
+
+impl FastTlbEntry {
+    const fn empty() -> Self {
+        Self {
+            vpn: 0,
+            satp: 0,
+            mstatus_flags: 0,
+            ppn_base: 0,
+            eff_priv: 0,
+            global: false,
+            pmp_page_ok: false,
+        }
+    }
+}
+
+/// Direct-mapped software TLB with 3-slot inline micro-TLB for Sv32 translation.
 pub struct Mmu {
     tlb: Vec<TlbEntry>,
+    fast_fetch: FastTlbEntry,
+    fast_load: FastTlbEntry,
+    fast_store: FastTlbEntry,
 }
 
 impl Default for Mmu {
@@ -59,12 +87,18 @@ impl Mmu {
                 };
                 TLB_SIZE
             ],
+            fast_fetch: FastTlbEntry::empty(),
+            fast_load: FastTlbEntry::empty(),
+            fast_store: FastTlbEntry::empty(),
         }
     }
 
     /// Flushes all TLB entries (`SFENCE.VMA x0, x0` or `satp` mode change).
     #[inline]
     pub fn flush_all(&mut self) {
+        self.fast_fetch.satp = 0;
+        self.fast_load.satp = 0;
+        self.fast_store.satp = 0;
         for entry in &mut self.tlb {
             entry.valid = false;
         }
@@ -73,6 +107,26 @@ impl Mmu {
     /// Selectively flushes TLB entries matching `vaddr` and/or `asid` for `SFENCE.VMA rs1, rs2`.
     #[inline]
     pub fn flush_sfence(&mut self, vaddr: Option<u32>, asid: Option<u16>) {
+        for slot in [
+            &mut self.fast_fetch,
+            &mut self.fast_load,
+            &mut self.fast_store,
+        ] {
+            if slot.satp == 0 {
+                continue;
+            }
+            let vpn_hit = match vaddr {
+                None => true,
+                Some(va) => slot.vpn == (va >> 12),
+            };
+            let asid_hit = match asid {
+                None => true,
+                Some(a) => !slot.global && (((slot.satp >> 22) & 0x1FF) as u16) == a,
+            };
+            if vpn_hit && asid_hit {
+                slot.satp = 0;
+            }
+        }
         match (vaddr, asid) {
             (None, None) => self.flush_all(),
             (Some(va), None) => {
@@ -130,6 +184,61 @@ impl Mmu {
         self.translate_checked(va, access, priv_mode, mstatus, satp, ram, None)
     }
 
+    /// Translates `va` under Sv32 and optionally returns whether full 4 KiB page PMP already passed.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn translate_checked_fast(
+        &mut self,
+        va: u32,
+        access: AccessType,
+        priv_mode: u8,
+        mstatus: u32,
+        satp: u32,
+        ram: &mut [u8],
+        pmp: Option<&Pmp>,
+    ) -> Result<(u32, bool), Trap> {
+        if (satp >> 31) == 0 {
+            return Ok((va, false));
+        }
+        let eff_priv = effective_priv(access, priv_mode, mstatus);
+        if eff_priv >= 3 {
+            return Ok((va, false));
+        }
+
+        let vpn = va >> 12;
+        let mstatus_flags = mstatus & (MSTATUS_SUM | MSTATUS_MXR);
+        let fast = match access {
+            AccessType::Fetch => &self.fast_fetch,
+            AccessType::Load => &self.fast_load,
+            AccessType::Store => &self.fast_store,
+        };
+        if fast.satp == satp
+            && fast.vpn == vpn
+            && fast.eff_priv == eff_priv
+            && fast.mstatus_flags == mstatus_flags
+        {
+            return Ok((fast.ppn_base | (va & 0xFFF), fast.pmp_page_ok));
+        }
+
+        let pa = self.translate_slow(
+            va,
+            vpn,
+            access,
+            eff_priv,
+            mstatus,
+            mstatus_flags,
+            satp,
+            ram,
+            pmp,
+        )?;
+        let pmp_page_ok = match access {
+            AccessType::Fetch => self.fast_fetch.pmp_page_ok,
+            AccessType::Load => self.fast_load.pmp_page_ok,
+            AccessType::Store => self.fast_store.pmp_page_ok,
+        };
+        Ok((pa, pmp_page_ok))
+    }
+
     /// Translates `va` under Sv32 while enforcing optional PMP checks on page-table walks.
     #[inline]
     #[allow(clippy::too_many_arguments)]
@@ -143,15 +252,23 @@ impl Mmu {
         ram: &mut [u8],
         pmp: Option<&Pmp>,
     ) -> Result<u32, Trap> {
-        if (satp >> 31) == 0 {
-            return Ok(va);
-        }
-        let eff_priv = effective_priv(access, priv_mode, mstatus);
-        if eff_priv >= 3 {
-            return Ok(va);
-        }
+        self.translate_checked_fast(va, access, priv_mode, mstatus, satp, ram, pmp)
+            .map(|(pa, _)| pa)
+    }
 
-        let vpn = va >> 12;
+    #[allow(clippy::too_many_arguments)]
+    fn translate_slow(
+        &mut self,
+        va: u32,
+        vpn: u32,
+        access: AccessType,
+        eff_priv: u8,
+        mstatus: u32,
+        mstatus_flags: u32,
+        satp: u32,
+        ram: &mut [u8],
+        pmp: Option<&Pmp>,
+    ) -> Result<u32, Trap> {
         let asid = ((satp >> 22) & 0x1FF) as u16;
         let idx = (vpn as usize) & TLB_MASK;
         let cached = self.tlb[idx];
@@ -161,6 +278,21 @@ impl Mmu {
             && check_perm(cached.pte_flags as u32, access, eff_priv, mstatus)
             && (access != AccessType::Store || (cached.pte_flags as u32 & PTE_D) != 0)
         {
+            let pmp_page_ok = pmp.is_some_and(|p| p.check(cached.ppn_base, 4096, access, eff_priv));
+            let entry = FastTlbEntry {
+                vpn,
+                satp,
+                mstatus_flags,
+                ppn_base: cached.ppn_base,
+                eff_priv,
+                global: (cached.pte_flags as u32 & PTE_G) != 0,
+                pmp_page_ok,
+            };
+            match access {
+                AccessType::Fetch => self.fast_fetch = entry,
+                AccessType::Load => self.fast_load = entry,
+                AccessType::Store => self.fast_store = entry,
+            }
             return Ok(cached.ppn_base | (va & 0xFFF));
         }
 
@@ -217,6 +349,21 @@ impl Mmu {
             pte_flags: (pte & 0xFF) as u8,
             valid: true,
         };
+        let pmp_page_ok = pmp.is_some_and(|p| p.check(ppn_base, 4096, access, eff_priv));
+        let fast = FastTlbEntry {
+            vpn,
+            satp,
+            mstatus_flags,
+            ppn_base,
+            eff_priv,
+            global: (pte & PTE_G) != 0,
+            pmp_page_ok,
+        };
+        match access {
+            AccessType::Fetch => self.fast_fetch = fast,
+            AccessType::Load => self.fast_load = fast,
+            AccessType::Store => self.fast_store = fast,
+        }
 
         Ok(ppn_base | (va & 0xFFF))
     }
