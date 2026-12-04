@@ -28,6 +28,8 @@ const CSR_XML: &str = r#"<?xml version="1.0"?>
   <reg name="scause" bitsize="32" regnum="387"/>
   <reg name="stval" bitsize="32" regnum="388"/>
   <reg name="sip" bitsize="32" regnum="389"/>
+  <reg name="stimecmp" bitsize="32" regnum="398"/>
+  <reg name="stimecmph" bitsize="32" regnum="414"/>
   <reg name="satp" bitsize="32" regnum="449"/>
   <reg name="mstatus" bitsize="32" regnum="833"/>
   <reg name="misa" bitsize="32" regnum="834"/>
@@ -36,6 +38,8 @@ const CSR_XML: &str = r#"<?xml version="1.0"?>
   <reg name="mie" bitsize="32" regnum="837"/>
   <reg name="mtvec" bitsize="32" regnum="838"/>
   <reg name="mcounteren" bitsize="32" regnum="839"/>
+  <reg name="menvcfg" bitsize="32" regnum="843"/>
+  <reg name="menvcfgh" bitsize="32" regnum="859"/>
   <reg name="mscratch" bitsize="32" regnum="897"/>
   <reg name="mepc" bitsize="32" regnum="898"/>
   <reg name="mcause" bitsize="32" regnum="899"/>
@@ -43,6 +47,9 @@ const CSR_XML: &str = r#"<?xml version="1.0"?>
   <reg name="mip" bitsize="32" regnum="901"/>
   <reg name="pmpcfg0" bitsize="32" regnum="993"/>
   <reg name="pmpaddr0" bitsize="32" regnum="1009"/>
+  <reg name="tselect" bitsize="32" regnum="2017"/>
+  <reg name="tdata1" bitsize="32" regnum="2018"/>
+  <reg name="tdata2" bitsize="32" regnum="2019"/>
   <reg name="cycle" bitsize="32" regnum="3137"/>
   <reg name="time" bitsize="32" regnum="3138"/>
   <reg name="instret" bitsize="32" regnum="3139"/>
@@ -310,6 +317,9 @@ pub fn serve_stream(cpu: &mut Cpu, mut stream: TcpStream) -> io::Result<()> {
         } else if let Some(rest) = packet.strip_prefix("qXfer:features:read:csr.xml:") {
             let reply = serve_xfer(CSR_XML, rest);
             send_packet(&mut stream, &reply)?;
+        } else if let Some(cmd_hex) = packet.strip_prefix("qRcmd,") {
+            let reply = handle_rcmd(cpu, cmd_hex);
+            send_packet(&mut stream, &reply)?;
         } else if packet == "qAttached" {
             send_packet(&mut stream, "1")?;
         } else if packet == "qC" {
@@ -332,6 +342,90 @@ pub fn serve_stream(cpu: &mut Cpu, mut stream: TcpStream) -> io::Result<()> {
     }
 
     Ok(())
+}
+
+fn handle_rcmd(cpu: &Cpu, cmd_hex: &str) -> String {
+    let Some(bytes) = decode_hex(cmd_hex) else {
+        return "E01".to_string();
+    };
+    let cmd = String::from_utf8_lossy(&bytes);
+    let trimmed = cmd.trim();
+    let msg = match trimmed {
+        "help" | "" => "monitor commands: stats | regs | csr | pmp | mmu\n".to_string(),
+        "stats" => format!(
+            "pc={:#010x} priv={} instret={} mtime={} mtimecmp={:#018x}\n",
+            cpu.pc, cpu.priv_mode, cpu.instret, cpu.bus.clint.mtime, cpu.bus.clint.mtimecmp
+        ),
+        "regs" => {
+            let mut s = format!("pc={:#010x} priv={}\n", cpu.pc, cpu.priv_mode);
+            for row in 0..8 {
+                let b = row * 4;
+                s.push_str(&format!(
+                    "x{:02}={:#010x} x{:02}={:#010x} x{:02}={:#010x} x{:02}={:#010x}\n",
+                    b,
+                    cpu.regs[b],
+                    b + 1,
+                    cpu.regs[b + 1],
+                    b + 2,
+                    cpu.regs[b + 2],
+                    b + 3,
+                    cpu.regs[b + 3]
+                ));
+            }
+            s
+        }
+        "csr" => format!(
+            "mstatus={:#010x} misa={:#010x} mie={:#010x} mip={:#010x}\nmtvec={:#010x} stvec={:#010x} satp={:#010x} stimecmp={:#018x}\n",
+            cpu.csr.mstatus,
+            cpu.csr.misa,
+            cpu.csr.mie,
+            cpu.csr.mip,
+            cpu.csr.mtvec,
+            cpu.csr.stvec,
+            cpu.csr.satp,
+            cpu.csr.stimecmp
+        ),
+        "pmp" => {
+            let mut s = format!("pmp active={} strict={}\n", cpu.csr.pmp.is_active(), cpu.csr.pmp.strict_unconfigured);
+            for i in 0..16 {
+                let c = cpu.csr.pmp.cfg[i];
+                if (c & 0x18) != 0 {
+                    s.push_str(&format!(
+                        "  pmp[{i:02}] cfg={c:#04x} addr={:#010x}\n",
+                        cpu.csr.pmp.addr[i]
+                    ));
+                }
+            }
+            s
+        }
+        "mmu" => {
+            let mode = if (cpu.csr.satp >> 31) != 0 { "Sv32" } else { "Bare" };
+            let asid = (cpu.csr.satp >> 22) & 0x1FF;
+            let ppn = cpu.csr.satp & 0x3F_FFFF;
+            format!("mode={mode} asid={asid} root_ppn={ppn:#08x}\n")
+        }
+        other => format!("unknown monitor command '{other}' (try 'help')\n"),
+    };
+    encode_hex(msg.as_bytes())
+}
+
+fn decode_hex(hex: &str) -> Option<Vec<u8>> {
+    if (hex.len() & 1) != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    for i in (0..hex.len()).step_by(2) {
+        out.push(u8::from_str_radix(&hex[i..i + 2], 16).ok()?);
+    }
+    Some(out)
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
 }
 
 fn step_once(cpu: &mut Cpu) -> String {

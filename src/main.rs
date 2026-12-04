@@ -11,13 +11,16 @@ use rv32ima_rs::cpu::{Cpu, LOG_IRQ, LOG_MMIO, LOG_MMU, LOG_TRAP};
 use rv32ima_rs::elf;
 use rv32ima_rs::fdt::{self, FdtConfig};
 use rv32ima_rs::gdb;
-use rv32ima_rs::uart::Uart8250;
+use rv32ima_rs::snapshot;
+use rv32ima_rs::uart::{Uart8250, MONITOR_HELP, MONITOR_INFO, MONITOR_TRACE};
 use rv32ima_rs::virtio::VirtioBlk;
+use rv32ima_rs::virtio_9p::Virtio9p;
+use rv32ima_rs::virtio_rng::VirtioRng;
 
 const DEFAULT_VIRT_KERNEL_ADDR: u32 = 0x8040_0000;
 
 struct Config {
-    image_path: String,
+    image_path: Option<String>,
     dtb_path: Option<String>,
     kernel_path: Option<String>,
     kernel_addr: u32,
@@ -25,6 +28,9 @@ struct Config {
     bootargs: Option<String>,
     disk_path: Option<String>,
     disk_rw: bool,
+    share_spec: Option<(String, String)>,
+    save_path: Option<String>,
+    load_path: Option<String>,
     machine: MachineKind,
     ram_size: usize,
     use_tohost: bool,
@@ -34,6 +40,8 @@ struct Config {
     strict_pmp: bool,
     no_cache: bool,
     enable_c: bool,
+    enable_b: bool,
+    enable_zicond: bool,
     trace: bool,
     stats: bool,
     log_flags: u8,
@@ -43,30 +51,36 @@ struct Config {
 fn print_usage(bin: &str) {
     eprintln!(
         "Usage: {bin} <image_or_elf> [dtb_file] [OPTIONS]\n\
+         \x20      {bin} --load <snapshot> [OPTIONS]\n\
          \n\
          Options:\n\
-         \x20 --machine <kind>    Board profile: mini (default) or virt (OpenSBI/QEMU map)\n\
-         \x20 --dtb <path>        Override auto-generated Device Tree Blob with file path\n\
-         \x20 --append <cmdline>  Kernel bootargs string for auto-generated DTB\n\
-         \x20 --initrd <path>     Load initramfs/initrd near top of RAM for auto-DTB\n\
-         \x20 --kernel <path>     Secondary S-mode kernel Image loaded at --kernel-addr\n\
-         \x20 --kernel-addr <hex> Load address for --kernel (default: 0x80400000)\n\
-         \x20 --disk <path>       Attach raw disk image via VirtIO-blk (0x1000_1000)\n\
-         \x20 --disk-rw           Stream VirtIO-blk writes directly to --disk file\n\
-         \x20 --ram-mb <N>        RAM size in MiB (default: 64)\n\
-         \x20 --tohost            Enable HTIF tohost termination for riscv-tests ELFs\n\
-         \x20 --max-steps <N>     Stop after executing at most N instructions\n\
-         \x20 --ext-c             Enable RV32C 16-bit compressed instructions (RV32IMAC)\n\
-         \x20 --strict-align      Trap on unaligned RAM loads/stores\n\
-         \x20 --strict-pmp        Enforce default-deny PMP even before software configures regions\n\
-         \x20 --no-cache          Disable decoded instruction cache\n\
-         \x20 --trace             Print disassembled instruction trace to stderr\n\
-         \x20 --log <cats>        Comma-separated diagnostics: trap,irq,mmio,mmu\n\
-         \x20 --stats             Print instruction count and MIPS summary on exit\n\
-         \x20 --gdb <host:port>   Wait for GDB RSP client before running\n\
-         \x20 --no-raw            Disable raw terminal mode on interactive stdin\n\
-         \x20 -V, --version       Print version and exit\n\
-         \x20 -h, --help          Show this help message"
+         \x20 --machine <kind>      Board profile: mini (default) or virt (OpenSBI/QEMU map)\n\
+         \x20 --dtb <path>          Override auto-generated Device Tree Blob with file path\n\
+         \x20 --append <cmdline>    Kernel bootargs string for auto-generated DTB\n\
+         \x20 --initrd <path>       Load initramfs/initrd near top of RAM for auto-DTB\n\
+         \x20 --kernel <path>       Secondary S-mode kernel Image loaded at --kernel-addr\n\
+         \x20 --kernel-addr <hex>   Load address for --kernel (default: 0x80400000)\n\
+         \x20 --disk <path>         Attach raw disk image via VirtIO-blk (0x1000_1000)\n\
+         \x20 --disk-rw             Stream VirtIO-blk writes directly to --disk file\n\
+         \x20 --share <dir>[:tag]   Expose host dir via VirtIO-9p (0x1000_3000, tag 'host')\n\
+         \x20 --save <path>         Save deterministic VM snapshot when execution stops\n\
+         \x20 --load <path>         Restore VM state from a saved snapshot\n\
+         \x20 --ram-mb <N>          RAM size in MiB (default: 64)\n\
+         \x20 --tohost              Enable HTIF tohost termination for riscv-tests ELFs\n\
+         \x20 --max-steps <N>       Stop after executing at most N instructions\n\
+         \x20 --ext-c               Enable RV32C 16-bit compressed instructions (RV32IMAC)\n\
+         \x20 --ext-b               Enable Zba/Zbb/Zbs bit-manipulation extensions\n\
+         \x20 --ext-zicond          Enable Zicond integer conditional operations\n\
+         \x20 --strict-align        Trap on unaligned RAM loads/stores\n\
+         \x20 --strict-pmp          Enforce default-deny PMP even before software configures regions\n\
+         \x20 --no-cache            Disable decoded instruction cache\n\
+         \x20 --trace               Print disassembled instruction trace to stderr\n\
+         \x20 --log <cats>          Comma-separated diagnostics: trap,irq,mmio,mmu\n\
+         \x20 --stats               Print instruction count and MIPS summary on exit\n\
+         \x20 --gdb <host:port>     Wait for GDB RSP client before running\n\
+         \x20 --no-raw              Disable raw terminal mode on interactive stdin\n\
+         \x20 -V, --version         Print version and exit\n\
+         \x20 -h, --help            Show this help message"
     );
 }
 
@@ -102,6 +116,9 @@ fn parse_args() -> Result<Config, i32> {
     let mut bootargs: Option<String> = None;
     let mut disk_path: Option<String> = None;
     let mut disk_rw = false;
+    let mut share_spec: Option<(String, String)> = None;
+    let mut save_path: Option<String> = None;
+    let mut load_path: Option<String> = None;
     let mut machine = MachineKind::Mini;
     let mut ram_size = RAM_SIZE;
     let mut use_tohost = false;
@@ -111,6 +128,8 @@ fn parse_args() -> Result<Config, i32> {
     let mut strict_pmp = false;
     let mut no_cache = false;
     let mut enable_c = false;
+    let mut enable_b = false;
+    let mut enable_zicond = false;
     let mut trace = false;
     let mut stats = false;
     let mut log_flags = 0u8;
@@ -202,6 +221,42 @@ fn parse_args() -> Result<Config, i32> {
             "--disk-rw" => {
                 disk_rw = true;
             }
+            "--share" => {
+                i += 1;
+                let spec = args.get(i).ok_or_else(|| {
+                    eprintln!("Error: --share requires <dir>[:tag]");
+                    1
+                })?;
+                let (dir, tag) = match spec.rsplit_once(':') {
+                    // Preserve Windows drive prefixes like `C:\path` cleanly.
+                    Some((d, t))
+                        if !d.is_empty()
+                            && !t.is_empty()
+                            && !t.contains('\\')
+                            && !t.contains('/') =>
+                    {
+                        (d.to_string(), t.to_string())
+                    }
+                    _ => (spec.clone(), "host".to_string()),
+                };
+                share_spec = Some((dir, tag));
+            }
+            "--save" => {
+                i += 1;
+                let path = args.get(i).ok_or_else(|| {
+                    eprintln!("Error: --save requires a snapshot file path");
+                    1
+                })?;
+                save_path = Some(path.clone());
+            }
+            "--load" => {
+                i += 1;
+                let path = args.get(i).ok_or_else(|| {
+                    eprintln!("Error: --load requires a snapshot file path");
+                    1
+                })?;
+                load_path = Some(path.clone());
+            }
             "--ram-mb" => {
                 i += 1;
                 let val = args.get(i).ok_or_else(|| {
@@ -247,6 +302,12 @@ fn parse_args() -> Result<Config, i32> {
             }
             "--ext-c" => {
                 enable_c = true;
+            }
+            "--ext-b" => {
+                enable_b = true;
+            }
+            "--ext-zicond" => {
+                enable_zicond = true;
             }
             "--trace" => {
                 trace = true;
@@ -295,10 +356,10 @@ fn parse_args() -> Result<Config, i32> {
         i += 1;
     }
 
-    let Some(image_path) = image_path else {
+    if image_path.is_none() && load_path.is_none() {
         print_usage(bin);
         return Err(1);
-    };
+    }
 
     Ok(Config {
         image_path,
@@ -309,6 +370,9 @@ fn parse_args() -> Result<Config, i32> {
         bootargs,
         disk_path,
         disk_rw,
+        share_spec,
+        save_path,
+        load_path,
         machine,
         ram_size,
         use_tohost,
@@ -318,6 +382,8 @@ fn parse_args() -> Result<Config, i32> {
         strict_pmp,
         no_cache,
         enable_c,
+        enable_b,
+        enable_zicond,
         trace,
         stats,
         log_flags,
@@ -327,7 +393,7 @@ fn parse_args() -> Result<Config, i32> {
 
 fn load_machine(
     cfg: &Config,
-    image_bytes: &[u8],
+    image_bytes: Option<&[u8]>,
     kernel_bytes: Option<&[u8]>,
     initrd_bytes: Option<&[u8]>,
     dtb_bytes: Option<&[u8]>,
@@ -336,6 +402,15 @@ fn load_machine(
     let mut bus = Bus::with_ram_size(cfg.ram_size, Uart8250::new());
     bus.machine = cfg.machine;
     bus.strict_align = cfg.strict_align;
+
+    if cfg.machine == MachineKind::Virt {
+        bus.virtio_rng = VirtioRng::new();
+    }
+
+    if let Some((dir, tag)) = &cfg.share_spec {
+        bus.virtio_9p = Virtio9p::with_root(dir, tag)
+            .map_err(|e| format!("failed to attach --share '{dir}:{tag}': {e}"))?;
+    }
 
     let has_disk = cfg.disk_path.is_some();
     if cfg.disk_rw {
@@ -350,10 +425,22 @@ fn load_machine(
     let mut cpu = Cpu::new(bus);
     cpu.cache_enabled = !cfg.no_cache;
     cpu.set_enable_c(cfg.enable_c);
+    cpu.set_enable_b(cfg.enable_b);
+    cpu.set_enable_zicond(cfg.enable_zicond);
     cpu.trace = cfg.trace;
     cpu.log_flags = cfg.log_flags;
     cpu.csr.pmp.strict_unconfigured = cfg.strict_pmp;
 
+    if let Some(snap_path) = &cfg.load_path {
+        snapshot::load_snapshot(&mut cpu, snap_path)
+            .map_err(|e| format!("failed to load snapshot '{snap_path}': {e}"))?;
+        if cpu.bus.machine == MachineKind::Virt && !cpu.bus.virtio_rng.mmio.attached {
+            cpu.bus.virtio_rng = VirtioRng::new();
+        }
+        return Ok(cpu);
+    }
+
+    let image_bytes = image_bytes.ok_or_else(|| "missing image file".to_string())?;
     let mut low_used = 0usize;
     if elf::is_elf(image_bytes) {
         let info = elf::load_elf(&mut cpu.bus, image_bytes)?;
@@ -407,7 +494,11 @@ fn load_machine(
                 machine: cfg.machine,
                 ram_size: cfg.ram_size as u32,
                 enable_c: cfg.enable_c,
+                enable_b: cfg.enable_b,
+                enable_zicond: cfg.enable_zicond,
                 has_disk,
+                has_rng: cfg.machine == MachineKind::Virt,
+                has_9p: cfg.share_spec.is_some(),
                 bootargs: cfg.bootargs.as_deref(),
                 initrd: initrd_bytes.map(|_| (0, 0)),
             });
@@ -429,7 +520,11 @@ fn load_machine(
                 machine: cfg.machine,
                 ram_size: cfg.ram_size as u32,
                 enable_c: cfg.enable_c,
+                enable_b: cfg.enable_b,
+                enable_zicond: cfg.enable_zicond,
                 has_disk,
+                has_rng: cfg.machine == MachineKind::Virt,
+                has_9p: cfg.share_spec.is_some(),
                 bootargs: cfg.bootargs.as_deref(),
                 initrd: initrd_pos.map(|(_, s)| (s, s + initrd_bytes.unwrap().len() as u32)),
             });
@@ -583,12 +678,15 @@ pub fn main() -> ExitCode {
         Err(code) => return ExitCode::from(code as u8),
     };
 
-    let image_bytes = match fs::read(&cfg.image_path) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("Failed to read image '{}': {e}", cfg.image_path);
-            return ExitCode::from(1);
-        }
+    let image_bytes = match &cfg.image_path {
+        Some(path) => match fs::read(path) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                eprintln!("Failed to read image '{path}': {e}");
+                return ExitCode::from(1);
+            }
+        },
+        None => None,
     };
 
     let dtb_bytes = match &cfg.dtb_path {
@@ -642,7 +740,7 @@ pub fn main() -> ExitCode {
     loop {
         let mut cpu = match load_machine(
             &cfg,
-            &image_bytes,
+            image_bytes.as_deref(),
             kernel_bytes.as_deref(),
             initrd_bytes.as_deref(),
             dtb_bytes.as_deref(),
@@ -673,7 +771,35 @@ pub fn main() -> ExitCode {
         }
 
         let mut total_steps = 0u64;
+        let ticks_per_us = if cpu.bus.machine == MachineKind::Virt {
+            10
+        } else {
+            1
+        };
         loop {
+            match cpu.bus.uart.take_monitor_request() {
+                MONITOR_HELP => {
+                    eprintln!("[monitor] Ctrl+A shortcuts: x/q=exit | h/?=help | i=cpu-info | t=toggle-trace");
+                }
+                MONITOR_INFO => {
+                    eprintln!(
+                        "[monitor] pc={:#010x} priv={} instret={} wfi={} mtime={} satp={:#010x} mstatus={:#010x}",
+                        cpu.pc,
+                        cpu.priv_mode,
+                        cpu.instret,
+                        cpu.wfi,
+                        cpu.bus.clint.mtime,
+                        cpu.csr.satp,
+                        cpu.csr.mstatus
+                    );
+                }
+                MONITOR_TRACE => {
+                    cpu.trace = !cpu.trace;
+                    eprintln!("[monitor] instruction trace = {}", cpu.trace);
+                }
+                _ => {}
+            }
+
             if cpu.halted || cpu.bus.tohost_value.is_some() || cpu.bus.uart.host_exit_requested() {
                 break;
             }
@@ -686,10 +812,11 @@ pub fn main() -> ExitCode {
             if cpu.wfi {
                 let before = Instant::now();
                 let ticks_left = cpu.bus.clint.mtimecmp.saturating_sub(cpu.bus.clint.mtime);
-                let cap_us = ticks_left.clamp(50, 1000);
+                let us_left = ticks_left.div_ceil(ticks_per_us);
+                let cap_us = us_left.clamp(50, 1000);
                 cpu.bus.uart.wait_rx_timeout(Duration::from_micros(cap_us));
                 let elapsed_us = before.elapsed().as_micros().max(1) as u64;
-                cpu.bus.clint.tick(elapsed_us);
+                cpu.bus.clint.tick(elapsed_us.saturating_mul(ticks_per_us));
                 cpu.bus.sync_irqs(true);
                 cpu.step();
                 total_steps += 1;
@@ -728,6 +855,13 @@ pub fn main() -> ExitCode {
 
         if cfg.disk_rw && cpu.bus.virtio.dirty {
             let _ = cpu.bus.virtio.sync();
+        }
+
+        if let Some(save_path) = &cfg.save_path {
+            if let Err(e) = snapshot::save_snapshot(&cpu, save_path) {
+                eprintln!("Failed to save snapshot '{save_path}': {e}");
+                return ExitCode::from(1);
+            }
         }
 
         if cpu.reboot_requested {

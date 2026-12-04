@@ -6,11 +6,15 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use rv32ima_rs::bus::{
-    Bus, MachineKind, CLINT_BASE, PLIC_BASE, RAM_BASE, SIFIVE_TEST_BASE, SYSCON_BASE,
-    SYSCON_POWEROFF, SYSCON_REBOOT, UART_BASE, VIRTIO_BASE, VIRT_CLINT_BASE,
+    Bus, MachineKind, CLINT_BASE, PLIC_BASE, RAM_BASE, RTC_BASE, SIFIVE_TEST_BASE, SYSCON_BASE,
+    SYSCON_POWEROFF, SYSCON_REBOOT, UART_BASE, VIRTIO_9P_BASE, VIRTIO_BASE, VIRTIO_RNG_BASE,
+    VIRT_CLINT_BASE,
 };
 use rv32ima_rs::cpu::{Cpu, PRIV_MACHINE, PRIV_SUPERVISOR, PRIV_USER};
-use rv32ima_rs::csr::{addr as csr_addr, MIP_SEIP, MSTATUS_TSR, MSTATUS_TVM, MSTATUS_TW};
+use rv32ima_rs::csr::{
+    addr as csr_addr, MCONTROL_EXEC, MCONTROL_LOAD, MENVCFGH_STCE, MIP_SEIP, MIP_STIP, MSTATUS_TSR,
+    MSTATUS_TVM, MSTATUS_TW,
+};
 use rv32ima_rs::decode;
 use rv32ima_rs::disasm;
 use rv32ima_rs::elf;
@@ -19,8 +23,11 @@ use rv32ima_rs::gdb;
 use rv32ima_rs::mmu::{AccessType, Mmu};
 use rv32ima_rs::pmp::Pmp;
 use rv32ima_rs::rvc;
+use rv32ima_rs::snapshot;
 use rv32ima_rs::uart::Uart8250;
 use rv32ima_rs::virtio::VirtioBlk;
+use rv32ima_rs::virtio_9p::Virtio9p;
+use rv32ima_rs::virtio_rng::VirtioRng;
 
 // --- Minimal RV32IMA Instruction Encoders for Self-Contained Tests ---
 
@@ -1237,7 +1244,11 @@ fn fdt_auto_generates_valid_mini_and_virt_dtbs() {
         machine: MachineKind::Virt,
         ram_size: 64 * 1024 * 1024,
         enable_c: true,
+        enable_b: true,
+        enable_zicond: true,
         has_disk: true,
+        has_rng: true,
+        has_9p: true,
         bootargs: Some("console=ttyS0 root=/dev/vda rw"),
         initrd: Some((0x8300_0000, 0x8310_0000)),
     });
@@ -1253,6 +1264,8 @@ fn fdt_auto_generates_valid_mini_and_virt_dtbs() {
     assert_eq!(u32::from_be_bytes(dtb_virt[20..24].try_into().unwrap()), 17);
     assert!(dtb_virt.windows(9).any(|w| w == b"riscv,sv3"));
     assert!(dtb_virt.windows(8).any(|w| w == b"rv32imac"));
+    assert!(dtb_virt.windows(16).any(|w| w == b"_zba_zbb_zbs_zic"));
+    assert!(dtb_virt.windows(19).any(|w| w == b"google,goldfish-rtc"));
     assert!(dtb_virt.windows(10).any(|w| w == b"virtio,mmi"));
     assert!(dtb_virt.windows(16).any(|w| w == b"linux,initrd-end"));
     assert!(dtb_virt.windows(12).any(|w| w == b"root=/dev/vd"));
@@ -1261,7 +1274,11 @@ fn fdt_auto_generates_valid_mini_and_virt_dtbs() {
         machine: MachineKind::Mini,
         ram_size: 64 * 1024 * 1024,
         enable_c: false,
+        enable_b: false,
+        enable_zicond: false,
         has_disk: false,
+        has_rng: false,
+        has_9p: false,
         bootargs: None,
         initrd: None,
     });
@@ -1541,6 +1558,428 @@ fn gdb_rsp_csr_xml_vcont_binary_x_and_watchpoints() {
         recv_pkt(&mut cli),
         format!("T05watch:{:x};", RAM_BASE + 0x40)
     );
+
+    send_raw(&mut cli, b"k");
+    drop(cli);
+    srv.join().unwrap().unwrap();
+}
+
+#[test]
+fn sstc_stimecmp_and_sdtrig_triggers() {
+    // 1. Sstc: stimecmp fires delegated STI when MENVCFGH_STCE + MCOUNTEREN.TM are set
+    let mut cpu = Cpu::new(Bus::with_ram_size(
+        64 * 1024,
+        Uart8250::new_headless(None, None),
+    ));
+    cpu.csr.write(csr_addr::MIDELEG, MIP_STIP).unwrap();
+    cpu.csr.write(csr_addr::MIE, MIP_STIP).unwrap();
+    // Without STCE, S-mode access to stimecmp must trap IllegalInstruction (2)
+    cpu.priv_mode = PRIV_SUPERVISOR;
+    cpu.csr.mtvec = RAM_BASE + 0x80;
+    cpu.bus
+        .write32(RAM_BASE, enc_csr(csr_addr::STIMECMP, 0, 2, 10))
+        .unwrap();
+    cpu.bus
+        .write32(RAM_BASE + 0x80, enc_csr(csr_addr::MCAUSE, 0, 2, 11))
+        .unwrap();
+    cpu.bus.write32(RAM_BASE + 0x84, 0x0000_006F).unwrap();
+    cpu.run_steps(4);
+    assert_eq!(cpu.reg(11), 2);
+
+    // Enable STCE + mcounteren.TM + SIE, arm stimecmp = 5 from S-mode
+    let mut cpu2 = Cpu::new(Bus::with_ram_size(
+        64 * 1024,
+        Uart8250::new_headless(None, None),
+    ));
+    cpu2.csr.write(csr_addr::MENVCFGH, MENVCFGH_STCE).unwrap();
+    cpu2.csr.write(csr_addr::MCOUNTEREN, 1 << 1).unwrap();
+    cpu2.csr.write(csr_addr::MIDELEG, MIP_STIP).unwrap();
+    cpu2.csr.write(csr_addr::MIE, MIP_STIP).unwrap();
+    cpu2.csr.stvec = RAM_BASE + 0x90;
+    cpu2.priv_mode = PRIV_SUPERVISOR;
+    cpu2.csr.write(csr_addr::SSTATUS, 1 << 1).unwrap(); // SIE = 1
+    let prog = [
+        enc_i(0, 0, 0, 1, 0x13),
+        enc_csr(csr_addr::STIMECMPH, 1, 1, 0),
+        enc_i(3, 0, 0, 1, 0x13),
+        enc_csr(csr_addr::STIMECMP, 1, 1, 0), // fire once mtime >= 3
+        0x0000_006F,                          // spin until STI arrives
+    ];
+    for (i, w) in prog.iter().enumerate() {
+        cpu2.bus.write32(RAM_BASE + (i as u32) * 4, *w).unwrap();
+    }
+    cpu2.bus
+        .write32(RAM_BASE + 0x90, enc_csr(csr_addr::SCAUSE, 0, 2, 12))
+        .unwrap();
+    cpu2.bus.write32(RAM_BASE + 0x94, 0x0000_006F).unwrap();
+    cpu2.run_steps(10);
+    assert_eq!(cpu2.reg(12), 0x8000_0005); // S-mode Timer Interrupt!
+
+    // 2. Sdtrig: execute trigger fires BEFORE instruction + load trigger fires BEFORE load completes
+    let mut cpu3 = Cpu::new(Bus::with_ram_size(
+        64 * 1024,
+        Uart8250::new_headless(None, None),
+    ));
+    let exec_target = RAM_BASE + 0x20;
+    cpu3.csr.write(csr_addr::TSELECT, 0).unwrap();
+    cpu3.csr.write(csr_addr::TDATA2, exec_target).unwrap();
+    cpu3.csr
+        .write(csr_addr::TDATA1, MCONTROL_EXEC | (1 << 6)) // execute in M-mode
+        .unwrap();
+    // Write ADDI x10, x0, 99 at exec_target -> must NOT execute before trigger fires
+    let code = [
+        0x0000_0013, // 0x00 NOP
+        0x0000_0013,
+        0x0000_0013,
+        0x0000_0013,
+        0x0000_0013,
+        0x0000_0013,
+        0x0000_0013,
+        0x0000_0013,
+        enc_i(99, 0, 0, 10, 0x13), // 0x20: x10 = 99
+    ];
+    for (i, w) in code.iter().enumerate() {
+        cpu3.bus.write32(RAM_BASE + (i as u32) * 4, *w).unwrap();
+    }
+    cpu3.bus
+        .write32(RAM_BASE + 0x60, enc_csr(csr_addr::MCAUSE, 0, 2, 13))
+        .unwrap();
+    cpu3.bus
+        .write32(RAM_BASE + 0x64, enc_csr(csr_addr::MEPC, 0, 2, 14))
+        .unwrap();
+    cpu3.bus.write32(RAM_BASE + 0x68, 0x0000_006F).unwrap();
+    cpu3.csr.mtvec = RAM_BASE + 0x60;
+    cpu3.run_steps(15);
+    assert_eq!(cpu3.reg(13), 3); // Breakpoint
+    assert_eq!(cpu3.reg(14), exec_target);
+    assert_eq!(cpu3.reg(10), 0); // Trigger stopped before ADDI ran!
+
+    // Load trigger on slot 1
+    cpu3.csr.write(csr_addr::TSELECT, 0).unwrap();
+    cpu3.csr.write(csr_addr::TDATA1, 0).unwrap(); // disable exec trigger
+    cpu3.csr.write(csr_addr::TSELECT, 1).unwrap();
+    cpu3.csr.write(csr_addr::TDATA2, RAM_BASE + 0x100).unwrap();
+    cpu3.csr
+        .write(csr_addr::TDATA1, MCONTROL_LOAD | (1 << 6))
+        .unwrap();
+    cpu3.bus.write32(RAM_BASE + 0x100, 0xDEAD_BEEF).unwrap();
+    cpu3.bus
+        .write32(RAM_BASE + 0x40, enc_u(RAM_BASE, 1, 0x37))
+        .unwrap();
+    cpu3.bus
+        .write32(RAM_BASE + 0x44, enc_i(0x100, 1, 0x2, 15, 0x03)) // LW x15, 0x100(x1)
+        .unwrap();
+    cpu3.pc = RAM_BASE + 0x40;
+    cpu3.regs[13] = 0;
+    cpu3.run_steps(6);
+    assert_eq!(cpu3.reg(13), 3);
+    assert_eq!(cpu3.reg(15), 0); // Triggered before writeback
+}
+
+#[test]
+fn zba_zbb_zbs_and_zicond_extensions() {
+    // 1. Disabled by default -> IllegalInstruction (2)
+    let mut cpu_dis = Cpu::new(Bus::with_ram_size(
+        64 * 1024,
+        Uart8250::new_headless(None, None),
+    ));
+    cpu_dis
+        .bus
+        .write32(RAM_BASE, enc_r(0x10, 2, 1, 0x2, 3, 0x33))
+        .unwrap(); // sh1add
+    cpu_dis
+        .bus
+        .write32(RAM_BASE + 0x40, enc_csr(csr_addr::MCAUSE, 0, 2, 10))
+        .unwrap();
+    cpu_dis.csr.mtvec = RAM_BASE + 0x40;
+    cpu_dis.run_steps(2);
+    assert_eq!(cpu_dis.reg(10), 2);
+
+    // 2. Enabled -> all Zba/Zbb/Zbs/Zicond ops execute accurately
+    let mut cpu = Cpu::new(Bus::with_ram_size(
+        64 * 1024,
+        Uart8250::new_headless(None, None),
+    ));
+    cpu.set_enable_b(true);
+    cpu.set_enable_zicond(true);
+    cpu.regs[1] = 0x1234_0081;
+    cpu.regs[2] = 0x0000_0005;
+    cpu.regs[3] = 0;
+    let prog = [
+        enc_r(0x10, 2, 1, 0x2, 4, 0x33), // x4 = sh1add(x1, x2) = 0x1234_0081*2 + 5
+        enc_r(0x10, 2, 1, 0x4, 5, 0x33), // x5 = sh2add
+        enc_r(0x10, 2, 1, 0x6, 6, 0x33), // x6 = sh3add
+        enc_r(0x20, 2, 1, 0x7, 7, 0x33), // x7 = andn
+        enc_r(0x20, 2, 1, 0x6, 8, 0x33), // x8 = orn
+        enc_r(0x20, 2, 1, 0x4, 9, 0x33), // x9 = xnor
+        enc_r(0x05, 2, 1, 0x6, 10, 0x33), // x10 = max
+        enc_r(0x30, 2, 1, 0x1, 11, 0x33), // x11 = rol(x1, 5)
+        enc_r(0x30, 2, 1, 0x5, 12, 0x33), // x12 = ror(x1, 5)
+        enc_r(0x04, 0, 1, 0x4, 13, 0x33), // x13 = zext.h(x1)
+        enc_r(0x14, 2, 1, 0x1, 14, 0x33), // x14 = bset(x1, 5)
+        enc_r(0x24, 2, 1, 0x1, 15, 0x33), // x15 = bclr(x1, 5)
+        enc_r(0x34, 2, 1, 0x1, 16, 0x33), // x16 = binv(x1, 5)
+        enc_r(0x24, 2, 1, 0x5, 17, 0x33), // x17 = bext(x1, 5)
+        enc_r(0x07, 3, 2, 0x5, 18, 0x33), // x18 = czero.eqz(x2, 0) -> 0
+        enc_r(0x07, 2, 1, 0x5, 19, 0x33), // x19 = czero.eqz(x1, 5) -> x1
+        enc_r(0x07, 3, 2, 0x7, 20, 0x33), // x20 = czero.nez(x2, 0) -> x2
+        enc_i(0x600, 1, 0x1, 21, 0x13),  // x21 = clz(x1)
+        enc_i(0x601, 1, 0x1, 22, 0x13),  // x22 = ctz(x1)
+        enc_i(0x602, 1, 0x1, 23, 0x13),  // x23 = cpop(x1)
+        enc_i(0x604, 1, 0x1, 24, 0x13),  // x24 = sext.b(0x81) = 0xFFFF_FF81
+        enc_i(0x287, 1, 0x5, 25, 0x13),  // x25 = orc.b(0x1234_0081) = 0xFFFF_00FF
+        enc_i(0x698, 1, 0x5, 26, 0x13),  // x26 = rev8(x1) = 0x8100_3412
+        enc_i(0x280 | 5, 1, 0x1, 27, 0x13), // x27 = bseti(x1, 5)
+        enc_i(0x600 | 4, 2, 0x5, 28, 0x13), // x28 = rori(5, 4)
+    ];
+    for (i, w) in prog.iter().enumerate() {
+        cpu.bus.write32(RAM_BASE + (i as u32) * 4, *w).unwrap();
+    }
+    cpu.run_steps(prog.len() as u64);
+
+    assert_eq!(cpu.reg(4), 0x1234_0081u32.wrapping_shl(1).wrapping_add(5));
+    assert_eq!(cpu.reg(5), 0x1234_0081u32.wrapping_shl(2).wrapping_add(5));
+    assert_eq!(cpu.reg(6), 0x1234_0081u32.wrapping_shl(3).wrapping_add(5));
+    assert_eq!(cpu.reg(7), 0x1234_0081 & !5);
+    assert_eq!(cpu.reg(8), 0x1234_0081 | !5);
+    assert_eq!(cpu.reg(9), !(0x1234_0081 ^ 5));
+    assert_eq!(cpu.reg(10), 0x1234_0081);
+    assert_eq!(cpu.reg(11), 0x1234_0081u32.rotate_left(5));
+    assert_eq!(cpu.reg(12), 0x1234_0081u32.rotate_right(5));
+    assert_eq!(cpu.reg(13), 0x0081);
+    assert_eq!(cpu.reg(14), 0x1234_0081 | (1 << 5));
+    assert_eq!(cpu.reg(15), 0x1234_0081 & !(1 << 5));
+    assert_eq!(cpu.reg(16), 0x1234_0081 ^ (1 << 5));
+    assert_eq!(cpu.reg(17), 0);
+    assert_eq!(cpu.reg(18), 0);
+    assert_eq!(cpu.reg(19), 0x1234_0081);
+    assert_eq!(cpu.reg(20), 5);
+    assert_eq!(cpu.reg(21), 0x1234_0081u32.leading_zeros());
+    assert_eq!(cpu.reg(22), 0x1234_0081u32.trailing_zeros());
+    assert_eq!(cpu.reg(23), 0x1234_0081u32.count_ones());
+    assert_eq!(cpu.reg(24), 0xFFFF_FF81);
+    assert_eq!(cpu.reg(25), 0xFFFF_00FF);
+    assert_eq!(cpu.reg(26), 0x8100_3412);
+    assert_eq!(cpu.reg(27), 0x1234_0081 | (1 << 5));
+    assert_eq!(cpu.reg(28), 5u32.rotate_right(4));
+}
+
+#[test]
+fn goldfish_rtc_virtio_rng_and_virtio_9p() {
+    let dir = std::env::temp_dir().join("ferris_v_9p_share_test");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("hello.txt"), b"hello-9p-world").unwrap();
+
+    let mut bus = Bus::with_ram_size(1024 * 1024, Uart8250::new_headless(None, None));
+    bus.machine = MachineKind::Virt;
+    bus.virtio_rng = VirtioRng::with_seed(0xABCD_EF01);
+    bus.virtio_9p = Virtio9p::with_root(&dir, "host").unwrap();
+
+    // 1. Goldfish RTC: wall clock > 2020 + offset set/read + alarm IRQ via PLIC 11
+    let lo = bus.read32(RTC_BASE).unwrap();
+    let hi = bus.read32(RTC_BASE + 0x04).unwrap();
+    let ns = ((hi as u64) << 32) | (lo as u64);
+    assert!(ns > 1_577_836_800_000_000_000); // > 2020-01-01
+    bus.write32(RTC_BASE + 0x0C, 0).unwrap();
+    bus.write32(RTC_BASE + 0x08, 100).unwrap(); // alarm at t=100ns (already passed)
+    bus.write32(RTC_BASE + 0x10, 1).unwrap(); // enable alarm IRQ
+    bus.write32(PLIC_BASE + 11 * 4, 1).unwrap(); // prio[11] = 1
+    bus.write32(PLIC_BASE + 0x2000, 1 << 11).unwrap(); // M-mode enable source 11
+    bus.sync_irqs(false);
+    assert!(bus.plic.meip());
+    bus.write32(RTC_BASE + 0x1C, 1).unwrap(); // clear interrupt
+    bus.sync_irqs(false);
+    assert!(!bus.plic.meip());
+
+    // 2. VirtIO-RNG: kick writable buffer and confirm random bytes + PLIC source 2
+    assert_eq!(bus.read32(VIRTIO_RNG_BASE + 0x008).unwrap(), 4);
+    let r_desc = RAM_BASE + 0x1000;
+    let r_avail = RAM_BASE + 0x2000;
+    let r_used = RAM_BASE + 0x3000;
+    let r_buf = RAM_BASE + 0x4000;
+    bus.write32(VIRTIO_RNG_BASE + 0x038, 4).unwrap();
+    bus.write32(VIRTIO_RNG_BASE + 0x080, r_desc).unwrap();
+    bus.write32(VIRTIO_RNG_BASE + 0x090, r_avail).unwrap();
+    bus.write32(VIRTIO_RNG_BASE + 0x0A0, r_used).unwrap();
+    bus.write32(VIRTIO_RNG_BASE + 0x044, 1).unwrap();
+    bus.write32(r_desc, r_buf).unwrap();
+    bus.write32(r_desc + 8, 32).unwrap();
+    bus.write16(r_desc + 12, 2).unwrap(); // WRITE
+    bus.write16(r_avail + 4, 0).unwrap();
+    bus.write16(r_avail + 2, 1).unwrap();
+    bus.write32(VIRTIO_RNG_BASE + 0x050, 0).unwrap();
+    assert!(bus.dma_touched);
+    let mut entropy = [0u8; 32];
+    for (i, b) in entropy.iter_mut().enumerate() {
+        *b = bus.read8(r_buf + i as u32).unwrap();
+    }
+    assert!(entropy.iter().any(|&b| b != 0));
+
+    // 3. VirtIO-9p: config tag + Tversion + Tattach + Twalk("..", "hello.txt") + Tlopen + Tread
+    assert_eq!(bus.read32(VIRTIO_9P_BASE + 0x008).unwrap(), 9);
+    assert_eq!(bus.read16(VIRTIO_9P_BASE + 0x100).unwrap(), 4);
+    let mut tag = [0u8; 4];
+    for (i, slot) in tag.iter_mut().enumerate() {
+        *slot = bus.read8(VIRTIO_9P_BASE + 0x102 + i as u32).unwrap();
+    }
+    assert_eq!(&tag, b"host");
+
+    let p_desc = RAM_BASE + 0x1_0000;
+    let p_avail = RAM_BASE + 0x1_1000;
+    let p_used = RAM_BASE + 0x1_2000;
+    let p_req = RAM_BASE + 0x1_3000;
+    let p_resp = RAM_BASE + 0x1_4000;
+    bus.write32(VIRTIO_9P_BASE + 0x038, 4).unwrap();
+    bus.write32(VIRTIO_9P_BASE + 0x080, p_desc).unwrap();
+    bus.write32(VIRTIO_9P_BASE + 0x090, p_avail).unwrap();
+    bus.write32(VIRTIO_9P_BASE + 0x0A0, p_used).unwrap();
+    bus.write32(VIRTIO_9P_BASE + 0x044, 1).unwrap();
+
+    let send_9p = |b: &mut Bus, idx_ring: u16, msg_type: u8, payload: &[u8]| -> Vec<u8> {
+        let total = (7 + payload.len()) as u32;
+        let mut frame = Vec::with_capacity(total as usize);
+        frame.extend_from_slice(&total.to_le_bytes());
+        frame.push(msg_type);
+        frame.extend_from_slice(&1u16.to_le_bytes());
+        frame.extend_from_slice(payload);
+        for (i, &byte) in frame.iter().enumerate() {
+            b.write8(p_req + i as u32, byte).unwrap();
+        }
+        b.write32(p_desc, p_req).unwrap();
+        b.write32(p_desc + 8, frame.len() as u32).unwrap();
+        b.write16(p_desc + 12, 1).unwrap(); // NEXT
+        b.write16(p_desc + 14, 1).unwrap();
+        b.write32(p_desc + 16, p_resp).unwrap();
+        b.write32(p_desc + 24, 512).unwrap();
+        b.write16(p_desc + 28, 2).unwrap(); // WRITE
+        b.write16(p_avail + 4 + (idx_ring as u32 % 4) * 2, 0)
+            .unwrap();
+        b.write16(p_avail + 2, idx_ring + 1).unwrap();
+        b.write32(VIRTIO_9P_BASE + 0x050, 0).unwrap();
+        let resp_len = b.read32(p_resp).unwrap() as usize;
+        (0..resp_len)
+            .map(|i| b.read8(p_resp + i as u32).unwrap())
+            .collect()
+    };
+
+    // Tversion(100): msize=16384, "9P2000.L"
+    let mut tv = Vec::new();
+    tv.extend_from_slice(&16384u32.to_le_bytes());
+    tv.extend_from_slice(&8u16.to_le_bytes());
+    tv.extend_from_slice(b"9P2000.L");
+    let rv = send_9p(&mut bus, 0, 100, &tv);
+    assert_eq!(rv[4], 101);
+
+    // Tattach(104): fid=1
+    let mut ta = Vec::new();
+    ta.extend_from_slice(&1u32.to_le_bytes());
+    ta.extend_from_slice(&u32::MAX.to_le_bytes());
+    ta.extend_from_slice(&0u16.to_le_bytes());
+    ta.extend_from_slice(&0u16.to_le_bytes());
+    ta.extend_from_slice(&0u32.to_le_bytes());
+    assert_eq!(send_9p(&mut bus, 1, 104, &ta)[4], 105);
+
+    // Twalk(110): fid=1 -> newfid=2 through "..", "hello.txt" (".." must stay jailed at root!)
+    let mut tw = Vec::new();
+    tw.extend_from_slice(&1u32.to_le_bytes());
+    tw.extend_from_slice(&2u32.to_le_bytes());
+    tw.extend_from_slice(&2u16.to_le_bytes());
+    tw.extend_from_slice(&2u16.to_le_bytes());
+    tw.extend_from_slice(b"..");
+    tw.extend_from_slice(&9u16.to_le_bytes());
+    tw.extend_from_slice(b"hello.txt");
+    let rw = send_9p(&mut bus, 2, 110, &tw);
+    assert_eq!(rw[4], 111);
+    assert_eq!(u16::from_le_bytes([rw[7], rw[8]]), 2);
+
+    // Tlopen(12) + Tread(116) on fid=2
+    let lo_req = [2u32.to_le_bytes(), 0u32.to_le_bytes()].concat();
+    assert_eq!(send_9p(&mut bus, 3, 12, &lo_req)[4], 13);
+    let mut tr = Vec::new();
+    tr.extend_from_slice(&2u32.to_le_bytes());
+    tr.extend_from_slice(&0u64.to_le_bytes());
+    tr.extend_from_slice(&64u32.to_le_bytes());
+    let rr = send_9p(&mut bus, 4, 116, &tr);
+    assert_eq!(rr[4], 117);
+    let cnt = u32::from_le_bytes(rr[7..11].try_into().unwrap()) as usize;
+    assert_eq!(&rr[11..11 + cnt], b"hello-9p-world");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn vm_snapshot_and_gdb_rcmd_monitor() {
+    let snap = std::env::temp_dir().join("ferris_v_snapshot_test.snap");
+    let mut cpu = Cpu::new(Bus::with_ram_size(
+        64 * 1024,
+        Uart8250::new_headless(None, None),
+    ));
+    let prog = [
+        enc_i(10, 0, 0, 1, 0x13),   // ADDI x1, x0, 10
+        enc_i(25, 1, 0, 2, 0x13),   // ADDI x2, x1, 25  <-- snapshot after 2 steps
+        enc_r(0, 2, 1, 0, 3, 0x33), // ADD x3, x1, x2 (= 45)
+        enc_i(7, 3, 0, 4, 0x13),    // ADDI x4, x3, 7 (= 52)
+    ];
+    for (i, w) in prog.iter().enumerate() {
+        cpu.bus.write32(RAM_BASE + (i as u32) * 4, *w).unwrap();
+    }
+    cpu.run_steps(2);
+    assert_eq!(cpu.reg(2), 35);
+    snapshot::save_snapshot(&cpu, &snap).unwrap();
+
+    // Mutate another CPU instance, load snapshot, finish remaining 2 steps
+    let mut cpu2 = Cpu::new(Bus::with_ram_size(
+        16 * 1024,
+        Uart8250::new_headless(None, None),
+    ));
+    cpu2.regs[1] = 0xDEAD_BEEF;
+    snapshot::load_snapshot(&mut cpu2, &snap).unwrap();
+    cpu2.run_steps(2);
+    assert_eq!(cpu2.reg(3), 45);
+    assert_eq!(cpu2.reg(4), 52);
+    assert_eq!(cpu2.instret, 4);
+    let _ = fs::remove_file(&snap);
+
+    // GDB RSP `qRcmd` monitor command test
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        gdb::serve_stream(&mut cpu2, stream)
+    });
+    let mut cli = TcpStream::connect(addr).unwrap();
+    let send_raw = |s: &mut TcpStream, body: &[u8]| {
+        let csum: u8 = body.iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        s.write_all(b"$").unwrap();
+        s.write_all(body).unwrap();
+        s.write_all(format!("#{csum:02x}").as_bytes()).unwrap();
+    };
+    let recv_pkt = |s: &mut TcpStream| -> String {
+        let mut b = [0u8; 1];
+        let mut out = String::new();
+        while s.read(&mut b).unwrap() == 1 {
+            if b[0] == b'$' {
+                out.clear();
+                while s.read(&mut b).unwrap() == 1 && b[0] != b'#' {
+                    out.push(b[0] as char);
+                }
+                let mut cs = [0u8; 2];
+                s.read_exact(&mut cs).unwrap();
+                return out;
+            }
+        }
+        out
+    };
+    // "stats" in hex = "7374617473"
+    send_raw(&mut cli, b"qRcmd,7374617473");
+    let hex_reply = recv_pkt(&mut cli);
+    let text: Vec<u8> = (0..hex_reply.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex_reply[i..i + 2], 16).unwrap())
+        .collect();
+    let text = String::from_utf8(text).unwrap();
+    assert!(text.contains("instret=4"));
 
     send_raw(&mut cli, b"k");
     drop(cli);

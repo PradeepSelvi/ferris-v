@@ -117,6 +117,7 @@ pub fn disassemble(ir: u32, pc: u32) -> String {
         }
         0x13 => {
             let imm = decode::imm_i(ir) as i32;
+            let raw_imm12 = ir >> 20;
             match f3 {
                 0x0 => format!("addi {}, {}, {}", reg_name(rd), reg_name(rs1), imm),
                 0x2 => format!("slti {}, {}, {}", reg_name(rd), reg_name(rs1), imm),
@@ -125,12 +126,27 @@ pub fn disassemble(ir: u32, pc: u32) -> String {
                 0x6 => format!("ori {}, {}, {}", reg_name(rd), reg_name(rs1), imm),
                 0x7 => format!("andi {}, {}, {}", reg_name(rd), reg_name(rs1), imm),
                 0x1 if f7 == 0x00 => format!("slli {}, {}, {}", reg_name(rd), reg_name(rs1), rs2),
+                0x1 if raw_imm12 == 0x600 => format!("clz {}, {}", reg_name(rd), reg_name(rs1)),
+                0x1 if raw_imm12 == 0x601 => format!("ctz {}, {}", reg_name(rd), reg_name(rs1)),
+                0x1 if raw_imm12 == 0x602 => format!("cpop {}, {}", reg_name(rd), reg_name(rs1)),
+                0x1 if raw_imm12 == 0x604 => format!("sext.b {}, {}", reg_name(rd), reg_name(rs1)),
+                0x1 if raw_imm12 == 0x605 => format!("sext.h {}, {}", reg_name(rd), reg_name(rs1)),
+                0x1 if f7 == 0x14 => format!("bseti {}, {}, {}", reg_name(rd), reg_name(rs1), rs2),
+                0x1 if f7 == 0x24 => format!("bclri {}, {}, {}", reg_name(rd), reg_name(rs1), rs2),
+                0x1 if f7 == 0x34 => format!("binvi {}, {}, {}", reg_name(rd), reg_name(rs1), rs2),
                 0x5 if f7 == 0x00 => format!("srli {}, {}, {}", reg_name(rd), reg_name(rs1), rs2),
                 0x5 if f7 == 0x20 => format!("srai {}, {}, {}", reg_name(rd), reg_name(rs1), rs2),
+                0x5 if f7 == 0x30 => format!("rori {}, {}, {}", reg_name(rd), reg_name(rs1), rs2),
+                0x5 if f7 == 0x24 => format!("bexti {}, {}, {}", reg_name(rd), reg_name(rs1), rs2),
+                0x5 if raw_imm12 == 0x287 => format!("orc.b {}, {}", reg_name(rd), reg_name(rs1)),
+                0x5 if raw_imm12 == 0x698 => format!("rev8 {}, {}", reg_name(rd), reg_name(rs1)),
                 _ => format!(".word {ir:#010x}"),
             }
         }
         0x33 => {
+            if f7 == 0x04 && f3 == 0x4 && rs2 == 0 {
+                return format!("zext.h {}, {}", reg_name(rd), reg_name(rs1));
+            }
             let mnem = match (f7, f3) {
                 (0x00, 0x0) => "add",
                 (0x20, 0x0) => "sub",
@@ -150,6 +166,24 @@ pub fn disassemble(ir: u32, pc: u32) -> String {
                 (0x01, 0x5) => "divu",
                 (0x01, 0x6) => "rem",
                 (0x01, 0x7) => "remu",
+                (0x10, 0x2) => "sh1add",
+                (0x10, 0x4) => "sh2add",
+                (0x10, 0x6) => "sh3add",
+                (0x20, 0x7) => "andn",
+                (0x20, 0x6) => "orn",
+                (0x20, 0x4) => "xnor",
+                (0x05, 0x4) => "min",
+                (0x05, 0x5) => "minu",
+                (0x05, 0x6) => "max",
+                (0x05, 0x7) => "maxu",
+                (0x30, 0x1) => "rol",
+                (0x30, 0x5) => "ror",
+                (0x24, 0x1) => "bclr",
+                (0x24, 0x5) => "bext",
+                (0x34, 0x1) => "binv",
+                (0x14, 0x1) => "bset",
+                (0x07, 0x5) => "czero.eqz",
+                (0x07, 0x7) => "czero.nez",
                 _ => return format!(".word {ir:#010x}"),
             };
             format!(

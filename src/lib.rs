@@ -1,4 +1,19 @@
-//! `rv32ima-rs` — Minimalist RISC-V `RV32IMA` emulator library.
+//! Zero-dependency RV32IMAC (M/S/U + Sv32 MMU + PMP + Sdtrig + Sstc) RISC-V system emulator.
+//!
+//! # Library Example
+//!
+//! ```rust
+//! use rv32ima_rs::bus::{Bus, RAM_BASE};
+//! use rv32ima_rs::cpu::Cpu;
+//! use rv32ima_rs::uart::Uart8250;
+//!
+//! let mut bus = Bus::with_ram_size(64 * 1024, Uart8250::new_headless(None, None));
+//! // ADDI x10, x0, 42
+//! bus.write32(RAM_BASE, 0x02A0_0513).unwrap();
+//! let mut cpu = Cpu::new(bus);
+//! cpu.run_steps(1);
+//! assert_eq!(cpu.reg(10), 42);
+//! ```
 
 pub mod bus;
 pub mod clint;
@@ -12,7 +27,12 @@ pub mod gdb;
 pub mod mmu;
 pub mod plic;
 pub mod pmp;
+pub mod rtc;
 pub mod rvc;
+pub mod snapshot;
 pub mod trap;
 pub mod uart;
 pub mod virtio;
+pub mod virtio_9p;
+pub mod virtio_rng;
+pub mod virtq;

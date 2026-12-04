@@ -67,6 +67,11 @@ impl Pmp {
         self.configured = self.cfg.iter().any(|&c| (c & PMP_A_MASK) != PMP_A_OFF);
     }
 
+    /// Recomputes cached `configured` flag after direct `cfg` updates (e.g., snapshot restore).
+    pub fn refresh_configured(&mut self) {
+        self.configured = self.cfg.iter().any(|&c| (c & PMP_A_MASK) != PMP_A_OFF);
+    }
+
     /// Reads `pmpaddr[idx]` (`idx` in `0..16`).
     pub fn read_addr(&self, idx: usize) -> u32 {
         self.addr[idx]
@@ -83,12 +88,23 @@ impl Pmp {
         self.addr[idx] = val;
     }
 
+    /// Returns `true` if any PMP region is enabled or strict unconfigured denial is active.
+    #[inline(always)]
+    pub fn is_active(&self) -> bool {
+        self.configured || self.strict_unconfigured
+    }
+
     /// Checks whether a physical access `[pa, pa + size)` is permitted in `priv_mode`.
-    #[inline]
+    #[inline(always)]
     pub fn check(&self, pa: u32, size: u32, access: AccessType, priv_mode: u8) -> bool {
-        if !self.configured && !self.strict_unconfigured {
+        if !self.is_active() {
             return true;
         }
+        self.check_slow(pa, size, access, priv_mode)
+    }
+
+    #[inline]
+    fn check_slow(&self, pa: u32, size: u32, access: AccessType, priv_mode: u8) -> bool {
         let start = pa as u64;
         let end = start + (size.max(1) as u64);
 

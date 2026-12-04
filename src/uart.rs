@@ -1,11 +1,16 @@
 //! 8250/16550-compatible UART MMIO device with non-blocking host I/O.
 
 use std::io::{self, Read, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
+
+pub const MONITOR_NONE: u8 = 0;
+pub const MONITOR_HELP: u8 = 1;
+pub const MONITOR_INFO: u8 = 2;
+pub const MONITOR_TRACE: u8 = 3;
 
 /// Emulates a minimal 8250 UART console mapped at `0x1000_0000`.
 pub struct Uart8250 {
@@ -13,6 +18,7 @@ pub struct Uart8250 {
     pending: Option<u8>,
     tx_sink: Option<Arc<Mutex<Vec<u8>>>>,
     host_exit: Arc<AtomicBool>,
+    monitor_req: Arc<AtomicU8>,
     rx_wake: Option<Arc<(Mutex<u64>, Condvar)>>,
     ier: u8,
     thre_ipending: bool,
@@ -31,11 +37,13 @@ impl Default for Uart8250 {
 
 impl Uart8250 {
     /// Creates an interactive UART backed by a background `stdin` reader thread and `stdout`.
-    /// Pressing `Ctrl+A` followed by `x` sets `host_exit_requested()` so a hung guest can exit.
+    /// `Ctrl+A` escape shortcuts: `x`/`q` exit, `h`/`?` help, `i` CPU info, `t` toggle trace.
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel();
         let host_exit = Arc::new(AtomicBool::new(false));
         let exit_flag = Arc::clone(&host_exit);
+        let monitor_req = Arc::new(AtomicU8::new(MONITOR_NONE));
+        let mon_flag = Arc::clone(&monitor_req);
         let wake = Arc::new((Mutex::new(0u64), Condvar::new()));
         let wake_tx = Arc::clone(&wake);
         let notify = |w: &Arc<(Mutex<u64>, Condvar)>| {
@@ -52,10 +60,28 @@ impl Uart8250 {
                 let b = buf[0];
                 if saw_ctrl_a {
                     saw_ctrl_a = false;
-                    if b == b'x' || b == b'X' {
-                        exit_flag.store(true, Ordering::Relaxed);
-                        notify(&wake_tx);
-                        break;
+                    match b {
+                        b'x' | b'X' | b'q' | b'Q' => {
+                            exit_flag.store(true, Ordering::Relaxed);
+                            notify(&wake_tx);
+                            break;
+                        }
+                        b'h' | b'H' | b'?' => {
+                            mon_flag.store(MONITOR_HELP, Ordering::Relaxed);
+                            notify(&wake_tx);
+                            continue;
+                        }
+                        b'i' | b'I' => {
+                            mon_flag.store(MONITOR_INFO, Ordering::Relaxed);
+                            notify(&wake_tx);
+                            continue;
+                        }
+                        b't' | b'T' => {
+                            mon_flag.store(MONITOR_TRACE, Ordering::Relaxed);
+                            notify(&wake_tx);
+                            continue;
+                        }
+                        _ => {}
                     }
                     if tx.send(0x01).is_err() || tx.send(b).is_err() {
                         break;
@@ -77,19 +103,26 @@ impl Uart8250 {
                 notify(&wake_tx);
             }
         });
-        Self::with_channel_wake(Some(rx), None, host_exit, Some(wake))
+        Self::with_channel_wake(Some(rx), None, host_exit, monitor_req, Some(wake))
     }
 
     /// Creates a headless UART for tests that captures transmitted bytes in memory and reads
     /// from an optional `mpsc::Receiver<u8>`.
     pub fn new_headless(rx: Option<Receiver<u8>>, tx_sink: Option<Arc<Mutex<Vec<u8>>>>) -> Self {
-        Self::with_channel_wake(rx, tx_sink, Arc::new(AtomicBool::new(false)), None)
+        Self::with_channel_wake(
+            rx,
+            tx_sink,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU8::new(MONITOR_NONE)),
+            None,
+        )
     }
 
     fn with_channel_wake(
         rx: Option<Receiver<u8>>,
         tx_sink: Option<Arc<Mutex<Vec<u8>>>>,
         host_exit: Arc<AtomicBool>,
+        monitor_req: Arc<AtomicU8>,
         rx_wake: Option<Arc<(Mutex<u64>, Condvar)>>,
     ) -> Self {
         Self {
@@ -97,6 +130,7 @@ impl Uart8250 {
             pending: None,
             tx_sink,
             host_exit,
+            monitor_req,
             rx_wake,
             ier: 0,
             thre_ipending: false,
@@ -108,15 +142,33 @@ impl Uart8250 {
         }
     }
 
-    /// Waits up to `timeout` for incoming UART stdin bytes (wakes immediately on arrival).
-    pub fn wait_rx_timeout(&self, timeout: Duration) {
-        if self.pending.is_some() || self.host_exit_requested() {
+    /// Consumes and returns any pending `Ctrl+A` host monitor escape command (`MONITOR_*`).
+    #[inline]
+    pub fn take_monitor_request(&self) -> u8 {
+        self.monitor_req.swap(MONITOR_NONE, Ordering::Relaxed)
+    }
+
+    /// Waits up to `timeout` for incoming UART stdin bytes without missing concurrent notifications.
+    pub fn wait_rx_timeout(&mut self, timeout: Duration) {
+        self.poll_rx();
+        if self.pending.is_some()
+            || self.host_exit_requested()
+            || self.monitor_req.load(Ordering::Relaxed) != MONITOR_NONE
+        {
             return;
         }
-        if let Some(wake) = &self.rx_wake {
-            if let Ok(guard) = wake.0.lock() {
-                let _ = wake.1.wait_timeout(guard, timeout);
+        if let Some(wake) = self.rx_wake.clone() {
+            let seq_before = wake.0.lock().map(|g| *g).unwrap_or(0);
+            self.poll_rx();
+            if self.pending.is_some() || self.host_exit_requested() {
+                return;
             }
+            if let Ok(guard) = wake.0.lock() {
+                if *guard == seq_before {
+                    let _ = wake.1.wait_timeout(guard, timeout);
+                }
+            }
+            self.poll_rx();
         } else {
             thread::sleep(timeout);
         }
@@ -133,6 +185,41 @@ impl Uart8250 {
     pub fn irq_pending(&self) -> bool {
         ((self.ier & 0x01) != 0 && self.pending.is_some())
             || ((self.ier & 0x02) != 0 && self.thre_ipending)
+    }
+
+    pub fn snapshot_raw(&self) -> (u8, bool, u8, u8, u8, u8, u8, Option<u8>) {
+        (
+            self.ier,
+            self.thre_ipending,
+            self.lcr,
+            self.mcr,
+            self.scr,
+            self.dll,
+            self.dlm,
+            self.pending,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore_raw(
+        &mut self,
+        ier: u8,
+        thre_ipending: bool,
+        lcr: u8,
+        mcr: u8,
+        scr: u8,
+        dll: u8,
+        dlm: u8,
+        pending: Option<u8>,
+    ) {
+        self.ier = ier;
+        self.thre_ipending = thre_ipending;
+        self.lcr = lcr;
+        self.mcr = mcr;
+        self.scr = scr;
+        self.dll = dll;
+        self.dlm = dlm;
+        self.pending = pending;
     }
 
     /// Polls the background receiver channel if no byte is currently buffered.
