@@ -7,14 +7,18 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use rv32ima_rs::bus::{Bus, MachineKind, RAM_BASE, RAM_SIZE};
-use rv32ima_rs::cpu::{Cpu, LOG_IRQ, LOG_MMIO, LOG_MMU, LOG_TRAP};
+use rv32ima_rs::clint::MAX_HARTS;
+use rv32ima_rs::cpu::{Machine, LOG_IRQ, LOG_MMIO, LOG_MMU, LOG_TRAP};
+use rv32ima_rs::csr::MENVCFGH_STCE;
 use rv32ima_rs::elf;
 use rv32ima_rs::fdt::{self, FdtConfig};
 use rv32ima_rs::gdb;
+use rv32ima_rs::slirp::{self, NetMode};
 use rv32ima_rs::snapshot;
 use rv32ima_rs::uart::{Uart8250, MONITOR_HELP, MONITOR_INFO, MONITOR_TRACE};
 use rv32ima_rs::virtio::VirtioBlk;
 use rv32ima_rs::virtio_9p::Virtio9p;
+use rv32ima_rs::virtio_net::VirtioNet;
 use rv32ima_rs::virtio_rng::VirtioRng;
 
 const DEFAULT_VIRT_KERNEL_ADDR: u32 = 0x8040_0000;
@@ -29,9 +33,11 @@ struct Config {
     disk_path: Option<String>,
     disk_rw: bool,
     share_spec: Option<(String, String)>,
+    net_mode: NetMode,
     save_path: Option<String>,
     load_path: Option<String>,
     machine: MachineKind,
+    smp_cpus: usize,
     ram_size: usize,
     use_tohost: bool,
     max_steps: Option<u64>,
@@ -40,6 +46,8 @@ struct Config {
     strict_pmp: bool,
     no_cache: bool,
     enable_c: bool,
+    enable_f: bool,
+    enable_d: bool,
     enable_b: bool,
     enable_zicond: bool,
     trace: bool,
@@ -55,6 +63,7 @@ fn print_usage(bin: &str) {
          \n\
          Options:\n\
          \x20 --machine <kind>      Board profile: mini (default) or virt (OpenSBI/QEMU map)\n\
+         \x20 --smp <N>             Number of hardware harts (1..=8, default: 1)\n\
          \x20 --dtb <path>          Override auto-generated Device Tree Blob with file path\n\
          \x20 --append <cmdline>    Kernel bootargs string for auto-generated DTB\n\
          \x20 --initrd <path>       Load initramfs/initrd near top of RAM for auto-DTB\n\
@@ -63,12 +72,15 @@ fn print_usage(bin: &str) {
          \x20 --disk <path>         Attach raw disk image via VirtIO-blk (0x1000_1000)\n\
          \x20 --disk-rw             Stream VirtIO-blk writes directly to --disk file\n\
          \x20 --share <dir>[:tag]   Expose host dir via VirtIO-9p (0x1000_3000, tag 'host')\n\
+         \x20 --net <spec>          Attach VirtIO-net (0x1000_4000): user[,hostfwd=...] | loopback | none\n\
          \x20 --save <path>         Save deterministic VM snapshot when execution stops\n\
          \x20 --load <path>         Restore VM state from a saved snapshot\n\
          \x20 --ram-mb <N>          RAM size in MiB (default: 64)\n\
          \x20 --tohost              Enable HTIF tohost termination for riscv-tests ELFs\n\
          \x20 --max-steps <N>       Stop after executing at most N instructions\n\
          \x20 --ext-c               Enable RV32C 16-bit compressed instructions (RV32IMAC)\n\
+         \x20 --ext-f               Enable RV32F single-precision floating-point\n\
+         \x20 --ext-d               Enable RV32D double-precision floating-point (implies --ext-f)\n\
          \x20 --ext-b               Enable Zba/Zbb/Zbs bit-manipulation extensions\n\
          \x20 --ext-zicond          Enable Zicond integer conditional operations\n\
          \x20 --strict-align        Trap on unaligned RAM loads/stores\n\
@@ -117,9 +129,11 @@ fn parse_args() -> Result<Config, i32> {
     let mut disk_path: Option<String> = None;
     let mut disk_rw = false;
     let mut share_spec: Option<(String, String)> = None;
+    let mut net_mode = NetMode::None;
     let mut save_path: Option<String> = None;
     let mut load_path: Option<String> = None;
     let mut machine = MachineKind::Mini;
+    let mut smp_cpus: usize = 1;
     let mut ram_size = RAM_SIZE;
     let mut use_tohost = false;
     let mut max_steps = None;
@@ -128,6 +142,8 @@ fn parse_args() -> Result<Config, i32> {
     let mut strict_pmp = false;
     let mut no_cache = false;
     let mut enable_c = false;
+    let mut enable_f = false;
+    let mut enable_d = false;
     let mut enable_b = false;
     let mut enable_zicond = false;
     let mut trace = false;
@@ -160,6 +176,22 @@ fn parse_args() -> Result<Config, i32> {
                         return Err(1);
                     }
                 };
+            }
+            "--smp" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    eprintln!("Error: --smp requires a hart count (1..={MAX_HARTS})");
+                    1
+                })?;
+                let n: usize = val.parse().map_err(|_| {
+                    eprintln!("Error: invalid --smp value '{val}'");
+                    1
+                })?;
+                if n == 0 || n > MAX_HARTS {
+                    eprintln!("Error: --smp must be between 1 and {MAX_HARTS}");
+                    return Err(1);
+                }
+                smp_cpus = n;
             }
             "--dtb" => {
                 i += 1;
@@ -241,6 +273,17 @@ fn parse_args() -> Result<Config, i32> {
                 };
                 share_spec = Some((dir, tag));
             }
+            "--net" => {
+                i += 1;
+                let spec = args.get(i).ok_or_else(|| {
+                    eprintln!("Error: --net requires <user[,hostfwd=...]|loopback|none>");
+                    1
+                })?;
+                net_mode = slirp::parse_net_spec(spec).map_err(|e| {
+                    eprintln!("Error: {e}");
+                    1
+                })?;
+            }
             "--save" => {
                 i += 1;
                 let path = args.get(i).ok_or_else(|| {
@@ -302,6 +345,13 @@ fn parse_args() -> Result<Config, i32> {
             }
             "--ext-c" => {
                 enable_c = true;
+            }
+            "--ext-f" => {
+                enable_f = true;
+            }
+            "--ext-d" => {
+                enable_d = true;
+                enable_f = true;
             }
             "--ext-b" => {
                 enable_b = true;
@@ -371,9 +421,11 @@ fn parse_args() -> Result<Config, i32> {
         disk_path,
         disk_rw,
         share_spec,
+        net_mode,
         save_path,
         load_path,
         machine,
+        smp_cpus,
         ram_size,
         use_tohost,
         max_steps,
@@ -382,6 +434,8 @@ fn parse_args() -> Result<Config, i32> {
         strict_pmp,
         no_cache,
         enable_c,
+        enable_f,
+        enable_d,
         enable_b,
         enable_zicond,
         trace,
@@ -398,7 +452,7 @@ fn load_machine(
     initrd_bytes: Option<&[u8]>,
     dtb_bytes: Option<&[u8]>,
     disk_bytes: Option<&[u8]>,
-) -> Result<Cpu, String> {
+) -> Result<Machine, String> {
     let mut bus = Bus::with_ram_size(cfg.ram_size, Uart8250::new());
     bus.machine = cfg.machine;
     bus.strict_align = cfg.strict_align;
@@ -412,6 +466,11 @@ fn load_machine(
             .map_err(|e| format!("failed to attach --share '{dir}:{tag}': {e}"))?;
     }
 
+    if !matches!(cfg.net_mode, NetMode::None) {
+        bus.virtio_net = VirtioNet::with_mode(cfg.net_mode.clone())
+            .map_err(|e| format!("failed to attach --net: {e}"))?;
+    }
+
     let has_disk = cfg.disk_path.is_some();
     if cfg.disk_rw {
         if let Some(path) = &cfg.disk_path {
@@ -422,43 +481,51 @@ fn load_machine(
         bus.virtio = VirtioBlk::with_disk(disk.to_vec());
     }
 
-    let mut cpu = Cpu::new(bus);
-    cpu.cache_enabled = !cfg.no_cache;
-    cpu.set_enable_c(cfg.enable_c);
-    cpu.set_enable_b(cfg.enable_b);
-    cpu.set_enable_zicond(cfg.enable_zicond);
-    cpu.trace = cfg.trace;
-    cpu.log_flags = cfg.log_flags;
-    cpu.csr.pmp.strict_unconfigured = cfg.strict_pmp;
+    let mut machine = Machine::new(bus, cfg.smp_cpus);
+    machine.set_enable_c(cfg.enable_c);
+    machine.set_enable_f(cfg.enable_f);
+    machine.set_enable_d(cfg.enable_d);
+    machine.set_enable_b(cfg.enable_b);
+    machine.set_enable_zicond(cfg.enable_zicond);
+    for hart in &mut machine.harts {
+        hart.cache_enabled = !cfg.no_cache;
+        hart.trace = cfg.trace;
+        hart.log_flags = cfg.log_flags;
+        hart.csr.pmp.strict_unconfigured = cfg.strict_pmp;
+    }
 
     if let Some(snap_path) = &cfg.load_path {
-        snapshot::load_snapshot(&mut cpu, snap_path)
+        snapshot::load_machine_snapshot(&mut machine, snap_path)
             .map_err(|e| format!("failed to load snapshot '{snap_path}': {e}"))?;
-        if cpu.bus.machine == MachineKind::Virt && !cpu.bus.virtio_rng.mmio.attached {
-            cpu.bus.virtio_rng = VirtioRng::new();
+        if machine.bus.machine == MachineKind::Virt && !machine.bus.virtio_rng.mmio.attached {
+            machine.bus.virtio_rng = VirtioRng::new();
         }
-        return Ok(cpu);
+        return Ok(machine);
     }
 
     let image_bytes = image_bytes.ok_or_else(|| "missing image file".to_string())?;
     let mut low_used = 0usize;
     if elf::is_elf(image_bytes) {
-        let info = elf::load_elf(&mut cpu.bus, image_bytes)?;
-        cpu.pc = info.entry;
+        let info = elf::load_elf(&mut machine.bus, image_bytes)?;
+        for hart in &mut machine.harts {
+            hart.pc = info.entry;
+        }
         if cfg.use_tohost {
-            cpu.bus.tohost_addr = info.tohost_addr;
+            machine.bus.tohost_addr = info.tohost_addr;
         }
     } else {
-        cpu.bus.load_bytes(RAM_BASE, image_bytes)?;
-        cpu.pc = RAM_BASE;
+        machine.bus.load_bytes(RAM_BASE, image_bytes)?;
+        for hart in &mut machine.harts {
+            hart.pc = RAM_BASE;
+        }
         low_used = image_bytes.len();
     }
 
     if let Some(kernel) = kernel_bytes {
         if elf::is_elf(kernel) {
-            elf::load_elf(&mut cpu.bus, kernel)?;
+            elf::load_elf(&mut machine.bus, kernel)?;
         } else {
-            cpu.bus.load_bytes(cfg.kernel_addr, kernel)?;
+            machine.bus.load_bytes(cfg.kernel_addr, kernel)?;
             if let Some(koff) = cfg.kernel_addr.checked_sub(RAM_BASE) {
                 low_used = low_used.max(koff as usize + kernel.len());
             }
@@ -493,12 +560,16 @@ fn load_machine(
             let probe = fdt::generate_dtb(&FdtConfig {
                 machine: cfg.machine,
                 ram_size: cfg.ram_size as u32,
+                smp_cpus: cfg.smp_cpus,
                 enable_c: cfg.enable_c,
+                enable_f: cfg.enable_f,
+                enable_d: cfg.enable_d,
                 enable_b: cfg.enable_b,
                 enable_zicond: cfg.enable_zicond,
                 has_disk,
                 has_rng: cfg.machine == MachineKind::Virt,
                 has_9p: cfg.share_spec.is_some(),
+                has_net: !matches!(cfg.net_mode, NetMode::None),
                 bootargs: cfg.bootargs.as_deref(),
                 initrd: initrd_bytes.map(|_| (0, 0)),
             });
@@ -519,12 +590,16 @@ fn load_machine(
             dtb_owned = fdt::generate_dtb(&FdtConfig {
                 machine: cfg.machine,
                 ram_size: cfg.ram_size as u32,
+                smp_cpus: cfg.smp_cpus,
                 enable_c: cfg.enable_c,
+                enable_f: cfg.enable_f,
+                enable_d: cfg.enable_d,
                 enable_b: cfg.enable_b,
                 enable_zicond: cfg.enable_zicond,
                 has_disk,
                 has_rng: cfg.machine == MachineKind::Virt,
                 has_9p: cfg.share_spec.is_some(),
+                has_net: !matches!(cfg.net_mode, NetMode::None),
                 bootargs: cfg.bootargs.as_deref(),
                 initrd: initrd_pos.map(|(_, s)| (s, s + initrd_bytes.unwrap().len() as u32)),
             });
@@ -537,7 +612,7 @@ fn load_machine(
         if off < low_used {
             return Err("initrd placement overlaps image/kernel in RAM".to_string());
         }
-        cpu.bus.load_bytes(addr, initrd)?;
+        machine.bus.load_bytes(addr, initrd)?;
     }
 
     if let Some(dtb) = final_dtb {
@@ -550,12 +625,14 @@ fn load_machine(
         if dtb_off < low_used {
             return Err("DTB placement overlaps image/kernel in RAM".to_string());
         }
-        cpu.bus.load_bytes(dtb_addr, dtb)?;
-        cpu.regs[10] = 0; // a0 = mhartid
-        cpu.regs[11] = dtb_addr; // a1 = DTB physical address
+        machine.bus.load_bytes(dtb_addr, dtb)?;
+        for hart in &mut machine.harts {
+            hart.regs[10] = hart.hart_id as u32; // a0 = mhartid
+            hart.regs[11] = dtb_addr; // a1 = DTB physical address
+        }
     }
 
-    Ok(cpu)
+    Ok(machine)
 }
 
 /// Restores terminal line/echo state automatically when dropped.
@@ -738,7 +815,7 @@ pub fn main() -> ExitCode {
     let run_start = Instant::now();
 
     loop {
-        let mut cpu = match load_machine(
+        let mut machine = match load_machine(
             &cfg,
             image_bytes.as_deref(),
             kernel_bytes.as_deref(),
@@ -746,7 +823,7 @@ pub fn main() -> ExitCode {
             dtb_bytes.as_deref(),
             disk_bytes.as_deref(),
         ) {
-            Ok(c) => c,
+            Ok(m) => m,
             Err(e) => {
                 eprintln!("Initialization error: {e}");
                 return ExitCode::from(1);
@@ -754,53 +831,60 @@ pub fn main() -> ExitCode {
         };
 
         if let Some(addr) = &cfg.gdb_addr {
-            if let Err(e) = gdb::serve(&mut cpu, addr) {
+            if let Err(e) = gdb::serve_machine(&mut machine, addr) {
                 eprintln!("GDB server error: {e}");
                 return ExitCode::from(1);
             }
             if cfg.stats {
+                let total_instret: u64 = machine.harts.iter().map(|h| h.instret).sum();
                 let secs = run_start.elapsed().as_secs_f64().max(1e-9);
                 eprintln!(
                     "Stats: {} instructions in {:.3}s ({:.2} MIPS)",
-                    cpu.instret,
+                    total_instret,
                     secs,
-                    (cpu.instret as f64 / 1e6) / secs
+                    (total_instret as f64 / 1e6) / secs
                 );
             }
             break;
         }
 
         let mut total_steps = 0u64;
-        let ticks_per_us = if cpu.bus.machine == MachineKind::Virt {
+        let smp = machine.harts.len();
+        let ticks_per_us = if machine.bus.machine == MachineKind::Virt {
             10
         } else {
             1
         };
         loop {
-            match cpu.bus.uart.take_monitor_request() {
+            match machine.bus.uart.take_monitor_request() {
                 MONITOR_HELP => {
                     eprintln!("[monitor] Ctrl+A shortcuts: x/q=exit | h/?=help | i=cpu-info | t=toggle-trace");
                 }
                 MONITOR_INFO => {
+                    let h0 = &machine.harts[0];
                     eprintln!(
-                        "[monitor] pc={:#010x} priv={} instret={} wfi={} mtime={} satp={:#010x} mstatus={:#010x}",
-                        cpu.pc,
-                        cpu.priv_mode,
-                        cpu.instret,
-                        cpu.wfi,
-                        cpu.bus.clint.mtime,
-                        cpu.csr.satp,
-                        cpu.csr.mstatus
+                        "[monitor] smp={} h0: pc={:#010x} priv={} instret={} wfi={} mtime={} satp={:#010x} mstatus={:#010x}",
+                        smp,
+                        h0.pc,
+                        h0.priv_mode,
+                        h0.instret,
+                        h0.wfi,
+                        machine.bus.clint.mtime,
+                        h0.csr.satp,
+                        h0.csr.mstatus
                     );
                 }
                 MONITOR_TRACE => {
-                    cpu.trace = !cpu.trace;
-                    eprintln!("[monitor] instruction trace = {}", cpu.trace);
+                    let new_state = !machine.harts[0].trace;
+                    for hart in &mut machine.harts {
+                        hart.trace = new_state;
+                    }
+                    eprintln!("[monitor] instruction trace = {new_state}");
                 }
                 _ => {}
             }
 
-            if cpu.halted || cpu.bus.tohost_value.is_some() || cpu.bus.uart.host_exit_requested() {
+            if machine.should_stop() || machine.bus.uart.host_exit_requested() {
                 break;
             }
             if let Some(limit) = cfg.max_steps {
@@ -809,40 +893,72 @@ pub fn main() -> ExitCode {
                 }
             }
 
-            if cpu.wfi {
+            if machine.all_wfi() {
                 let before = Instant::now();
-                let ticks_left = cpu.bus.clint.mtimecmp.saturating_sub(cpu.bus.clint.mtime);
+                let mut next_dl = machine.bus.clint.next_deadline(smp);
+                for hart in &machine.harts {
+                    if (hart.csr.menvcfgh & MENVCFGH_STCE) != 0 {
+                        next_dl = next_dl.min(hart.csr.stimecmp);
+                    }
+                }
+                let ticks_left = next_dl.saturating_sub(machine.bus.clint.mtime);
                 let us_left = ticks_left.div_ceil(ticks_per_us);
                 let cap_us = us_left.clamp(50, 1000);
-                cpu.bus.uart.wait_rx_timeout(Duration::from_micros(cap_us));
+                machine
+                    .bus
+                    .uart
+                    .wait_rx_timeout(Duration::from_micros(cap_us));
                 let elapsed_us = before.elapsed().as_micros().max(1) as u64;
-                cpu.bus.clint.tick(elapsed_us.saturating_mul(ticks_per_us));
-                cpu.bus.sync_irqs(true);
-                cpu.step();
-                total_steps += 1;
+                machine
+                    .bus
+                    .clint
+                    .tick(elapsed_us.saturating_mul(ticks_per_us));
+                machine.bus.sync_irqs(true);
+                machine.run_round(1);
+                total_steps += smp as u64;
                 continue;
             }
 
-            // Execute in tight batches of 2048 instructions for throughput.
-            let batch = match cfg.max_steps {
-                Some(limit) => (limit - total_steps).min(2048),
-                None => 2048,
-            };
-            let ran = cpu.run_steps(batch);
-            total_steps += ran;
+            // Execute in tight batches for throughput while keeping SMP quantum fine-grained.
+            if smp == 1 {
+                let batch = match cfg.max_steps {
+                    Some(limit) => (limit - total_steps).min(2048) as usize,
+                    None => 2048,
+                };
+                let before_i = machine.harts[0].instret;
+                machine.run_round(batch);
+                let ran = machine.harts[0].instret.saturating_sub(before_i).max(1);
+                total_steps += ran;
+            } else {
+                let mut rounds = 0usize;
+                while rounds < 32 && !machine.should_stop() && !machine.all_wfi() {
+                    let rem = cfg
+                        .max_steps
+                        .map(|limit| limit.saturating_sub(total_steps))
+                        .unwrap_or(64);
+                    if rem == 0 {
+                        break;
+                    }
+                    let quantum = (rem as usize).min(64);
+                    machine.run_round(quantum);
+                    total_steps += (quantum * smp) as u64;
+                    rounds += 1;
+                }
+            }
         }
 
+        let total_instret: u64 = machine.harts.iter().map(|h| h.instret).sum();
         if cfg.stats {
             let secs = run_start.elapsed().as_secs_f64().max(1e-9);
             eprintln!(
                 "Stats: {} instructions in {:.3}s ({:.2} MIPS)",
-                cpu.instret,
+                total_instret,
                 secs,
-                (cpu.instret as f64 / 1e6) / secs
+                (total_instret as f64 / 1e6) / secs
             );
         }
 
-        if let Some(tohost) = cpu.bus.tohost_value {
+        if let Some(tohost) = machine.bus.tohost_value {
             if tohost == 1 {
                 return ExitCode::SUCCESS;
             }
@@ -853,18 +969,18 @@ pub fn main() -> ExitCode {
             return ExitCode::from(1);
         }
 
-        if cfg.disk_rw && cpu.bus.virtio.dirty {
-            let _ = cpu.bus.virtio.sync();
+        if cfg.disk_rw && machine.bus.virtio.dirty {
+            let _ = machine.bus.virtio.sync();
         }
 
         if let Some(save_path) = &cfg.save_path {
-            if let Err(e) = snapshot::save_snapshot(&cpu, save_path) {
+            if let Err(e) = snapshot::save_machine_snapshot(&machine, save_path) {
                 eprintln!("Failed to save snapshot '{save_path}': {e}");
                 return ExitCode::from(1);
             }
         }
 
-        if cpu.reboot_requested {
+        if machine.any_reboot_requested() {
             continue;
         }
 

@@ -21,6 +21,7 @@ pub struct Pmp {
     pub addr: [u32; NUM_PMP],
     pub strict_unconfigured: bool,
     configured: bool,
+    ranges: [(u64, u64); NUM_PMP],
 }
 
 impl Default for Pmp {
@@ -37,6 +38,7 @@ impl Pmp {
             addr: [0; NUM_PMP],
             strict_unconfigured: false,
             configured: false,
+            ranges: [(0, 0); NUM_PMP],
         }
     }
 
@@ -64,12 +66,21 @@ impl Pmp {
             }
             self.cfg[idx] = byte;
         }
-        self.configured = self.cfg.iter().any(|&c| (c & PMP_A_MASK) != PMP_A_OFF);
+        self.refresh_configured();
     }
 
-    /// Recomputes cached `configured` flag after direct `cfg` updates (e.g., snapshot restore).
+    /// Recomputes cached `configured` flag and decoded `[lo, hi)` bounds after PMP CSR updates.
     pub fn refresh_configured(&mut self) {
-        self.configured = self.cfg.iter().any(|&c| (c & PMP_A_MASK) != PMP_A_OFF);
+        self.configured = false;
+        for i in 0..NUM_PMP {
+            let mode = self.cfg[i] & PMP_A_MASK;
+            if mode == PMP_A_OFF {
+                self.ranges[i] = (0, 0);
+            } else {
+                self.configured = true;
+                self.ranges[i] = self.entry_range(i, mode);
+            }
+        }
     }
 
     /// Reads `pmpaddr[idx]` (`idx` in `0..16`).
@@ -86,6 +97,7 @@ impl Pmp {
             return;
         }
         self.addr[idx] = val;
+        self.refresh_configured();
     }
 
     /// Returns `true` if any PMP region is enabled or strict unconfigured denial is active.
@@ -114,7 +126,7 @@ impl Pmp {
             if mode == PMP_A_OFF {
                 continue;
             }
-            let (lo, hi) = self.entry_range(i, mode);
+            let (lo, hi) = self.ranges[i];
             if lo >= hi {
                 continue;
             }
