@@ -26,6 +26,13 @@ pub fn save_machine_snapshot<P: AsRef<Path>>(machine: &Machine, path: P) -> io::
     save_harts_snapshot(&machine.harts, &machine.bus, path, true)
 }
 
+/// Serializes an SMP `Machine` into an in-memory `FVSNAP03` byte vector (used by Web UI download).
+pub fn encode_machine_snapshot(machine: &Machine) -> io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(machine.bus.ram.len() + 4096);
+    save_harts_snapshot_to(&machine.harts, &machine.bus, &mut out, true)?;
+    Ok(out)
+}
+
 fn save_harts_snapshot<P: AsRef<Path>>(
     harts: &[Hart],
     bus: &Bus,
@@ -33,7 +40,16 @@ fn save_harts_snapshot<P: AsRef<Path>>(
     force_v3: bool,
 ) -> io::Result<()> {
     let file = File::create(path)?;
-    let mut w = BufWriter::new(file);
+    let w = BufWriter::new(file);
+    save_harts_snapshot_to(harts, bus, w, force_v3)
+}
+
+fn save_harts_snapshot_to<W: Write>(
+    harts: &[Hart],
+    bus: &Bus,
+    mut w: W,
+    force_v3: bool,
+) -> io::Result<()> {
     let is_v3 = force_v3 || harts.len() > 1;
 
     if is_v3 {

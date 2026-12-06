@@ -1,4 +1,4 @@
-use std::fs;
+﻿use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc;
@@ -3352,4 +3352,140 @@ fn ui_run_to_and_watchpoint_stop_within_large_batch() {
     let m = srv.join().unwrap();
     assert_eq!(m.harts[0].pc, 0x8000_0020);
     assert_eq!(m.harts[0].reg(10), 40);
+}
+
+#[test]
+fn disasm_custom0_fpu_and_extended_csrs() {
+    let mac4 = enc_r(0, 12, 11, 0, 10, OPCODE_CUSTOM0);
+    let crc32c = enc_r(0, 12, 11, 1, 10, OPCODE_CUSTOM0);
+    let mix = enc_r(0, 12, 11, 2, 10, OPCODE_CUSTOM0);
+    assert_eq!(disasm::disassemble(mac4, RAM_BASE), "mac4 a0, a1, a2");
+    assert_eq!(disasm::disassemble(crc32c, RAM_BASE), "crc32c a0, a1, a2");
+    assert_eq!(disasm::disassemble(mix, RAM_BASE), "mix a0, a1, a2");
+
+    let sh2add = enc_r(0x10, 12, 11, 4, 10, 0x33);
+    let czero_eqz = enc_r(0x07, 12, 11, 5, 10, 0x33);
+    let czero_nez = enc_r(0x07, 12, 11, 7, 10, 0x33);
+    assert_eq!(disasm::disassemble(sh2add, RAM_BASE), "sh2add a0, a1, a2");
+    assert_eq!(
+        disasm::disassemble(czero_eqz, RAM_BASE),
+        "czero.eqz a0, a1, a2"
+    );
+    assert_eq!(
+        disasm::disassemble(czero_nez, RAM_BASE),
+        "czero.nez a0, a1, a2"
+    );
+
+    let fadd_s = enc_r(0x00, 2, 1, 0, 3, 0x53);
+    let fsub_d = enc_r(0x05, 4, 2, 0, 6, 0x53);
+    let feq_s = enc_r(0x50, 2, 1, 2, 10, 0x53);
+    assert_eq!(disasm::disassemble(fadd_s, RAM_BASE), "fadd.s f3, f1, f2");
+    assert_eq!(disasm::disassemble(fsub_d, RAM_BASE), "fsub.d f6, f2, f4");
+    assert_eq!(disasm::disassemble(feq_s, RAM_BASE), "feq.s a0, f1, f2");
+
+    let csrrs_cacc = enc_i(0x800, 0, 2, 10, 0x73);
+    let csrrw_stimecmp = enc_i(0x14D, 11, 1, 0, 0x73);
+    assert_eq!(
+        disasm::disassemble(csrrs_cacc, RAM_BASE),
+        "csrrs a0, cacc, zero"
+    );
+    assert_eq!(
+        disasm::disassemble(csrrw_stimecmp, RAM_BASE),
+        "csrrw zero, stimecmp, a1"
+    );
+}
+
+#[test]
+fn ui_free_disasm_browsing_peripherals_and_snapshot_download() {
+    let prog = [
+        enc_i(1, 10, 0, 10, 0x13),               // 0x8000_0000: addi a0, a0, 1
+        enc_i(2, 10, 0, 10, 0x13),               // 0x8000_0004: addi a0, a0, 2
+        enc_i(3, 10, 0, 10, 0x13),               // 0x8000_0008: addi a0, a0, 3
+        enc_r(0, 12, 11, 0, 10, OPCODE_CUSTOM0), // 0x8000_000c: mac4 a0, a1, a2
+        enc_r(0x10, 12, 11, 4, 10, 0x33),        // 0x8000_0010: sh2add a0, a1, a2
+        enc_j(0, 0),                             // 0x8000_0014: j .
+    ];
+    let uart = Uart8250::new_headless(None, None);
+    let mut bus = Bus::with_ram_size(1024 * 1024, uart);
+    bus.virtio = VirtioBlk::with_disk(vec![0u8; 4096]);
+    bus.virtio_net = VirtioNet::with_mode(NetMode::Loopback).unwrap();
+    let mut bytes = Vec::new();
+    for inst in prog {
+        bytes.extend_from_slice(&inst.to_le_bytes());
+    }
+    bus.load_bytes(RAM_BASE, &bytes).unwrap();
+    let mut machine = Machine::new(bus, 1);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+        ui::serve_machine_ui_listener(listener, &mut machine, true).unwrap();
+        machine
+    });
+
+    let mut http = TcpStream::connect(addr).unwrap();
+    let req_bytes = |s: &mut TcpStream, raw: &[u8]| -> Vec<u8> {
+        s.write_all(raw).unwrap();
+        s.flush().unwrap();
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            assert_eq!(s.read(&mut b).unwrap(), 1);
+            head.push(b[0]);
+        }
+        let hstr = String::from_utf8_lossy(&head);
+        let len: usize = hstr
+            .lines()
+            .find_map(|l| l.strip_prefix("Content-Length: "))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let mut body = vec![0u8; len];
+        s.read_exact(&mut body).unwrap();
+        body
+    };
+
+    // Browse disassembly starting at 0x8000_000c explicitly while PC remains at 0x8000_0000.
+    let st_raw = req_bytes(
+        &mut http,
+        b"GET /api/state?ver=0&disasm_addr=0x8000000c&disasm_virt=0 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    let st = String::from_utf8(st_raw).unwrap();
+    assert!(st.contains("\"disasm_base\":\"0x8000000c\""));
+    assert!(st.contains("\"disasm_follow\":false"));
+    assert!(st.contains("\"disasm_virt\":false"));
+    assert!(st.contains("mac4 a0, a1, a2"));
+    assert!(st.contains("sh2add a0, a1, a2"));
+    assert!(st.contains("\"backend\":\"mem\",\"bytes\":4096"));
+    assert!(st.contains("\"mode\":\"loopback\""));
+
+    // Download binary FVSNAP03 snapshot over GET /api/snapshot.
+    let snap_bytes = req_bytes(
+        &mut http,
+        b"GET /api/snapshot HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(snap_bytes.starts_with(b"FVSNAP03"));
+    let tmp_path = std::env::temp_dir().join("ferris_v_ui_snap_test.snap");
+    fs::write(&tmp_path, &snap_bytes).unwrap();
+    let mut restored = Machine::new(
+        Bus::with_ram_size(1024 * 1024, Uart8250::new_headless(None, None)),
+        1,
+    );
+    snapshot::load_machine_snapshot(&mut restored, &tmp_path).unwrap();
+    let _ = fs::remove_file(&tmp_path);
+    assert_eq!(restored.harts[0].pc, RAM_BASE);
+
+    let body_quit = "{\"cmd\":\"quit\"}";
+    let _ = req_bytes(
+        &mut http,
+        format!(
+            "POST /api/cmd HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+            body_quit.len(),
+            body_quit
+        )
+        .as_bytes(),
+    );
+    drop(http);
+    let _ = srv.join().unwrap();
 }

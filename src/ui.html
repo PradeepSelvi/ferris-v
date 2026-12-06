@@ -195,6 +195,7 @@
       <button class="warn" onclick="sendCmd({cmd:'bc'})" title="Reverse continue (Shift+F9)">⏪ Rev Cont</button>
       <button class="cow" onclick="sendCmd({cmd:'cow_capture'})" title="Capture CoW baseline">📸 CoW</button>
       <button class="cow" onclick="sendCmd({cmd:'cow_restore'})" title="Microsecond CoW reset">⚡ Reset</button>
+      <button onclick="downloadSnapshot()" title="Download FVSNAP03 VM snapshot">⬇ .snap</button>
       <button id="btn-blk" class="active" onclick="sendCmd({cmd:'toggle_block'})" title="Toggle DecodedBlock cache">⚡ Block</button>
       <button id="btn-cov" onclick="sendCmd({cmd:'toggle_cov'})" title="Toggle 64 KiB edge coverage">📊 Cov</button>
       <select id="sel-hart" onchange="onSelectHart(this.value)" style="display:none"></select>
@@ -222,9 +223,10 @@
     <div class="card">
       <div class="card-hdr">
         <div class="tabs">
-          <div class="tab active" onclick="switchLeftTab('regs', this)">Registers</div>
-          <div class="tab" onclick="switchLeftTab('csr', this)">CSR · Sv32 · PMP</div>
-          <div class="tab" onclick="switchLeftTab('cov', this)">Cov · Watch · Events</div>
+          <div class="tab active" onclick="switchLeftTab('regs', this)">Regs</div>
+          <div class="tab" onclick="switchLeftTab('csr', this)">CSR · PMP</div>
+          <div class="tab" onclick="switchLeftTab('dev', this)">Devices</div>
+          <div class="tab" onclick="switchLeftTab('cov', this)">Cov · Events</div>
         </div>
       </div>
       <div id="left-regs" class="card-body">
@@ -245,6 +247,10 @@
           <thead><tr><th>#</th><th>Mode</th><th>Perm</th><th>Range</th></tr></thead>
           <tbody id="pmp-body"></tbody>
         </table>
+      </div>
+      <div id="left-dev" class="card-body" style="display:none">
+        <div class="kbd-hint" style="margin-bottom:6px">VirtIO &amp; Platform Peripherals</div>
+        <div id="dev-list" class="kv-list"></div>
       </div>
       <div id="left-cov" class="card-body" style="display:none">
         <div class="kbd-hint">Data Watchpoints (Z2/Z3/Z4)</div>
@@ -277,6 +283,17 @@
             <button onclick="toggleBpInput()">● BP</button>
             <button onclick="sendCmd({cmd:'bp_clear'})">Clear</button>
           </div>
+        </div>
+        <div class="sub-toolbar">
+          <button id="btn-dis-follow" class="mini active" onclick="followDisasmPc()">Follow PC</button>
+          <button class="mini" onclick="jumpDisasm('pc')">pc</button>
+          <button class="mini" onclick="jumpDisasm('ra')">ra</button>
+          <button class="mini" onclick="jumpDisasm('mepc')">mepc</button>
+          <button class="mini" onclick="jumpDisasm('stvec')">stvec</button>
+          <input id="disasm-addr" type="text" placeholder="Follow PC" style="width:102px" onkeydown="if(event.key==='Enter')browseDisasm()" />
+          <button class="mini" onclick="stepDisasm(-32)" title="Scroll back 32 bytes">▲</button>
+          <button class="mini" onclick="stepDisasm(32)" title="Scroll forward 32 bytes">▼</button>
+          <button id="btn-disasm-virt" class="mini active" onclick="toggleDisasmVirt()">VA</button>
         </div>
         <div id="disasm-body" class="card-body disasm-list"></div>
       </div>
@@ -363,9 +380,79 @@ function hex32(v) { return "0x" + (v >>> 0).toString(16).padStart(8, "0"); }
 function switchLeftTab(name, tabEl) {
   document.querySelectorAll(".tab").forEach(t => t.classList.remove("active"));
   tabEl.classList.add("active");
-  ["regs", "csr", "cov"].forEach(k => {
+  ["regs", "csr", "dev", "cov"].forEach(k => {
     document.getElementById("left-" + k).style.display = (k === name) ? "block" : "none";
   });
+}
+
+let disasmFollow = true;
+let disasmVirt = true;
+function updateDisasmControls() {
+  document.getElementById("btn-dis-follow").classList.toggle("active", disasmFollow);
+  const bv = document.getElementById("btn-disasm-virt");
+  bv.textContent = disasmVirt ? "VA" : "PA";
+  bv.classList.toggle("active", disasmVirt);
+}
+function followDisasmPc() {
+  disasmFollow = true;
+  disasmVirt = true;
+  document.getElementById("disasm-addr").value = "";
+  updateDisasmControls();
+  refreshState(true);
+}
+function browseDisasm() {
+  const v = document.getElementById("disasm-addr").value.trim();
+  disasmFollow = (v === "");
+  updateDisasmControls();
+  refreshState(true);
+}
+function toggleDisasmVirt() {
+  disasmVirt = !disasmVirt;
+  if (disasmFollow && lastState && lastState.hart) {
+    document.getElementById("disasm-addr").value = hex32(lastState.hart.pc_u32 >>> 0);
+    disasmFollow = false;
+  }
+  updateDisasmControls();
+  refreshState(true);
+}
+function jumpDisasm(which) {
+  if (!lastState || !lastState.hart) return;
+  let val = lastState.hart.pc_u32 >>> 0;
+  if (which === "ra") val = lastState.hart.regs[1] >>> 0;
+  else if (which === "mepc") val = lastState.hart.csrs.mepc >>> 0;
+  else if (which === "stvec") val = (lastState.hart.csrs.stvec >>> 0) & ~3;
+  disasmFollow = (which === "pc" && disasmVirt);
+  document.getElementById("disasm-addr").value = disasmFollow ? "" : hex32(val);
+  updateDisasmControls();
+  refreshState(true);
+}
+function stepDisasm(delta) {
+  const inp = document.getElementById("disasm-addr");
+  let base = 0x80000000;
+  if (!disasmFollow && inp.value.trim()) {
+    base = Number(inp.value.trim()) >>> 0;
+  } else if (lastState && lastState.hart) {
+    base = lastState.hart.pc_u32 >>> 0;
+  }
+  disasmFollow = false;
+  inp.value = hex32((base + delta) >>> 0);
+  updateDisasmControls();
+  refreshState(true);
+}
+async function downloadSnapshot() {
+  try {
+    const r = await fetch("/api/snapshot");
+    if (!r.ok) return;
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "ferris-v.snap";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  } catch (_) {}
 }
 
 function toggleMemVirt() {
@@ -677,6 +764,24 @@ function renderState(s) {
   ).join("");
   patchHtml("pmp", "pmp-body", pmpHtml);
 
+  if (s.peripherals) {
+    const p = s.peripherals;
+    const kb = p.blk.bytes ? (p.blk.bytes / 1024).toFixed(0) + " KiB" : "0 B";
+    const esc = v => String(v).replace(/</g, "&lt;");
+    const devRows = [
+      ["virtio-blk", p.blk.attached ? `${p.blk.backend} · ${kb}${p.blk.dirty ? " · DIRTY" : ""} · q=${p.blk.qnum}${p.blk.qready ? "✓" : ""}` : "detached"],
+      ["virtio-rng", p.rng.attached ? `attached · q=${p.rng.qnum}${p.rng.qready ? "✓" : ""}${p.rng.irq ? " · IRQ" : ""}` : "detached"],
+      ["virtio-9p", p.p9.attached ? `tag=${esc(p.p9.tag)} · fids=${p.p9.fids} · ${esc(p.p9.root)}` : "detached"],
+      ["virtio-net", p.net.attached ? `${p.net.mode} · ${p.net.ip} · rx=${p.net.rx_queued} udp=${p.net.udp} tcp=${p.net.tcp}` : "detached"],
+      ["net MAC", p.net.mac],
+      ["goldfish-rtc", `offset=${p.rtc.offset_ns}ns · alarm=${p.rtc.alarm_armed ? "armed" : "off"}${p.rtc.irq ? " · IRQ" : ""}`],
+      ["clint", `mtime=${p.clint.mtime} · msip0=${p.clint.msip0} · cmp0=${p.clint.mtimecmp0}`]
+    ];
+    patchHtml("dev", "dev-list", devRows.map(
+      ([k, v]) => `<div class="kv-row"><span class="kv-k">${k}</span><span class="kv-v">${v}</span></div>`
+    ).join(""));
+  }
+
   // Watchpoints + Coverage + Events
   patchHtml(
     "wp",
@@ -748,7 +853,8 @@ async function refreshState(force = false) {
   try {
     const verArg = force ? 0 : clientVer;
     const addr = encodeURIComponent(document.getElementById("mem-addr").value.trim() || "0x80000000");
-    const r = await fetch(`/api/state?ver=${verArg}&uart_from=${uartSeq}&mem_addr=${addr}&mem_len=256&mem_virt=${memVirt ? 1 : 0}`);
+    const disAddr = disasmFollow ? "" : encodeURIComponent(document.getElementById("disasm-addr").value.trim());
+    const r = await fetch(`/api/state?ver=${verArg}&uart_from=${uartSeq}&mem_addr=${addr}&mem_len=256&mem_virt=${memVirt ? 1 : 0}&disasm_addr=${disAddr}&disasm_virt=${disasmVirt ? 1 : 0}`);
     if (r.ok) {
       const data = await r.json();
       renderState(data);

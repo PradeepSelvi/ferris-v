@@ -59,6 +59,7 @@ pub enum UiCommand {
         bytes: Vec<u8>,
         virt: bool,
     },
+    SaveSnapshot(String),
     Quit,
 }
 
@@ -69,11 +70,18 @@ struct StateQuery {
     mem_addr: u32,
     mem_len: usize,
     mem_virt: bool,
+    disasm_addr: Option<u32>,
+    disasm_virt: bool,
 }
 
-struct QueryEnvelope {
-    query: StateQuery,
-    reply: Sender<String>,
+enum QueryPayload {
+    State {
+        query: StateQuery,
+        reply: Sender<String>,
+    },
+    Snapshot {
+        reply: Sender<io::Result<Vec<u8>>>,
+    },
 }
 
 struct CmdEnvelope {
@@ -84,7 +92,7 @@ struct CmdEnvelope {
 #[derive(Default)]
 struct MailboxInner {
     cmds: VecDeque<CmdEnvelope>,
-    queries: VecDeque<QueryEnvelope>,
+    queries: VecDeque<QueryPayload>,
 }
 
 struct UiMailbox {
@@ -115,7 +123,7 @@ impl UiMailbox {
     fn query_state(&self, query: StateQuery) -> String {
         let (reply, rx) = mpsc::channel();
         if let Ok(mut g) = self.inner.lock() {
-            g.queries.push_back(QueryEnvelope { query, reply });
+            g.queries.push_back(QueryPayload::State { query, reply });
             self.has_work.store(true, Ordering::Release);
             self.wake.notify_all();
         }
@@ -123,7 +131,18 @@ impl UiMailbox {
             .unwrap_or_else(|_| "{\"error\":\"timeout\"}".to_string())
     }
 
-    fn drain_if_pending(&self) -> (Vec<CmdEnvelope>, Vec<QueryEnvelope>) {
+    fn query_snapshot(&self) -> io::Result<Vec<u8>> {
+        let (reply, rx) = mpsc::channel();
+        if let Ok(mut g) = self.inner.lock() {
+            g.queries.push_back(QueryPayload::Snapshot { reply });
+            self.has_work.store(true, Ordering::Release);
+            self.wake.notify_all();
+        }
+        rx.recv_timeout(Duration::from_secs(10))
+            .map_err(|e| io::Error::new(io::ErrorKind::TimedOut, e))?
+    }
+
+    fn drain_if_pending(&self) -> (Vec<CmdEnvelope>, Vec<QueryPayload>) {
         let Ok(mut g) = self.inner.lock() else {
             return (Vec::new(), Vec::new());
         };
@@ -131,7 +150,7 @@ impl UiMailbox {
         (g.cmds.drain(..).collect(), g.queries.drain(..).collect())
     }
 
-    fn wait_for_work(&self, timeout: Duration) -> (Vec<CmdEnvelope>, Vec<QueryEnvelope>) {
+    fn wait_for_work(&self, timeout: Duration) -> (Vec<CmdEnvelope>, Vec<QueryPayload>) {
         let Ok(mut g) = self.inner.lock() else {
             return (Vec::new(), Vec::new());
         };
@@ -463,7 +482,7 @@ fn process_batch(
     machine: &mut Machine,
     session: &mut UiSession,
     cmds: Vec<CmdEnvelope>,
-    queries: Vec<QueryEnvelope>,
+    queries: Vec<QueryPayload>,
 ) -> bool {
     let mut should_quit = false;
     for env in cmds {
@@ -734,6 +753,17 @@ fn process_batch(
                     if virt { " (VA)" } else { " (PA)" }
                 ));
             }
+            UiCommand::SaveSnapshot(path) => {
+                let target = if path.trim().is_empty() {
+                    "ferris-v.snap".to_string()
+                } else {
+                    path
+                };
+                match crate::snapshot::save_machine_snapshot(machine, &target) {
+                    Ok(()) => session.push_event(format!("Saved snapshot to {target}")),
+                    Err(e) => session.push_event(format!("Snapshot save failed ({target}): {e}")),
+                }
+            }
             UiCommand::Quit => {
                 should_quit = true;
             }
@@ -744,14 +774,20 @@ fn process_batch(
         }
     }
 
-    for env in queries {
-        let q = &env.query;
-        let json = if !session.running && q.client_ver == session.state_ver {
-            build_unchanged_json(session, q.uart_from)
-        } else {
-            build_state_json(machine, session, q)
-        };
-        let _ = env.reply.send(json);
+    for item in queries {
+        match item {
+            QueryPayload::State { query: q, reply } => {
+                let json = if !session.running && q.client_ver == session.state_ver {
+                    build_unchanged_json(session, q.uart_from)
+                } else {
+                    build_state_json(machine, session, &q)
+                };
+                let _ = reply.send(json);
+            }
+            QueryPayload::Snapshot { reply } => {
+                let _ = reply.send(crate::snapshot::encode_machine_snapshot(machine));
+            }
+        }
     }
     should_quit
 }
@@ -892,60 +928,97 @@ fn handle_http_client(
             None => (target, ""),
         };
 
-        let (status, ctype, payload): (&str, &str, String) = match (method, path) {
-            ("GET", "/") | ("GET", "/index.html") => {
-                ("200 OK", "text/html; charset=utf-8", INDEX_HTML.to_string())
-            }
-            ("GET", "/api/state") => {
-                let uart_from = query_param(query, "uart_from")
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(0);
-                let client_ver = query_param(query, "ver")
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(0);
-                let mem_addr = query_param(query, "mem_addr")
-                    .as_deref()
-                    .and_then(parse_u32_flex)
-                    .unwrap_or(RAM_BASE);
-                let mem_len = query_param(query, "mem_len")
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(256)
-                    .clamp(16, 512);
-                let mem_virt = query_param(query, "mem_virt").as_deref() == Some("1");
-                let json = hub.query_state(StateQuery {
-                    uart_from,
-                    client_ver,
-                    mem_addr,
-                    mem_len,
-                    mem_virt,
-                });
-                ("200 OK", "application/json; charset=utf-8", json)
-            }
-            ("POST", "/api/cmd") => {
-                let body_str = String::from_utf8_lossy(&body);
-                if let Some(cmd) = dispatch_cmd_json(&body_str, uart_tap) {
-                    hub.send_cmd(cmd);
-                }
-                (
+        let (status, ctype, extra_hdr, payload): (&str, &str, String, Vec<u8>) =
+            match (method, path) {
+                ("GET", "/") | ("GET", "/index.html") => (
                     "200 OK",
-                    "application/json; charset=utf-8",
-                    "{\"ok\":true}".to_string(),
-                )
-            }
-            _ => (
-                "404 Not Found",
-                "text/plain; charset=utf-8",
-                "Not Found".to_string(),
-            ),
-        };
+                    "text/html; charset=utf-8",
+                    String::new(),
+                    INDEX_HTML.as_bytes().to_vec(),
+                ),
+                ("GET", "/api/state") => {
+                    let uart_from = query_param(query, "uart_from")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    let client_ver = query_param(query, "ver")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    let mem_addr = query_param(query, "mem_addr")
+                        .as_deref()
+                        .and_then(parse_u32_flex)
+                        .unwrap_or(RAM_BASE);
+                    let mem_len = query_param(query, "mem_len")
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(256)
+                        .clamp(16, 512);
+                    let mem_virt = query_param(query, "mem_virt").as_deref() == Some("1");
+                    let disasm_addr = query_param(query, "disasm_addr").as_deref().and_then(|s| {
+                        let t = s.trim();
+                        if t.is_empty() || t.eq_ignore_ascii_case("follow") {
+                            None
+                        } else {
+                            parse_u32_flex(t)
+                        }
+                    });
+                    let disasm_virt = query_param(query, "disasm_virt").as_deref() != Some("0");
+                    let json = hub.query_state(StateQuery {
+                        uart_from,
+                        client_ver,
+                        mem_addr,
+                        mem_len,
+                        mem_virt,
+                        disasm_addr,
+                        disasm_virt,
+                    });
+                    (
+                        "200 OK",
+                        "application/json; charset=utf-8",
+                        String::new(),
+                        json.into_bytes(),
+                    )
+                }
+                ("GET", "/api/snapshot") => match hub.query_snapshot() {
+                    Ok(bytes) => (
+                        "200 OK",
+                        "application/octet-stream",
+                        "Content-Disposition: attachment; filename=\"ferris-v.snap\"\r\n"
+                            .to_string(),
+                        bytes,
+                    ),
+                    Err(e) => (
+                        "500 Internal Server Error",
+                        "text/plain; charset=utf-8",
+                        String::new(),
+                        format!("Snapshot failed: {e}").into_bytes(),
+                    ),
+                },
+                ("POST", "/api/cmd") => {
+                    let body_str = String::from_utf8_lossy(&body);
+                    if let Some(cmd) = dispatch_cmd_json(&body_str, uart_tap) {
+                        hub.send_cmd(cmd);
+                    }
+                    (
+                        "200 OK",
+                        "application/json; charset=utf-8",
+                        String::new(),
+                        b"{\"ok\":true}".to_vec(),
+                    )
+                }
+                _ => (
+                    "404 Not Found",
+                    "text/plain; charset=utf-8",
+                    String::new(),
+                    b"Not Found".to_vec(),
+                ),
+            };
 
         let conn_hdr = if want_close { "close" } else { "keep-alive" };
         let header = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\nCache-Control: no-store\r\n\r\n",
+            "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\nCache-Control: no-store\r\n{extra_hdr}\r\n",
             payload.len()
         );
         stream.write_all(header.as_bytes())?;
-        stream.write_all(payload.as_bytes())?;
+        stream.write_all(&payload)?;
         stream.flush()?;
         if want_close {
             break;
@@ -1008,6 +1081,10 @@ fn dispatch_cmd_json(body: &str, uart_tap: &UiUartTap) -> Option<UiCommand> {
                 uart_tap.push_rx_bytes(data.as_bytes());
             }
             None
+        }
+        "save_snap" => {
+            let path = json_get_str(body, "path").unwrap_or_else(|| "ferris-v.snap".to_string());
+            Some(UiCommand::SaveSnapshot(path))
         }
         "quit" => Some(UiCommand::Quit),
         _ => None,
@@ -1212,8 +1289,16 @@ fn build_state_json(machine: &Machine, session: &UiSession, q: &StateQuery) -> S
         machine.bus.rtc.irq_enabled && machine.bus.rtc.irq_status,
     ));
 
-    out.push_str("\"disasm\":[");
-    append_disasm_json(&mut out, hart, &machine.bus.ram, &session.breakpoints);
+    append_peripherals_json(&mut out, machine);
+    out.push(',');
+
+    let disasm_base = q.disasm_addr.unwrap_or(hart.pc);
+    out.push_str(&format!(
+        "\"disasm_base\":\"{disasm_base:#010x}\",\"disasm_follow\":{},\"disasm_virt\":{},\"disasm\":[",
+        q.disasm_addr.is_none(),
+        q.disasm_virt
+    ));
+    append_disasm_json(&mut out, hart, &machine.bus.ram, &session.breakpoints, q);
     out.push_str("],");
 
     append_mem_json(&mut out, hart, &machine.bus.ram, q);
@@ -1236,13 +1321,93 @@ fn build_state_json(machine: &Machine, session: &UiSession, q: &StateQuery) -> S
     out
 }
 
-fn append_disasm_json(out: &mut String, hart: &Hart, ram: &[u8], breakpoints: &HashSet<u32>) {
-    let mut cur_va = hart.pc;
-    for i in 0..18 {
-        let Some(pa) = hart
-            .mmu
-            .peek_translate(cur_va, hart.priv_mode, hart.csr.satp, ram)
-        else {
+fn append_peripherals_json(out: &mut String, machine: &Machine) {
+    let blk = &machine.bus.virtio;
+    let rng = &machine.bus.virtio_rng;
+    let p9 = &machine.bus.virtio_9p;
+    let net = &machine.bus.virtio_net;
+    let (p9_root, p9_fids) = p9.telemetry();
+    let (net_mode, net_rx, net_udp, net_tcp) = net.backend.telemetry();
+    let mac = &net.backend.guest_mac;
+    let ip = &net.backend.guest_ip;
+    let rtc = &machine.bus.rtc;
+    let clint = &machine.bus.clint;
+
+    out.push_str(&format!(
+        "\"peripherals\":{{\"blk\":{{\"attached\":{},\"backend\":\"{}\",\"bytes\":{},\"dirty\":{},\"qnum\":{},\"qready\":{},\"irq\":{}}},",
+        blk.is_attached(),
+        blk.backend_kind(),
+        blk.capacity_bytes(),
+        blk.dirty,
+        blk.mmio.queue_num,
+        blk.mmio.queue_ready != 0,
+        blk.irq_pending(),
+    ));
+    out.push_str(&format!(
+        "\"rng\":{{\"attached\":{},\"qnum\":{},\"qready\":{},\"irq\":{}}},",
+        rng.mmio.attached,
+        rng.mmio.queue_num,
+        rng.mmio.queue_ready != 0,
+        rng.irq_pending(),
+    ));
+    out.push_str(&format!(
+        "\"p9\":{{\"attached\":{},\"tag\":\"",
+        p9.is_attached()
+    ));
+    push_json_escaped(out, p9.mount_tag());
+    out.push_str("\",\"root\":\"");
+    if let Some(root) = &p9_root {
+        push_json_escaped(out, root);
+    }
+    out.push_str(&format!(
+        "\",\"fids\":{p9_fids},\"qnum\":{},\"qready\":{},\"irq\":{}}},",
+        p9.mmio.queue_num,
+        p9.mmio.queue_ready != 0,
+        p9.irq_pending(),
+    ));
+    out.push_str(&format!(
+        "\"net\":{{\"attached\":{},\"mode\":\"{net_mode}\",\"mac\":\"{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}\",\"ip\":\"{}.{}.{}.{}\",\"rx_queued\":{net_rx},\"udp\":{net_udp},\"tcp\":{net_tcp},\"irq\":{}}},",
+        net.mmio.attached,
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
+        ip[0], ip[1], ip[2], ip[3],
+        net.irq_pending(),
+    ));
+    out.push_str(&format!(
+        "\"rtc\":{{\"offset_ns\":{},\"alarm_armed\":{},\"irq\":{}}},",
+        rtc.offset_ns,
+        rtc.alarm_armed,
+        rtc.irq_enabled && rtc.irq_status,
+    ));
+    out.push_str(&format!(
+        "\"clint\":{{\"mtime\":{},\"msip0\":{},\"mtimecmp0\":{}}}}}",
+        clint.mtime, clint.msips[0], clint.mtimecmps[0],
+    ));
+}
+
+fn append_disasm_json(
+    out: &mut String,
+    hart: &Hart,
+    ram: &[u8],
+    breakpoints: &HashSet<u32>,
+    q: &StateQuery,
+) {
+    let follow = q.disasm_addr.is_none();
+    let use_virt = follow || q.disasm_virt;
+    let eff_priv = if follow {
+        hart.priv_mode
+    } else if use_virt && (hart.csr.satp >> 31) != 0 {
+        hart.priv_mode.min(PRIV_SUPERVISOR)
+    } else {
+        PRIV_MACHINE
+    };
+    let mut cur_addr = q.disasm_addr.unwrap_or(hart.pc);
+    for i in 0..20 {
+        let Some(pa) = (if use_virt {
+            hart.mmu
+                .peek_translate(cur_addr, eff_priv, hart.csr.satp, ram)
+        } else {
+            Some(cur_addr)
+        }) else {
             break;
         };
         let Some(lo) = peek_ram_u16(ram, pa) else {
@@ -1250,29 +1415,31 @@ fn append_disasm_json(out: &mut String, hart: &Hart, ram: &[u8], breakpoints: &H
         };
         let (ir, len, text) = if hart.enable_c && (lo & 0x3) != 0x3 {
             let text = rvc::expand_fd(lo, hart.enable_f, hart.enable_d)
-                .map(|exp| disasm::disassemble(exp, cur_va))
+                .map(|exp| disasm::disassemble(exp, cur_addr))
                 .unwrap_or_else(|| format!("c.illegal {lo:#06x}"));
             (lo as u32, 2u32, text)
         } else {
-            let Some(hi_pa) =
+            let Some(hi_pa) = (if use_virt {
                 hart.mmu
-                    .peek_translate(cur_va.wrapping_add(2), hart.priv_mode, hart.csr.satp, ram)
-            else {
+                    .peek_translate(cur_addr.wrapping_add(2), eff_priv, hart.csr.satp, ram)
+            } else {
+                Some(cur_addr.wrapping_add(2))
+            }) else {
                 break;
             };
             let Some(hi) = peek_ram_u16(ram, hi_pa) else {
                 break;
             };
             let ir = (lo as u32) | ((hi as u32) << 16);
-            (ir, 4u32, disasm::disassemble(ir, cur_va))
+            (ir, 4u32, disasm::disassemble(ir, cur_addr))
         };
         if i > 0 {
             out.push(',');
         }
-        let is_pc = cur_va == hart.pc;
-        let has_bp = breakpoints.contains(&cur_va);
+        let is_pc = use_virt && cur_addr == hart.pc;
+        let has_bp = breakpoints.contains(&cur_addr);
         out.push_str(&format!(
-            "{{\"va\":\"{cur_va:#010x}\",\"pa\":\"{pa:#010x}\",\"raw\":\"{}\",\"len\":{len},\"text\":\"",
+            "{{\"va\":\"{cur_addr:#010x}\",\"pa\":\"{pa:#010x}\",\"raw\":\"{}\",\"len\":{len},\"text\":\"",
             if len == 2 {
                 format!("{ir:#06x}")
             } else {
@@ -1281,7 +1448,7 @@ fn append_disasm_json(out: &mut String, hart: &Hart, ram: &[u8], breakpoints: &H
         ));
         push_json_escaped(out, &text);
         out.push_str(&format!("\",\"is_pc\":{is_pc},\"bp\":{has_bp}}}"));
-        cur_va = cur_va.wrapping_add(len);
+        cur_addr = cur_addr.wrapping_add(len);
     }
 }
 
