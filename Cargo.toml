@@ -9,6 +9,10 @@ readme = "README.md"
 keywords = ["riscv", "emulator", "rv32imac", "sv32", "gdb"]
 categories = ["emulators", "hardware-support"]
 
+[features]
+default = []
+jit = []
+
 [[bin]]
 name = "rv32ima-rs"
 path = "src/main.rs"

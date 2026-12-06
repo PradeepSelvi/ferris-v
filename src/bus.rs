@@ -3,6 +3,7 @@
 use crate::block::{DecodedBlock, BLOCK_CACHE_SIZE};
 use crate::clint::{Clint, MAX_HARTS};
 use crate::cpu::DecodedOp;
+use crate::jit::JitCache;
 use crate::plic::Plic;
 use crate::replay::ReplayTape;
 use crate::rtc::GoldfishRtc;
@@ -102,6 +103,7 @@ pub struct Bus {
     pub icache_tags: Vec<u32>,
     pub decode_cache: Vec<CachedInst>,
     pub block_cache: Vec<DecodedBlock>,
+    pub jit_cache: JitCache,
     pub block_page_gen: Vec<u32>,
     pub code_page_bitmap: Vec<u64>,
     pub block_global_gen: u32,
@@ -153,6 +155,7 @@ impl Bus {
                 ICACHE_SIZE
             ],
             block_cache: vec![DecodedBlock::empty(); BLOCK_CACHE_SIZE],
+            jit_cache: JitCache::new(BLOCK_CACHE_SIZE),
             block_page_gen: vec![0u32; ram_size.div_ceil(4096)],
             code_page_bitmap: vec![0u64; ram_size.div_ceil(4096).div_ceil(64)],
             block_global_gen: 1,
@@ -209,6 +212,29 @@ impl Bus {
         }
     }
 
+    fn finish_dma_buffers(&mut self) {
+        #[cfg(feature = "jit")]
+        {
+            let d0 = std::mem::take(&mut self.virtio.mmio.dirty_dma);
+            let d1 = std::mem::take(&mut self.virtio_rng.mmio.dirty_dma);
+            let d2 = std::mem::take(&mut self.virtio_9p.mmio.dirty_dma);
+            let d3 = std::mem::take(&mut self.virtio_net.mmio.dirty_dma);
+            let mark_dirty = self.dirty_tracking;
+            for (pa, len) in d0.into_iter().chain(d1).chain(d2).chain(d3) {
+                if mark_dirty {
+                    self.mark_dirty_pa(pa, len);
+                }
+                self.invalidate_icache_addr(pa, len.min(u32::MAX as usize) as u32);
+            }
+        }
+        #[cfg(not(feature = "jit"))]
+        {
+            self.invalidate_icache_all();
+            self.drain_virtio_dirty();
+        }
+    }
+
+    #[cfg(not(feature = "jit"))]
     fn drain_virtio_dirty(&mut self) {
         if !self.dirty_tracking {
             return;
@@ -310,11 +336,10 @@ impl Bus {
                 .virtio_net
                 .poll_with_tape(&mut self.ram, &mut self.recorder)
             {
-                self.invalidate_icache_all();
                 self.dma_touched = true;
                 self.smp_reservations = [None; MAX_HARTS];
                 self.smp_res_mask = 0;
-                self.drain_virtio_dirty();
+                self.finish_dma_buffers();
             }
         }
         self.plic.set_source(1, self.virtio.irq_pending());
@@ -342,6 +367,7 @@ impl Bus {
             for b in &mut self.block_cache {
                 b.tag_pa = u32::MAX;
             }
+            self.jit_cache.clear();
         }
     }
 
@@ -849,8 +875,7 @@ impl Bus {
     #[inline]
     fn finish_virtio_write(&mut self, dma_wrote_ram: bool) {
         if dma_wrote_ram {
-            self.drain_virtio_dirty();
-            self.invalidate_icache_all();
+            self.finish_dma_buffers();
             self.dma_touched = true;
             self.smp_reservations = [None; MAX_HARTS];
             self.smp_res_mask = 0;

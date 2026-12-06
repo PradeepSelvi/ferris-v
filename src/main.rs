@@ -1076,6 +1076,13 @@ pub fn main() -> ExitCode {
                 secs,
                 (total_instret as f64 / 1e6) / secs
             );
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            eprintln!(
+                "JIT: compiled={} execs={} bailouts={}",
+                machine.bus.jit_cache.compiled_blocks,
+                machine.bus.jit_cache.jit_execs,
+                machine.bus.jit_cache.jit_bailouts
+            );
         }
 
         if let Some(tohost) = machine.bus.tohost_value {

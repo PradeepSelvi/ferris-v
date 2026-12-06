@@ -36,7 +36,7 @@ Most RISC-V emulators force a tradeoff: toy single-file interpreters cannot boot
 | **Zero external dependencies** | ✓ | Usually | ✗ | **✓** (`Cargo.toml` has 0 crates) |
 | **Full `Sv32` MMU + OpenSBI + Linux 6.6 + SMP** | ✗ | Partial | ✓ | **✓** (`1–8` harts, `Sstc`, `PMP`, `Sdtrig`) |
 | **User-mode TCP/UDP/ICMP/DHCP NAT + 9P2000.L** | ✗ | ✗ | External libs | **✓** Built-in pure-Rust SLIRP + VirtIO |
-| **Cached Basic-Block Execution** | ✗ | ✗ | TCG / JIT | **✓** `DecodedBlock` (**83.21 MIPS** on Linux) |
+| **Cached Basic-Block + Opt-in JIT** | ✗ | ✗ | TCG / JIT | **✓** `DecodedBlock` (**86.45 MIPS**) & `--features jit` (**142.94 MIPS**) |
 | **Pluggable Custom ISA (`custom-0..3`) + Coverage** | Hack core | Hack core | Complex | **✓** Safe `IsaExtension` trait + `64 KiB` edge map |
 | **Microsecond CoW Dirty-Page Snapshots** | ✗ | ✗ | Heavy migration | **✓** `CowSnapshot` + `CowTimeline` |
 | **Deterministic Record/Replay + Time-Travel GDB** | ✗ | ✗ | Separate plugins | **✓** `FVREC01` tape + GDB `bs` / `bc` |
@@ -47,7 +47,7 @@ Most RISC-V emulators force a tradeoff: toy single-file interpreters cannot boot
 
 - **Full-System ISA & Execution (`src/cpu.rs`, `src/block.rs`, `src/fpu.rs`, `src/rvc.rs`)**:
   - **Base & Extensions**: `RV32I`, `M` (mul/div/rem), `A` (SMP-coherent `LR.W`/`SC.W` + AMOs), `F`/`D` (IEEE-754 hard float, single-rounding FMA, NaN-boxing, `fcsr`/`frm`/`fflags`, `mstatus.FS`), `C` (16-bit compressed including `C.FLW`/`C.FSW`/`C.FLD`/`C.FSD`), plus optional `Zba`/`Zbb`/`Zbs` (`--ext-b`) and `Zicond` (`--ext-zicond`).
-  - **Fast Basic-Block Cache**: 4,096-slot `DecodedBlock` cache grouping up to 16 intra-page instructions (including trailing branch/jump terminators) with O(1) page-generation coherence across RAM stores, `FENCE.I`, and VirtIO DMA.
+  - **Fast Basic-Block Cache & Opt-In Native JIT (`src/block.rs`, `src/jit.rs`)**: 32,768-slot `DecodedBlock` cache grouping up to 16 intra-page instructions with `code_page_bitmap` O(1) coherence, plus optional `--features jit` (`x86_64` W^X tail-chained native block JIT with Sv32 fast-TLB).
 - **Privileged Architecture, MMU & Debug (`src/csr.rs`, `src/mmu.rs`, `src/pmp.rs`)**:
   - Machine (`M`), Supervisor (`S`), and User (`U`) modes with full trap delegation, `Sv32` 4 KiB pages + 4 MiB megapages + `ASID` + `G` bit + 3-slot inline micro-TLB, precomputed 16-entry `PMP` (`TOR`/`NA4`/`NAPOT`/`L`), `Sstc` (`stimecmp`), and `Sdtrig` (`tselect`/`tdata1..3`).
 - **Complete VirtIO & System Peripherals (`src/bus.rs`, `src/slirp.rs`, `src/virtio*.rs`)**:
@@ -65,6 +65,8 @@ Most RISC-V emulators force a tradeoff: toy single-file interpreters cannot boot
 git clone https://github.com/PradeepSelvi/ferris-v.git
 cd ferris-v
 cargo build --release
+# Or enable opt-in x86_64 W^X basic-block JIT:
+cargo build --release --features jit
 # Binaries built at target/release/ferris-v (and target/release/rv32ima-rs)
 ```
 
@@ -307,11 +309,12 @@ flowchart LR
 
 | Check | Scope | Result |
 | :--- | :--- | :--- |
-| **`cargo test`** (Windows & WSL `rustc 1.75.0`) | Integration suite (`tests/isa_tests.rs`) + library doc-test (`src/lib.rs`) | **45 / 45** passed + **1 / 1** doc-test passed |
-| **`cargo clippy --all-targets -- -D warnings`** | Strict linting on Windows (`rustc 1.99.1`) & Linux (`rustc 1.75.0`) | **0 warnings** |
+| **`cargo test`** (default & `--features jit`, Windows & WSL `rustc 1.75.0`) | Integration suite (`tests/isa_tests.rs`) + library doc-test (`src/lib.rs`) | **46 / 46** passed + **1 / 1** doc-test passed |
+| **`cargo clippy --all-targets -- -D warnings`** | Strict linting (`default` & `--features jit`, Windows `1.99.1` & Linux `1.75.0`) | **0 warnings** |
 | **`cargo fmt --all -- --check`** | Workspace formatting check | **Passed** |
 | **Official `riscv-tests` ISA Suite** | `rv32{ui,um,ua,uc,uf,ud,mi,si}-(p\|v)-*` (`--tohost --ext-c --ext-d`) | **180 / 180** ELFs passed |
-| **OpenSBI v1.9 + Linux 6.6.163 (`Sv32`)** | `--machine virt --ext-c --max-steps 220000000 --stats` | **83.21 MIPS** (`220,000,000` insts in `2.644s`, Windows release) |
+| **OpenSBI v1.9 + Linux 6.6.163 (`Sv32`, safe Rust)** | `--machine virt --ext-c --disk ... --net user --max-steps 220000000 --stats` | **86.45 MIPS** (`220,000,000` insts in `2.545s`, Windows release) |
+| **OpenSBI v1.9 + Linux 6.6.163 (`Sv32`, `--features jit`)** | `--machine virt --ext-c --max-steps 220000000 --stats` (`x86_64` W^X JIT) | **142.94 MIPS** (`220,000,000` insts in `1.539s`; `133.91 MIPS` w/ disk+SLIRP) |
 
 Run the full test suite locally:
 

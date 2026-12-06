@@ -28,6 +28,7 @@ pub mod ext;
 pub mod fdt;
 pub mod fpu;
 pub mod gdb;
+pub mod jit;
 pub mod mmu;
 pub mod plic;
 pub mod pmp;

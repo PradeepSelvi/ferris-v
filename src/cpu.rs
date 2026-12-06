@@ -371,6 +371,18 @@ impl Hart {
         if pmp.is_some() && !(pmp_page_ok && (pa & 0xFFF) + size <= 4096) {
             self.check_pmp(va, pa, size, access)?;
         }
+        #[cfg(feature = "jit")]
+        self.mmu.record_jit_tlb(
+            va,
+            pa,
+            access,
+            self.priv_mode,
+            self.csr.mstatus,
+            self.csr.satp,
+            bus.ram.len(),
+            pmp,
+            pmp_page_ok,
+        );
         Ok(pa)
     }
 
@@ -602,15 +614,16 @@ impl Hart {
             Ok(pa) => pa,
             Err(_) => return 0,
         };
-        let Some(page_idx) = initial_pa.checked_sub(RAM_BASE).map(|v| (v >> 12) as usize) else {
+        let Some(mut page_idx) = initial_pa.checked_sub(RAM_BASE).map(|v| (v >> 12) as usize)
+        else {
             return 0;
         };
         if page_idx >= bus.block_page_gen.len() {
             return 0;
         }
 
-        let page_va = self.pc & !0xFFF;
-        let page_pa = initial_pa & !0xFFF;
+        let mut page_va = self.pc & !0xFFF;
+        let mut page_pa = initial_pa & !0xFFF;
         let pmp_page_ok = !self.csr.pmp.is_active()
             || self
                 .csr
@@ -627,8 +640,32 @@ impl Hart {
         let mut executed = 0usize;
 
         while executed < budget {
-            if (self.pc & !0xFFF) != page_va || (self.pc & !self.csr.ialign_mask) != 0 {
+            if (self.pc & !self.csr.ialign_mask) != 0 {
                 break;
+            }
+            if (self.pc & !0xFFF) != page_va {
+                let Ok(next_pa) = self.translate(bus, self.pc, AccessType::Fetch, fetch_size)
+                else {
+                    break;
+                };
+                let Some(np_idx) = next_pa.checked_sub(RAM_BASE).map(|v| (v >> 12) as usize) else {
+                    break;
+                };
+                if np_idx >= bus.block_page_gen.len() {
+                    break;
+                }
+                let np_pa = next_pa & !0xFFF;
+                if self.csr.pmp.is_active()
+                    && !self
+                        .csr
+                        .pmp
+                        .check(np_pa, 4096, AccessType::Fetch, self.priv_mode)
+                {
+                    break;
+                }
+                page_va = self.pc & !0xFFF;
+                page_pa = np_pa;
+                page_idx = np_idx;
             }
             let fetch_pa = page_pa | (self.pc & 0xFFF);
             let slot = ((fetch_pa >> 1) as usize) & BLOCK_CACHE_MASK;
@@ -659,6 +696,122 @@ impl Hart {
                 }
                 bus.block_cache[slot] = built;
                 bus.mark_code_page(fetch_pa);
+            }
+
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            if !check_wp
+                && self.coverage.is_none()
+                && (budget - executed) >= (bus.block_cache[slot].len as usize)
+            {
+                let compiled = bus.jit_cache.get_or_compile(slot, &bus.block_cache[slot]);
+                if let Some(func) = compiled {
+                    let (mmu_load_active, load_tag_prefix, load_tlb) = self.mmu.jit_tlb_meta(
+                        AccessType::Load,
+                        self.priv_mode,
+                        self.csr.mstatus,
+                        self.csr.satp,
+                    );
+                    let (mmu_store_active, store_tag_prefix, store_tlb) = self.mmu.jit_tlb_meta(
+                        AccessType::Store,
+                        self.priv_mode,
+                        self.csr.mstatus,
+                        self.csr.satp,
+                    );
+                    let mut jctx = crate::jit::JitCtx {
+                        regs: self.regs.as_mut_ptr(),
+                        ram_base: bus.ram.as_mut_ptr(),
+                        code_bitmap: bus.code_page_bitmap.as_ptr(),
+                        dirty_bitmap: bus.dirty_bitmap.as_mut_ptr(),
+                        load_tlb,
+                        store_tlb,
+                        entries: bus.jit_cache.entries.as_ptr(),
+                        page_gen_ptr: &bus.block_page_gen[page_idx] as *const u32,
+                        load_tag_prefix,
+                        store_tag_prefix,
+                        ram_limit_u32: bus.ram.len().min(u32::MAX as usize) as u32,
+                        pc: self.pc,
+                        executed: 0,
+                        budget: (budget - executed) as u32,
+                        page_va,
+                        page_pa,
+                        expected_page_gen: page_gen,
+                        expected_epoch: global_gen,
+                        mmu_load_active: mmu_load_active as u8,
+                        mmu_store_active: mmu_store_active as u8,
+                        strict_align: bus.strict_align as u8,
+                        dirty_tracking: bus.dirty_tracking as u8,
+                        slow_store: (bus.tohost_addr.is_some() || bus.smp_res_mask != 0) as u8,
+                        pmp_bare_active: self.csr.pmp.is_active() as u8,
+                        isa_flags,
+                        enable_b: self.enable_b as u8,
+                        enable_zicond: self.enable_zicond as u8,
+                        _pad: [0; 7],
+                    };
+                    // SAFETY: `func` was emitted into W^X RX memory for `DecodedBlock` and honours `JitCtx` layout,
+                    // RAM bounds, code-page SMC detection, and Sv32 fast-TLB tag verification.
+                    let exit_idx = unsafe { func(&mut jctx) };
+                    self.pc = jctx.pc;
+                    executed += jctx.executed as usize;
+                    bus.jit_cache.jit_execs += jctx.executed as u64;
+                    if exit_idx != u32::MAX {
+                        bus.jit_cache.jit_bailouts += 1;
+                        let bail_pa = page_pa | (self.pc & 0xFFF);
+                        let ic_slot = ((bail_pa >> 1) as usize) & ICACHE_MASK;
+                        let (ir, inst_len, op) = if bus.icache_tags[ic_slot] == bail_pa {
+                            let e = bus.decode_cache[ic_slot];
+                            (e.ir, e.len, e.op)
+                        } else {
+                            match self.fetch_and_decode(bus, self.pc, bail_pa) {
+                                Ok(d) => {
+                                    if !(self.enable_c && d.1 == 4 && (self.pc & 0xFFF) == 0xFFE) {
+                                        bus.decode_cache[ic_slot] = CachedInst {
+                                            ir: d.0,
+                                            len: d.1,
+                                            op: d.2,
+                                        };
+                                        bus.icache_tags[ic_slot] = bail_pa;
+                                        bus.mark_code_page(bail_pa);
+                                    }
+                                    d
+                                }
+                                Err(trap) => {
+                                    self.take_trap(trap, self.pc);
+                                    bus.clear_hart_reservation(self.hart_id);
+                                    executed += 1;
+                                    break;
+                                }
+                            }
+                        };
+                        let bail_is_store =
+                            matches!(op, DecodedOp::Store { .. } | DecodedOp::StoreFp { .. });
+                        match self.execute_op(bus, op, ir, inst_len as u32) {
+                            Ok(next_pc) => {
+                                self.pc = next_pc;
+                                executed += 1;
+                            }
+                            Err(trap) => {
+                                self.take_trap(trap, self.pc);
+                                bus.clear_hart_reservation(self.hart_id);
+                                executed += 1;
+                                break;
+                            }
+                        }
+                        if (bail_is_store
+                            && (bus.block_page_gen[page_idx] != page_gen
+                                || bus.block_global_gen != global_gen
+                                || bus.syscon_action.is_some()
+                                || bus.tohost_value.is_some()))
+                            || self.halted
+                            || self.wfi
+                        {
+                            if let Some(action) = bus.syscon_action {
+                                self.handle_syscon_action(action);
+                            }
+                            break;
+                        }
+                    }
+                    continue;
+                }
             }
 
             let count = (bus.block_cache[slot].len as usize).min(budget - executed);

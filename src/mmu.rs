@@ -59,6 +59,20 @@ impl FastTlbEntry {
     }
 }
 
+#[cfg(feature = "jit")]
+pub const JIT_TLB_SIZE: usize = 1024;
+#[cfg(feature = "jit")]
+pub const JIT_TLB_MASK: usize = JIT_TLB_SIZE - 1;
+
+#[cfg(feature = "jit")]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct JitTlbSlot {
+    pub tag: u64,
+    pub ppn_off: u32,
+    pub _pad: u32,
+}
+
 /// Direct-mapped software TLB with 3-slot inline micro-TLB for Sv32 translation.
 pub struct Mmu {
     tlb: Vec<TlbEntry>,
@@ -66,6 +80,12 @@ pub struct Mmu {
     fast_load: FastTlbEntry,
     fast_store: FastTlbEntry,
     pub last_ad_write_pa: u32,
+    #[cfg(feature = "jit")]
+    jit_load_tlb: Vec<JitTlbSlot>,
+    #[cfg(feature = "jit")]
+    jit_store_tlb: Vec<JitTlbSlot>,
+    #[cfg(feature = "jit")]
+    jit_epoch: u8,
 }
 
 impl Default for Mmu {
@@ -92,6 +112,98 @@ impl Mmu {
             fast_load: FastTlbEntry::empty(),
             fast_store: FastTlbEntry::empty(),
             last_ad_write_pa: 0,
+            #[cfg(feature = "jit")]
+            jit_load_tlb: vec![JitTlbSlot::default(); JIT_TLB_SIZE],
+            #[cfg(feature = "jit")]
+            jit_store_tlb: vec![JitTlbSlot::default(); JIT_TLB_SIZE],
+            #[cfg(feature = "jit")]
+            jit_epoch: 1,
+        }
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub fn bump_jit_epoch(&mut self) {
+        self.jit_epoch = self.jit_epoch.wrapping_add(1);
+        if self.jit_epoch == 0 {
+            self.jit_epoch = 1;
+            self.jit_load_tlb.fill(JitTlbSlot::default());
+            self.jit_store_tlb.fill(JitTlbSlot::default());
+        }
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    pub fn jit_tlb_meta(
+        &self,
+        access: AccessType,
+        priv_mode: u8,
+        mstatus: u32,
+        satp: u32,
+    ) -> (bool, u64, *const u8) {
+        let ptr = match access {
+            AccessType::Store => self.jit_store_tlb.as_ptr() as *const u8,
+            _ => self.jit_load_tlb.as_ptr() as *const u8,
+        };
+        if (satp >> 31) == 0 {
+            return (false, 0, ptr);
+        }
+        let eff_priv = effective_priv(access, priv_mode, mstatus);
+        if eff_priv >= 3 {
+            return (false, 0, ptr);
+        }
+        let prefix = ((self.jit_epoch as u64) << 56)
+            | (((eff_priv as u64) & 0x3) << 54)
+            | ((((mstatus >> 18) as u64) & 0x3) << 52)
+            | ((satp as u64) << 20);
+        (true, prefix, ptr)
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_jit_tlb(
+        &mut self,
+        va: u32,
+        pa: u32,
+        access: AccessType,
+        priv_mode: u8,
+        mstatus: u32,
+        satp: u32,
+        ram_len: usize,
+        pmp: Option<&Pmp>,
+        pmp_page_ok: bool,
+    ) {
+        if pmp.is_some() && !pmp_page_ok {
+            return;
+        }
+        let ppn_base = pa & !0xFFF;
+        let Some(off) = ppn_base.checked_sub(RAM_BASE).map(|v| v as usize) else {
+            return;
+        };
+        if off.saturating_add(4096) > ram_len {
+            return;
+        }
+        let eff_priv = effective_priv(access, priv_mode, mstatus);
+        if eff_priv >= 3 {
+            return;
+        }
+        let vpn = va >> 12;
+        let tag = ((self.jit_epoch as u64) << 56)
+            | (((eff_priv as u64) & 0x3) << 54)
+            | ((((mstatus >> 18) as u64) & 0x3) << 52)
+            | ((satp as u64) << 20)
+            | (vpn as u64);
+        let slot = (vpn as usize) & JIT_TLB_MASK;
+        let entry = JitTlbSlot {
+            tag,
+            ppn_off: off as u32,
+            _pad: 0,
+        };
+        match access {
+            AccessType::Load => self.jit_load_tlb[slot] = entry,
+            AccessType::Store => self.jit_store_tlb[slot] = entry,
+            AccessType::Fetch => {}
         }
     }
 
@@ -104,11 +216,15 @@ impl Mmu {
         for entry in &mut self.tlb {
             entry.valid = false;
         }
+        #[cfg(feature = "jit")]
+        self.bump_jit_epoch();
     }
 
     /// Selectively flushes TLB entries matching `vaddr` and/or `asid` for `SFENCE.VMA rs1, rs2`.
     #[inline]
     pub fn flush_sfence(&mut self, vaddr: Option<u32>, asid: Option<u16>) {
+        #[cfg(feature = "jit")]
+        self.bump_jit_epoch();
         for slot in [
             &mut self.fast_fetch,
             &mut self.fast_load,
