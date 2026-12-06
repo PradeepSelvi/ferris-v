@@ -1,5 +1,6 @@
 //! RV32IMA/IMAC (M/S/U-mode) CPU core with Sv32 MMU, direct-mapped decode cache, Zicsr, and RV32A.
 
+use crate::block::BLOCK_CACHE_MASK;
 use crate::bus::{Bus, CachedInst, SysconAction, ICACHE_MASK, RAM_BASE};
 use crate::csr::{
     addr as csr_addr, CsrFile, MCONTROL_EXEC, MCONTROL_LOAD, MCONTROL_STORE, MENVCFGH_STCE,
@@ -9,6 +10,7 @@ use crate::csr::{
 };
 use crate::decode;
 use crate::disasm;
+use crate::ext::{CoverageMap, HartStateView, IsaExtension};
 use crate::fpu;
 use crate::mmu::{AccessType, Mmu};
 use crate::rvc;
@@ -168,6 +170,7 @@ pub enum DecodedOp {
         offset: u32,
     },
     Fp,
+    Custom,
     Illegal,
 }
 
@@ -186,6 +189,7 @@ pub struct Hart {
     pub reboot_requested: bool,
     pub instret: u64,
     pub cache_enabled: bool,
+    pub block_cache_enabled: bool,
     pub enable_c: bool,
     pub enable_f: bool,
     pub enable_d: bool,
@@ -195,6 +199,8 @@ pub struct Hart {
     pub log_flags: u8,
     pub watchpoints: Vec<Watchpoint>,
     pub hit_watchpoint: Option<(u8, u32)>,
+    pub extension: Option<Box<dyn IsaExtension>>,
+    pub coverage: Option<Box<CoverageMap>>,
     poll_tick: u8,
 }
 
@@ -223,6 +229,7 @@ impl Hart {
             reboot_requested: false,
             instret: 0,
             cache_enabled: true,
+            block_cache_enabled: true,
             enable_c: false,
             enable_f: false,
             enable_d: false,
@@ -232,6 +239,8 @@ impl Hart {
             log_flags: 0,
             watchpoints: Vec::new(),
             hit_watchpoint: None,
+            extension: None,
+            coverage: None,
             poll_tick: 255,
         }
     }
@@ -283,6 +292,18 @@ impl Hart {
     /// Enables or disables the `Zicond` conditional operations extension.
     pub fn set_enable_zicond(&mut self, enable: bool) {
         self.enable_zicond = enable;
+    }
+
+    /// Returns the internal device-polling sub-counter (used for deterministic snapshots).
+    #[inline(always)]
+    pub fn poll_tick_raw(&self) -> u8 {
+        self.poll_tick
+    }
+
+    /// Restores the internal device-polling sub-counter.
+    #[inline(always)]
+    pub fn set_poll_tick_raw(&mut self, tick: u8) {
+        self.poll_tick = tick;
     }
 
     /// Reads general-purpose register `x[idx]`.
@@ -348,6 +369,10 @@ impl Hart {
             } else {
                 (va, false)
             };
+        if bus.dirty_tracking && self.mmu.last_ad_write_pa != 0 {
+            bus.mark_dirty_pa(self.mmu.last_ad_write_pa, 4);
+            self.mmu.last_ad_write_pa = 0;
+        }
         if pmp.is_some() && !(pmp_page_ok && (pa & 0xFFF) + size <= 4096) {
             self.check_pmp(va, pa, size, access)?;
         }
@@ -499,6 +524,185 @@ impl Hart {
     }
 
     /// Executes a single hart cycle against `bus` (optionally advancing `clint.mtime`).
+    /// Executes up to `max_steps` instructions using cached straight-line/terminator
+    /// basic blocks within the current 4 KiB page. Returns the number of instructions
+    /// committed (`0` means caller should fall back to `step_with` for one cycle).
+    #[inline]
+    pub fn step_block_batch(&mut self, bus: &mut Bus, max_steps: usize, tick_clint: bool) -> usize {
+        if max_steps < 2
+            || !self.cache_enabled
+            || !self.block_cache_enabled
+            || self.halted
+            || self.wfi
+            || self.trace
+            || self.coverage.is_some()
+            || !self.watchpoints.is_empty()
+            || self.csr.triggers_enabled
+            || bus.tohost_value.is_some()
+            || bus.syscon_action.is_some()
+        {
+            return 0;
+        }
+
+        bus.active_hart = self.hart_id;
+
+        // Keep exact 256-cycle device poll cadence as `step_with`.
+        let until_poll = 255usize - (self.poll_tick as usize);
+        let mut budget = max_steps.min(until_poll);
+        if budget < 2 {
+            return 0;
+        }
+
+        let (meip, seip) = bus.plic.hart_eip(self.hart_id);
+        let maybe_irq = self.csr.mie != 0
+            && (bus.clint.timer_pending_hart(self.hart_id)
+                || bus.clint.software_pending_hart(self.hart_id)
+                || ((self.csr.menvcfgh & MENVCFGH_STCE) != 0
+                    && bus.clint.mtime >= self.csr.stimecmp)
+                || meip
+                || seip
+                || self.csr.sw_mip != 0);
+        if maybe_irq {
+            return 0;
+        }
+
+        if tick_clint && self.csr.mie != 0 {
+            if (self.csr.mie & MIP_MTIP) != 0 {
+                let cmp = bus.clint.mtimecmps[self.hart_id];
+                if bus.clint.mtime < cmp {
+                    let gap = (cmp - bus.clint.mtime).min(budget as u64) as usize;
+                    budget = budget.min(gap.max(1));
+                }
+            }
+            if (self.csr.mie & MIP_STIP) != 0 && (self.csr.menvcfgh & MENVCFGH_STCE) != 0 {
+                let scmp = self.csr.stimecmp;
+                if bus.clint.mtime < scmp {
+                    let gap = (scmp - bus.clint.mtime).min(budget as u64) as usize;
+                    budget = budget.min(gap.max(1));
+                }
+            }
+        }
+        if budget < 2 || (self.pc & !self.csr.ialign_mask) != 0 {
+            return 0;
+        }
+
+        let fetch_size = if self.enable_c { 2 } else { 4 };
+        let initial_pa = match self.translate(bus, self.pc, AccessType::Fetch, fetch_size) {
+            Ok(pa) => pa,
+            Err(_) => return 0,
+        };
+        let Some(page_idx) = initial_pa.checked_sub(RAM_BASE).map(|v| (v >> 12) as usize) else {
+            return 0;
+        };
+        if page_idx >= bus.block_page_gen.len() {
+            return 0;
+        }
+
+        let page_va = self.pc & !0xFFF;
+        let page_pa = initial_pa & !0xFFF;
+        let pmp_page_ok = !self.csr.pmp.is_active()
+            || self
+                .csr
+                .pmp
+                .check(page_pa, 4096, AccessType::Fetch, self.priv_mode);
+        if !pmp_page_ok {
+            return 0;
+        }
+
+        let isa_flags =
+            (self.enable_c as u8) | ((self.enable_f as u8) << 1) | ((self.enable_d as u8) << 2);
+        let inhibit_instret = (self.csr.mcountinhibit & 0x4) != 0;
+        let mut executed = 0usize;
+
+        while executed < budget {
+            if (self.pc & !0xFFF) != page_va || (self.pc & !self.csr.ialign_mask) != 0 {
+                break;
+            }
+            let fetch_pa = page_pa | (self.pc & 0xFFF);
+            let slot = ((fetch_pa >> 1) as usize) & BLOCK_CACHE_MASK;
+            let page_gen = bus.block_page_gen[page_idx];
+            let global_gen = bus.block_global_gen;
+
+            let cached = bus.block_cache[slot];
+            let blk = if cached.tag_pa == fetch_pa
+                && cached.page_gen == page_gen
+                && cached.epoch == global_gen
+                && cached.isa_flags == isa_flags
+            {
+                cached
+            } else {
+                let built = crate::block::build_block(
+                    &bus.ram,
+                    fetch_pa,
+                    page_gen,
+                    global_gen,
+                    isa_flags,
+                    self.enable_c,
+                    self.enable_f,
+                    self.enable_d,
+                    decode_op,
+                );
+                if built.len == 0 {
+                    break;
+                }
+                bus.block_cache[slot] = built;
+                built
+            };
+
+            let count = (blk.len as usize).min(budget - executed);
+            let mut trap_or_halt = false;
+            for i in 0..count {
+                let inst = blk.insts[i];
+                match self.execute_op(bus, inst.op, inst.ir, inst.len as u32) {
+                    Ok(next_pc) => {
+                        self.pc = next_pc;
+                        executed += 1;
+                    }
+                    Err(trap) => {
+                        self.take_trap(trap, self.pc);
+                        bus.clear_hart_reservation(self.hart_id);
+                        executed += 1;
+                        trap_or_halt = true;
+                        break;
+                    }
+                }
+                if blk.has_store
+                    && (bus.block_page_gen[page_idx] != page_gen
+                        || bus.block_global_gen != global_gen
+                        || bus.syscon_action.is_some()
+                        || bus.tohost_value.is_some())
+                {
+                    if let Some(action) = bus.syscon_action {
+                        self.handle_syscon_action(action);
+                    }
+                    trap_or_halt = true;
+                    break;
+                }
+            }
+            if trap_or_halt || self.halted {
+                break;
+            }
+        }
+
+        if executed > 0 {
+            self.poll_tick = self.poll_tick.wrapping_add(executed as u8);
+            if !inhibit_instret {
+                self.instret = self.instret.wrapping_add(executed as u64);
+            }
+            if bus.dma_touched {
+                self.reservation = None;
+                bus.dma_touched = false;
+            }
+            if tick_clint {
+                bus.clint.tick(executed as u64);
+            }
+            if let Some(action) = bus.syscon_action {
+                self.handle_syscon_action(action);
+            }
+        }
+        executed
+    }
+
     #[inline(always)]
     pub fn step_with(&mut self, bus: &mut Bus, tick_clint: bool) {
         if self.halted {
@@ -910,6 +1114,9 @@ impl Hart {
                 if target & align_err_mask != 0 {
                     return Err(Trap::InstructionAddressMisaligned(target));
                 }
+                if let Some(cov) = &mut self.coverage {
+                    cov.record_edge(self.pc, target);
+                }
                 self.set_reg(rd as u32, self.pc.wrapping_add(inst_len));
                 Ok(target)
             }
@@ -917,6 +1124,9 @@ impl Hart {
                 let target = self.reg(rs1 as u32).wrapping_add(offset) & !1;
                 if target & align_err_mask != 0 {
                     return Err(Trap::InstructionAddressMisaligned(target));
+                }
+                if let Some(cov) = &mut self.coverage {
+                    cov.record_edge(self.pc, target);
                 }
                 self.set_reg(rd as u32, self.pc.wrapping_add(inst_len));
                 Ok(target)
@@ -943,9 +1153,16 @@ impl Hart {
                     if target & align_err_mask != 0 {
                         return Err(Trap::InstructionAddressMisaligned(target));
                     }
+                    if let Some(cov) = &mut self.coverage {
+                        cov.record_edge(self.pc, target);
+                    }
                     Ok(target)
                 } else {
-                    Ok(self.pc.wrapping_add(inst_len))
+                    let fallthrough = self.pc.wrapping_add(inst_len);
+                    if let Some(cov) = &mut self.coverage {
+                        cov.record_edge(self.pc, fallthrough);
+                    }
+                    Ok(fallthrough)
                 }
             }
             DecodedOp::Load {
@@ -1329,6 +1546,24 @@ impl Hart {
             DecodedOp::Fp => {
                 self.execute_fp(raw_ir)?;
                 Ok(self.pc.wrapping_add(inst_len))
+            }
+            DecodedOp::Custom => {
+                if let Some(mut ext) = self.extension.take() {
+                    let mut view = HartStateView {
+                        regs: &mut self.regs,
+                        pc: self.pc,
+                        priv_mode: self.priv_mode,
+                        instret: self.instret,
+                    };
+                    let res = ext.execute(raw_ir, inst_len, &mut view, bus);
+                    self.extension = Some(ext);
+                    match res? {
+                        Some(next_pc) => Ok(next_pc),
+                        None => Ok(self.pc.wrapping_add(inst_len)),
+                    }
+                } else {
+                    Err(Trap::IllegalInstruction(raw_ir))
+                }
             }
             DecodedOp::Illegal => Err(Trap::IllegalInstruction(raw_ir)),
         }
@@ -1722,41 +1957,64 @@ impl Hart {
             self.refresh_hw_mip(bus);
         }
 
-        let old = self
-            .csr
-            .read(csr_id, bus.clint.mtime, self.instret)
-            .ok_or(Trap::IllegalInstruction(ir))?;
+        let (old, is_custom_csr) = match self.csr.read(csr_id, bus.clint.mtime, self.instret) {
+            Some(v) => (v, false),
+            None => match self.extension.as_ref().and_then(|e| e.read_csr(csr_id)) {
+                Some(v) => (v, true),
+                None => return Err(Trap::IllegalInstruction(ir)),
+            },
+        };
 
         let src = if is_imm { rs1 } else { self.reg(rs1) };
 
         let mut wrote = false;
-        match op {
-            0x1 => {
-                self.csr
-                    .write_masked(csr_id, src, u32::MAX)
-                    .map_err(|_| Trap::IllegalInstruction(ir))?;
-                wrote = true;
-                self.set_reg(rd, old);
+        if is_custom_csr {
+            let new_val = match op {
+                0x1 => Some(src),
+                0x2 if rs1 != 0 => Some(old | src),
+                0x3 if rs1 != 0 => Some(old & !src),
+                _ => None,
+            };
+            if let Some(val) = new_val {
+                match self
+                    .extension
+                    .as_mut()
+                    .and_then(|e| e.write_csr(csr_id, val))
+                {
+                    Some(Ok(())) => wrote = true,
+                    _ => return Err(Trap::IllegalInstruction(ir)),
+                }
             }
-            0x2 => {
-                if rs1 != 0 {
+            self.set_reg(rd, old);
+        } else {
+            match op {
+                0x1 => {
                     self.csr
-                        .write_masked(csr_id, old | src, src)
+                        .write_masked(csr_id, src, u32::MAX)
                         .map_err(|_| Trap::IllegalInstruction(ir))?;
                     wrote = true;
+                    self.set_reg(rd, old);
                 }
-                self.set_reg(rd, old);
-            }
-            0x3 => {
-                if rs1 != 0 {
-                    self.csr
-                        .write_masked(csr_id, old & !src, src)
-                        .map_err(|_| Trap::IllegalInstruction(ir))?;
-                    wrote = true;
+                0x2 => {
+                    if rs1 != 0 {
+                        self.csr
+                            .write_masked(csr_id, old | src, src)
+                            .map_err(|_| Trap::IllegalInstruction(ir))?;
+                        wrote = true;
+                    }
+                    self.set_reg(rd, old);
                 }
-                self.set_reg(rd, old);
+                0x3 => {
+                    if rs1 != 0 {
+                        self.csr
+                            .write_masked(csr_id, old & !src, src)
+                            .map_err(|_| Trap::IllegalInstruction(ir))?;
+                        wrote = true;
+                    }
+                    self.set_reg(rd, old);
+                }
+                _ => unreachable!(),
             }
-            _ => unreachable!(),
         }
 
         if wrote && csr_id == csr_addr::SATP {
@@ -1862,8 +2120,14 @@ impl Cpu {
     pub fn run_steps(&mut self, max_steps: u64) -> u64 {
         let mut count = 0;
         while count < max_steps && !self.hart.halted && self.bus.tohost_value.is_none() {
-            self.step();
-            count += 1;
+            let rem = (max_steps - count).min(usize::MAX as u64) as usize;
+            let ran = self.hart.step_block_batch(&mut self.bus, rem, true);
+            if ran > 0 {
+                count += ran as u64;
+            } else {
+                self.step();
+                count += 1;
+            }
         }
         count
     }
@@ -1942,11 +2206,18 @@ impl Machine {
         let quantum = quantum.max(1);
         let n = self.harts.len();
         if n == 1 {
-            for _ in 0..quantum {
+            let mut done = 0usize;
+            while done < quantum {
                 if self.harts[0].halted || self.bus.tohost_value.is_some() {
                     break;
                 }
-                self.harts[0].step_with(&mut self.bus, true);
+                let ran = self.harts[0].step_block_batch(&mut self.bus, quantum - done, true);
+                if ran > 0 {
+                    done += ran;
+                } else {
+                    self.harts[0].step_with(&mut self.bus, true);
+                    done += 1;
+                }
             }
             return;
         }
@@ -1954,17 +2225,27 @@ impl Machine {
             if hart.halted {
                 continue;
             }
-            for _ in 0..quantum {
+            let mut done = 0usize;
+            while done < quantum {
                 if hart.halted || self.bus.tohost_value.is_some() {
                     break;
                 }
-                let prev_wfi = hart.wfi;
-                hart.step_with(&mut self.bus, false);
-                if self.bus.smp_reservations[h].is_none() {
-                    hart.reservation = None;
-                }
-                if prev_wfi && hart.wfi {
-                    break;
+                let ran = hart.step_block_batch(&mut self.bus, quantum - done, false);
+                if ran > 0 {
+                    if self.bus.smp_reservations[h].is_none() {
+                        hart.reservation = None;
+                    }
+                    done += ran;
+                } else {
+                    let prev_wfi = hart.wfi;
+                    hart.step_with(&mut self.bus, false);
+                    if self.bus.smp_reservations[h].is_none() {
+                        hart.reservation = None;
+                    }
+                    done += 1;
+                    if prev_wfi && hart.wfi {
+                        break;
+                    }
                 }
             }
             if self.bus.syscon_action.is_some() {
@@ -2026,7 +2307,7 @@ fn pick_highest_irq(mask: u32) -> Option<Trap> {
 
 /// Decodes a 32-bit RV32IMA instruction word into a pre-decoded `DecodedOp`.
 #[inline]
-fn decode_op(ir: u32) -> DecodedOp {
+pub(crate) fn decode_op(ir: u32) -> DecodedOp {
     let op = decode::opcode(ir);
     let rd = decode::rd(ir) as u8;
     let f3 = decode::funct3(ir) as u8;
@@ -2245,6 +2526,7 @@ fn decode_op(ir: u32) -> DecodedOp {
                 DecodedOp::Illegal
             }
         }
+        0x0B | 0x2B | 0x5B | 0x7B => DecodedOp::Custom,
         _ => DecodedOp::Illegal,
     }
 }

@@ -10,6 +10,7 @@ use rv32ima_rs::bus::{
     SYSCON_POWEROFF, SYSCON_REBOOT, UART_BASE, VIRTIO_9P_BASE, VIRTIO_BASE, VIRTIO_NET_BASE,
     VIRTIO_RNG_BASE, VIRT_CLINT_BASE,
 };
+use rv32ima_rs::cow_snap::{CowSnapshot, CowTimeline};
 use rv32ima_rs::cpu::{Cpu, Machine, PRIV_MACHINE, PRIV_SUPERVISOR, PRIV_USER};
 use rv32ima_rs::csr::{
     addr as csr_addr, MCONTROL_EXEC, MCONTROL_LOAD, MENVCFGH_STCE, MIP_SEIP, MIP_STIP,
@@ -18,11 +19,13 @@ use rv32ima_rs::csr::{
 use rv32ima_rs::decode;
 use rv32ima_rs::disasm;
 use rv32ima_rs::elf;
+use rv32ima_rs::ext::{CoverageMap, CustomDemoExt, OPCODE_CUSTOM0};
 use rv32ima_rs::fdt::{self, FdtConfig};
 use rv32ima_rs::fpu;
 use rv32ima_rs::gdb;
 use rv32ima_rs::mmu::{AccessType, Mmu};
 use rv32ima_rs::pmp::Pmp;
+use rv32ima_rs::replay::ReplayTape;
 use rv32ima_rs::rvc;
 use rv32ima_rs::slirp::{self, NetMode, GATEWAY_IP, GATEWAY_MAC, GUEST_IP, GUEST_MAC};
 use rv32ima_rs::snapshot;
@@ -2691,4 +2694,292 @@ fn hardening_9p_link_and_gdb_asid_breakpoint_scoping() {
     send_raw(&mut cli, b"k");
     drop(cli);
     srv.join().unwrap().unwrap();
+}
+
+#[test]
+fn custom_isa_extension_and_coverage_map() {
+    // Seed cacc CSR (0x800) with 10, execute mac4 (4x8-bit dot product), crc32c, mix,
+    // loop branch to exercise CoverageMap, then execute unknown funct3=7 to verify Trap::IllegalInstruction.
+    let prog = [
+        // x1 = 10; csrrw x0, 0x800, x1
+        enc_i(10, 0, 0, 1, 0x13),
+        enc_csr(0x800, 1, 1, 0),
+        // x2 = 0x0102_0304 (signed bytes: 4, 3, 2, 1), x3 = 0x0504_0302 (2, 3, 4, 5)
+        // dot = 4*2 + 3*3 + 2*4 + 1*5 = 8 + 9 + 8 + 5 = 30; cacc = 10 + 30 = 40
+        enc_u(0x0102_0000, 2, 0x37),
+        enc_i(0x304, 2, 0, 2, 0x13),
+        enc_u(0x0504_0000, 3, 0x37),
+        enc_i(0x302, 3, 0, 3, 0x13),
+        enc_r(0, 3, 2, 0, 4, OPCODE_CUSTOM0), // mac4 x4, x2, x3 -> x4 = 40
+        enc_csr(0x800, 0, 2, 5),              // csrr x5, 0x800 -> x5 = 40
+        enc_r(0, 3, 2, 1, 6, OPCODE_CUSTOM0), // crc32c x6, x2, x3
+        enc_r(0, 3, 2, 2, 7, OPCODE_CUSTOM0), // mix x7, x2, x3
+        // Loop 3 times: x8 = 3; loop: addi x8, x8, -1; bne x8, x0, -4
+        enc_i(3, 0, 0, 8, 0x13),
+        enc_i(-1, 8, 0, 8, 0x13),
+        enc_b(-4, 0, 8, 1),
+        // Set mtvec = RAM_BASE + 0x100, then trigger illegal custom funct3=7
+        enc_i(0x100, 0, 0, 9, 0x13),
+        enc_u(RAM_BASE, 10, 0x37),
+        enc_r(0, 10, 9, 0, 9, 0x33),
+        enc_csr(csr_addr::MTVEC, 9, 1, 0),
+        enc_r(0, 3, 2, 7, 11, OPCODE_CUSTOM0), // illegal custom-0 funct3=7
+        enc_i(0, 0, 0, 0, 0x13),
+    ];
+    let (mut cpu, _) = make_cpu(&prog);
+    cpu.extension = Some(Box::new(CustomDemoExt::new()));
+    cpu.coverage = Some(Box::new(CoverageMap::new()));
+    // Trap handler at RAM_BASE + 0x100: csrr x12, mcause; wfi
+    cpu.bus
+        .write32(RAM_BASE + 0x100, enc_csr(csr_addr::MCAUSE, 0, 2, 12))
+        .unwrap();
+    cpu.bus
+        .write32(RAM_BASE + 0x104, enc_i(0, 0, 0, 0, 0x13))
+        .unwrap();
+
+    cpu.run_steps(40);
+    assert_eq!(cpu.reg(4), 40);
+    assert_eq!(cpu.reg(5), 40);
+    let expected_mix = (0x0102_0304u32.rotate_left(13) ^ 0x0504_0302u32).wrapping_add(0x9E37_79B9);
+    assert_eq!(cpu.reg(7), expected_mix);
+    let mut crc = 0x0102_0304u32 ^ 0x0504_0302u32;
+    for _ in 0..32 {
+        let m = (crc & 1).wrapping_neg();
+        crc = (crc >> 1) ^ (0x82F6_3B78 & m);
+    }
+    assert_eq!(cpu.reg(6), crc);
+    assert_eq!(cpu.reg(12), 2); // Trap::IllegalInstruction
+
+    let cov = cpu.coverage.as_ref().unwrap();
+    assert!(cov.unique_edges >= 2);
+    assert!(cov.total_edges >= 3);
+}
+
+#[test]
+fn cow_snapshot_microsecond_reset_and_timeline() {
+    // Program writes sentinel words to 3 distinct 4 KiB pages, then spins.
+    let prog = [
+        enc_u(0x8000_2000, 1, 0x37),
+        enc_s(0, 10, 1, 2, 0x23),
+        enc_u(0x8000_5000, 2, 0x37),
+        enc_s(0, 11, 2, 2, 0x23),
+        enc_u(0x8000_8000, 3, 0x37),
+        enc_s(0, 12, 3, 2, 0x23),
+        enc_j(0, 0),
+    ];
+    let (mut cpu, _) = make_cpu(&prog);
+    cpu.set_reg(10, 0x1111_2222);
+    cpu.set_reg(11, 0x3333_4444);
+    cpu.set_reg(12, 0x5555_6666);
+
+    let baseline = CowSnapshot::capture(&mut cpu);
+    cpu.run_steps(20);
+    assert_eq!(cpu.bus.read32(0x8000_2000).unwrap(), 0x1111_2222);
+    assert_eq!(cpu.bus.read32(0x8000_5000).unwrap(), 0x3333_4444);
+    assert_eq!(cpu.bus.read32(0x8000_8000).unwrap(), 0x5555_6666);
+    assert_eq!(CowSnapshot::dirty_page_count(&cpu.bus), 3);
+
+    assert_eq!(baseline.restore(&mut cpu), 3);
+    assert_eq!(cpu.pc, RAM_BASE);
+    assert_eq!(cpu.instret, 0);
+    assert_eq!(cpu.bus.read32(0x8000_2000).unwrap(), 0);
+    assert_eq!(cpu.bus.read32(0x8000_5000).unwrap(), 0);
+    assert_eq!(cpu.bus.read32(0x8000_8000).unwrap(), 0);
+
+    for _ in 0..1000 {
+        cpu.bus.write32(0x8000_2000, 0xDEAD_BEEF).unwrap();
+        assert_eq!(baseline.restore(&mut cpu), 1);
+    }
+
+    let mut timeline = CowTimeline::new(std::slice::from_ref(&cpu.hart), &mut cpu.bus, 16);
+    cpu.run_steps(2); // T1: wrote 0x8000_2000 only
+    let t1_ins = cpu.instret;
+    timeline.capture(std::slice::from_ref(&cpu.hart), &mut cpu.bus);
+    cpu.run_steps(4); // T2: wrote 0x8000_5000 & 0x8000_8000
+    assert_eq!(cpu.bus.read32(0x8000_8000).unwrap(), 0x5555_6666);
+
+    assert_eq!(
+        timeline.rewind_to_at_or_before(t1_ins, std::slice::from_mut(&mut cpu.hart), &mut cpu.bus),
+        Some(t1_ins)
+    );
+    assert_eq!(cpu.bus.read32(0x8000_2000).unwrap(), 0x1111_2222);
+    assert_eq!(cpu.bus.read32(0x8000_5000).unwrap(), 0);
+    assert_eq!(cpu.bus.read32(0x8000_8000).unwrap(), 0);
+
+    assert_eq!(
+        timeline.rewind_to_at_or_before(0, std::slice::from_mut(&mut cpu.hart), &mut cpu.bus),
+        Some(0)
+    );
+    assert_eq!(cpu.bus.read32(0x8000_2000).unwrap(), 0);
+}
+
+#[test]
+fn basic_block_cache_smc_and_midblock_trap_pc() {
+    let new_addi = enc_i(99, 0, 0, 10, 0x13);
+    let hi20 = new_addi & 0xFFFF_F000;
+    let lo12 = new_addi & 0xFFF;
+    let smc_prog = [
+        enc_u(RAM_BASE, 1, 0x37),
+        enc_u(hi20, 2, 0x37),
+        enc_i(lo12 as i32, 2, 6, 2, 0x13), // ORI
+        enc_i(0, 0, 0, 0, 0x13),
+        enc_s(0x14, 2, 1, 2, 0x23), // SW x2, 0x14(x1) patches next instruction
+        enc_i(11, 0, 0, 10, 0x13),  // 0x14: replaced with ADDI x10, x0, 99
+        enc_j(0, 0),
+    ];
+    let (mut cpu, _) = make_cpu(&smc_prog);
+    cpu.run_steps(20);
+    assert_eq!(cpu.reg(10), 99);
+
+    let trap_prog = [
+        enc_i(1, 0, 0, 5, 0x13),
+        enc_i(2, 0, 0, 6, 0x13),
+        enc_i(3, 0, 0, 7, 0x13),
+        enc_i(0, 0, 2, 10, 0x03), // +0x0C: LW x10, 0(x0) -> LoadAccessFault(0)
+        enc_i(4, 0, 0, 8, 0x13),
+        enc_j(0, 0),
+    ];
+    let (mut cpu2, _) = make_cpu(&trap_prog);
+    cpu2.csr.mtvec = RAM_BASE + 0x100;
+    cpu2.bus.write32(RAM_BASE + 0x100, enc_j(0, 0)).unwrap();
+    cpu2.run_steps(10);
+    assert_eq!(cpu2.reg(5), 1);
+    assert_eq!(cpu2.reg(6), 2);
+    assert_eq!(cpu2.reg(7), 3);
+    assert_eq!(cpu2.reg(8), 0);
+    assert_eq!(cpu2.csr.mepc, RAM_BASE + 0x0C);
+    assert_eq!(cpu2.csr.mcause, 5);
+}
+
+#[test]
+fn deterministic_replay_and_gdb_reverse_debugging() {
+    let (tx, rx) = mpsc::channel();
+    let uart = Uart8250::new_headless(Some(rx), None);
+    let mut bus1 = Bus::with_ram_size(1024 * 1024, uart);
+    bus1.recorder = ReplayTape::record();
+
+    let rec_prog = [
+        enc_u(UART_BASE, 1, 0x37),
+        enc_i(5, 1, 4, 5, 0x03),
+        enc_i(1, 5, 7, 2, 0x13),
+        enc_b(-8, 0, 2, 0),
+        enc_i(0, 1, 4, 5, 0x03),
+        enc_u(RTC_BASE, 3, 0x37),
+        enc_i(0, 3, 2, 6, 0x03),
+        enc_j(0, 0),
+    ];
+    let mut raw = Vec::new();
+    for inst in rec_prog {
+        raw.extend_from_slice(&inst.to_le_bytes());
+    }
+    bus1.load_bytes(RAM_BASE, &raw).unwrap();
+    let mut cpu1 = Cpu::new(bus1);
+    cpu1.run_steps(500);
+    tx.send(b'Z').unwrap();
+    cpu1.run_steps(600);
+    assert_eq!(cpu1.reg(5), b'Z' as u32);
+    let recorded_rtc = cpu1.reg(6);
+    assert!(!cpu1.bus.recorder.events.is_empty());
+
+    let tmp_rec = std::env::temp_dir().join("ferris_v_replay_test.rec");
+    cpu1.bus.recorder.save_file(&tmp_rec).unwrap();
+
+    let mut bus2 = Bus::with_ram_size(1024 * 1024, Uart8250::new_headless(None, None));
+    bus2.load_bytes(RAM_BASE, &raw).unwrap();
+    bus2.recorder = ReplayTape::load_file(&tmp_rec).unwrap();
+    let _ = fs::remove_file(&tmp_rec);
+    let mut cpu2 = Cpu::new(bus2);
+    cpu2.run_steps(1100);
+    assert_eq!(cpu2.reg(5), b'Z' as u32);
+    assert_eq!(cpu2.reg(6), recorded_rtc);
+
+    let tt_prog = [
+        enc_i(1, 10, 0, 10, 0x13), // 0x8000_0000: x10 += 1
+        enc_i(2, 10, 0, 10, 0x13), // 0x8000_0004: x10 += 2 (x10 == 3 after)
+        enc_i(4, 10, 0, 10, 0x13), // 0x8000_0008: x10 += 4 (x10 == 7 after)
+        enc_i(8, 10, 0, 10, 0x13), // 0x8000_000C: x10 += 8 (x10 == 15 after)
+        0x0010_0073,               // 0x8000_0010: EBREAK
+    ];
+    let (mut cpu3, _) = make_cpu(&tt_prog);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        gdb::serve_stream_time_travel(&mut cpu3, stream).unwrap();
+        cpu3
+    });
+    let mut cli = TcpStream::connect(addr).unwrap();
+    let send_raw = |s: &mut TcpStream, body: &[u8]| {
+        let csum: u8 = body.iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        s.write_all(b"$").unwrap();
+        s.write_all(body).unwrap();
+        s.write_all(format!("#{csum:02x}").as_bytes()).unwrap();
+    };
+    let recv_pkt = |s: &mut TcpStream| -> String {
+        let mut b = [0u8; 1];
+        let mut out = String::new();
+        while s.read(&mut b).unwrap() == 1 {
+            if b[0] == b'$' {
+                out.clear();
+                while s.read(&mut b).unwrap() == 1 && b[0] != b'#' {
+                    out.push(b[0] as char);
+                }
+                let mut cs = [0u8; 2];
+                s.read_exact(&mut cs).unwrap();
+                return out;
+            }
+        }
+        out
+    };
+
+    send_raw(&mut cli, b"qSupported:multiprocess+");
+    let qsup = recv_pkt(&mut cli);
+    assert!(qsup.contains("ReverseStep+"));
+    assert!(qsup.contains("ReverseContinue+"));
+
+    send_raw(&mut cli, b"Z0,80000008,4");
+    assert_eq!(recv_pkt(&mut cli), "OK");
+    send_raw(&mut cli, b"c");
+    assert_eq!(recv_pkt(&mut cli), "S05");
+    send_raw(&mut cli, b"c");
+    assert_eq!(recv_pkt(&mut cli), "S05");
+
+    send_raw(&mut cli, b"bs");
+    assert_eq!(recv_pkt(&mut cli), "S05");
+    send_raw(&mut cli, b"pa");
+    let le_7 = 7u32.to_le_bytes();
+    assert_eq!(
+        recv_pkt(&mut cli),
+        format!(
+            "{:02x}{:02x}{:02x}{:02x}",
+            le_7[0], le_7[1], le_7[2], le_7[3]
+        )
+    );
+
+    send_raw(&mut cli, b"bc");
+    assert_eq!(recv_pkt(&mut cli), "S05");
+    send_raw(&mut cli, b"pa");
+    let le_3 = 3u32.to_le_bytes();
+    assert_eq!(
+        recv_pkt(&mut cli),
+        format!(
+            "{:02x}{:02x}{:02x}{:02x}",
+            le_3[0], le_3[1], le_3[2], le_3[3]
+        )
+    );
+    send_raw(&mut cli, b"p20");
+    let le_pc = 0x8000_0008u32.to_le_bytes();
+    assert_eq!(
+        recv_pkt(&mut cli),
+        format!(
+            "{:02x}{:02x}{:02x}{:02x}",
+            le_pc[0], le_pc[1], le_pc[2], le_pc[3]
+        )
+    );
+
+    send_raw(&mut cli, b"k");
+    drop(cli);
+    let final_cpu = srv.join().unwrap();
+    assert_eq!(final_cpu.pc, 0x8000_0008);
+    assert_eq!(final_cpu.reg(10), 3);
 }

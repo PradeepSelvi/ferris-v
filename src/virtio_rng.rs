@@ -64,17 +64,35 @@ impl VirtioRng {
     }
 
     pub fn write8(&mut self, offset: u32, val: u8, ram: &mut [u8]) -> bool {
+        self.write8_with(offset, val, ram, |dst, prng, det| {
+            fill_entropy(dst, prng, det)
+        })
+    }
+
+    pub fn write8_with<F>(&mut self, offset: u32, val: u8, ram: &mut [u8], fill_fn: F) -> bool
+    where
+        F: FnMut(&mut [u8], &mut u64, bool),
+    {
         let aligned = offset & !3;
         let shift = (offset & 3) * 8;
         let updated = (self.read32(aligned) & !(0xFFu32 << shift)) | ((val as u32) << shift);
-        self.write32(aligned, updated, ram)
+        self.write32_with(aligned, updated, ram, fill_fn)
     }
 
     pub fn write16(&mut self, offset: u32, val: u16, ram: &mut [u8]) -> bool {
+        self.write16_with(offset, val, ram, |dst, prng, det| {
+            fill_entropy(dst, prng, det)
+        })
+    }
+
+    pub fn write16_with<F>(&mut self, offset: u32, val: u16, ram: &mut [u8], fill_fn: F) -> bool
+    where
+        F: FnMut(&mut [u8], &mut u64, bool),
+    {
         let aligned = offset & !3;
         let shift = (offset & 2) * 8;
         let updated = (self.read32(aligned) & !(0xFFFFu32 << shift)) | ((val as u32) << shift);
-        self.write32(aligned, updated, ram)
+        self.write32_with(aligned, updated, ram, fill_fn)
     }
 
     pub fn read32(&self, offset: u32) -> u32 {
@@ -83,6 +101,16 @@ impl VirtioRng {
     }
 
     pub fn write32(&mut self, offset: u32, val: u32, ram: &mut [u8]) -> bool {
+        self.write32_with(offset, val, ram, |dst, prng, det| {
+            fill_entropy(dst, prng, det)
+        })
+    }
+
+    /// Writes a 32-bit `virtio-rng` MMIO register using custom entropy source `fill_fn` (for record/replay).
+    pub fn write32_with<F>(&mut self, offset: u32, val: u32, ram: &mut [u8], mut fill_fn: F) -> bool
+    where
+        F: FnMut(&mut [u8], &mut u64, bool),
+    {
         if self.mmio.write_common(offset, val) {
             let prng = &mut self.prng_state;
             let deterministic = self.deterministic;
@@ -93,7 +121,7 @@ impl VirtioRng {
                         continue;
                     }
                     if let Some(dst) = write_slice_mut(r, pa, len) {
-                        fill_entropy(dst, prng, deterministic);
+                        fill_fn(dst, prng, deterministic);
                         total = total.saturating_add(len as u32);
                     }
                 }
@@ -104,7 +132,8 @@ impl VirtioRng {
     }
 }
 
-fn fill_entropy(dst: &mut [u8], prng_state: &mut u64, deterministic: bool) {
+/// Fills `dst` with host OS entropy (or deterministic PRNG when configured).
+pub fn fill_entropy(dst: &mut [u8], prng_state: &mut u64, deterministic: bool) {
     if !deterministic && fill_os_random(dst) {
         return;
     }

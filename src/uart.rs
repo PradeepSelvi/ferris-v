@@ -222,26 +222,52 @@ impl Uart8250 {
         self.pending = pending;
     }
 
-    /// Polls the background receiver channel if no byte is currently buffered.
-    pub fn poll_rx(&mut self) {
+    /// Returns `true` when an unread RX byte is already buffered in the UART.
+    #[inline(always)]
+    pub fn has_rx_buffered(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Returns `true` if reading UART register `offset` should poll host RX.
+    #[inline(always)]
+    pub fn needs_rx_poll(&self, offset: u32) -> bool {
+        (self.lcr & 0x80) == 0 && matches!(offset, 0x00 | 0x02 | 0x05)
+    }
+
+    /// Tries to receive one byte from the live host RX channel.
+    #[inline]
+    pub fn try_recv_live(&mut self) -> Option<u8> {
         if self.pending.is_none() {
             if let Some(rx) = &self.rx {
                 if let Ok(byte) = rx.try_recv() {
-                    self.pending = Some(byte);
+                    return Some(byte);
                 }
             }
         }
+        None
     }
 
-    /// Reads an 8-bit UART register at `offset` relative to `UART_BASE`.
-    pub fn read8(&mut self, offset: u32) -> u8 {
+    /// Injects a received byte (live or replayed) into the UART RX holding register.
+    #[inline(always)]
+    pub fn push_rx_byte(&mut self, byte: u8) {
+        self.pending = Some(byte);
+    }
+
+    /// Polls the background receiver channel if no byte is currently buffered.
+    pub fn poll_rx(&mut self) {
+        if let Some(byte) = self.try_recv_live() {
+            self.pending = Some(byte);
+        }
+    }
+
+    /// Reads an 8-bit UART register at `offset` relative to `UART_BASE` without polling RX.
+    pub fn read8_no_poll(&mut self, offset: u32) -> u8 {
         let dlab = (self.lcr & 0x80) != 0;
         match offset {
             0x00 => {
                 if dlab {
                     self.dll
                 } else {
-                    self.poll_rx();
                     self.pending.take().unwrap_or(0)
                 }
             }
@@ -255,7 +281,6 @@ impl Uart8250 {
             0x02 => {
                 // IIR: prioritize Received Data Available (0x04), then THRE (0x02).
                 // Reading IIR when reporting THRE acknowledges and clears thre_ipending.
-                self.poll_rx();
                 if self.pending.is_some() {
                     0x04
                 } else if (self.ier & 0x02) != 0 && self.thre_ipending {
@@ -268,7 +293,6 @@ impl Uart8250 {
             0x03 => self.lcr,
             0x04 => self.mcr,
             0x05 => {
-                self.poll_rx();
                 let dr = if self.pending.is_some() { 0x01 } else { 0x00 };
                 0x60 | dr // THRE (0x20) | TEMT (0x40) | Data Ready (0x01)
             }
@@ -276,6 +300,14 @@ impl Uart8250 {
             0x07 => self.scr,
             _ => 0,
         }
+    }
+
+    /// Reads an 8-bit UART register at `offset` relative to `UART_BASE`.
+    pub fn read8(&mut self, offset: u32) -> u8 {
+        if self.needs_rx_poll(offset) {
+            self.poll_rx();
+        }
+        self.read8_no_poll(offset)
     }
 
     /// Writes an 8-bit UART register at `offset` relative to `UART_BASE`.
