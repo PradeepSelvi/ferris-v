@@ -103,6 +103,7 @@ pub struct Bus {
     pub decode_cache: Vec<CachedInst>,
     pub block_cache: Vec<DecodedBlock>,
     pub block_page_gen: Vec<u32>,
+    pub code_page_bitmap: Vec<u64>,
     pub block_global_gen: u32,
     pub dirty_tracking: bool,
     pub dirty_bitmap: Vec<u64>,
@@ -153,6 +154,7 @@ impl Bus {
             ],
             block_cache: vec![DecodedBlock::empty(); BLOCK_CACHE_SIZE],
             block_page_gen: vec![0u32; ram_size.div_ceil(4096)],
+            code_page_bitmap: vec![0u64; ram_size.div_ceil(4096).div_ceil(64)],
             block_global_gen: 1,
             dirty_tracking: false,
             dirty_bitmap: vec![0u64; ram_size.div_ceil(4096).div_ceil(64)],
@@ -333,6 +335,7 @@ impl Bus {
     #[inline]
     pub fn invalidate_icache_all(&mut self) {
         self.icache_tags.fill(u32::MAX);
+        self.code_page_bitmap.fill(0);
         self.block_global_gen = self.block_global_gen.wrapping_add(1);
         if self.block_global_gen == 0 {
             self.block_global_gen = 1;
@@ -342,11 +345,52 @@ impl Bus {
         }
     }
 
+    /// Marks the 4 KiB physical RAM page containing `pa` as holding cached instructions.
+    #[inline(always)]
+    pub fn mark_code_page(&mut self, pa: u32) {
+        if let Some(off) = pa.checked_sub(RAM_BASE) {
+            let page = (off as usize) >> 12;
+            if let Some(slot) = self.code_page_bitmap.get_mut(page >> 6) {
+                *slot |= 1u64 << (page & 63);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn is_code_page(&self, page: usize) -> bool {
+        self.code_page_bitmap
+            .get(page >> 6)
+            .is_some_and(|word| (word & (1u64 << (page & 63))) != 0)
+    }
+
     /// Invalidates decoded instruction cache slot(s) overlapping `[addr, addr + size)`
     /// as well as a preceding halfword slot for 32-bit instructions aligned at `addr - 2`,
     /// and bumps the 4 KiB page generation counter for `block_cache` coherence.
     #[inline(always)]
     fn invalidate_icache_addr(&mut self, addr: u32, size: u32) {
+        let Some(off) = addr.checked_sub(RAM_BASE) else {
+            return;
+        };
+        let off = off as usize;
+        let first = off >> 12;
+        let last = off.saturating_add((size as usize).saturating_sub(1)) >> 12;
+        let prev = if (off & 0xFFF) < 2 && first > 0 {
+            first - 1
+        } else {
+            first
+        };
+        if !(self.is_code_page(first)
+            || (last != first && self.is_code_page(last))
+            || (prev != first && self.is_code_page(prev)))
+        {
+            return;
+        }
+        self.invalidate_code_addr_slow(addr, size, first, last);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn invalidate_code_addr_slow(&mut self, addr: u32, size: u32, first: usize, last: usize) {
         self.icache_tags[((addr.wrapping_sub(2) >> 1) as usize) & ICACHE_MASK] = u32::MAX;
         self.icache_tags[((addr >> 1) as usize) & ICACHE_MASK] = u32::MAX;
         if size > 1 {
@@ -356,16 +400,12 @@ impl Bus {
             self.icache_tags[((addr.wrapping_add(size - 1) >> 1) as usize) & ICACHE_MASK] =
                 u32::MAX;
         }
-        if let Some(off) = addr.checked_sub(RAM_BASE) {
-            let first = (off as usize) >> 12;
-            let last = ((off as usize).saturating_add((size as usize).saturating_sub(1))) >> 12;
-            if let Some(g) = self.block_page_gen.get_mut(first) {
+        if let Some(g) = self.block_page_gen.get_mut(first) {
+            *g = g.wrapping_add(1);
+        }
+        if last != first {
+            if let Some(g) = self.block_page_gen.get_mut(last) {
                 *g = g.wrapping_add(1);
-            }
-            if last != first {
-                if let Some(g) = self.block_page_gen.get_mut(last) {
-                    *g = g.wrapping_add(1);
-                }
             }
         }
     }
@@ -552,6 +592,12 @@ impl Bus {
                 self.ram[off..off + 4].try_into().unwrap(),
             ));
         }
+        self.read32_mmio(addr)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read32_mmio(&mut self, addr: u32) -> Result<u32, Trap> {
         if addr & 0x3 != 0 {
             return Err(Trap::LoadAddressMisaligned(addr));
         }
@@ -733,6 +779,12 @@ impl Bus {
             }
             return Ok(());
         }
+        self.write32_mmio(addr, val)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write32_mmio(&mut self, addr: u32, val: u32) -> Result<(), Trap> {
         if addr & 0x3 != 0 {
             return Err(Trap::StoreAddressMisaligned(addr));
         }
