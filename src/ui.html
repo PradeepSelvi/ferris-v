@@ -1,0 +1,647 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>ferris-v · Live RISC-V System Inspector</title>
+<style>
+  :root {
+    --bg: #080c14;
+    --panel: #0f1623;
+    --panel2: #151f30;
+    --border: #1e2b42;
+    --text: #e2e8f0;
+    --muted: #7c8da6;
+    --accent: #38bdf8;
+    --accent-dim: rgba(56, 189, 248, 0.14);
+    --green: #10b981;
+    --green-dim: rgba(16, 185, 129, 0.16);
+    --amber: #f59e0b;
+    --amber-dim: rgba(245, 158, 11, 0.18);
+    --rose: #f43f5e;
+    --rose-dim: rgba(244, 63, 94, 0.18);
+    --purple: #a78bfa;
+    --mono: "JetBrains Mono", "Cascadia Code", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%; background: var(--bg); color: var(--text);
+    font-family: var(--sans); font-size: 13px; overflow: hidden;
+  }
+  .app { display: flex; flex-direction: column; height: 100vh; }
+
+  /* Top Control Header */
+  .topbar {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+    padding: 8px 14px; background: var(--panel); border-bottom: 1px solid var(--border);
+  }
+  .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 15px; letter-spacing: -0.02em; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 999px;
+    font-family: var(--mono); font-size: 11px; font-weight: 600; border: 1px solid var(--border);
+    background: var(--panel2); color: var(--muted); white-space: nowrap;
+  }
+  .pill.run { color: var(--green); border-color: rgba(16,185,129,0.4); background: var(--green-dim); }
+  .pill.pause { color: var(--amber); border-color: rgba(245,158,11,0.4); background: var(--amber-dim); }
+  .pill.wfi { color: var(--accent); border-color: rgba(56,189,248,0.4); background: var(--accent-dim); }
+  .pill.halt { color: var(--rose); border-color: rgba(244,63,94,0.4); background: var(--rose-dim); }
+  .pill.privM { color: #fca5a5; border-color: rgba(244,63,94,0.35); }
+  .pill.privS { color: #7dd3fc; border-color: rgba(56,189,248,0.35); }
+  .pill.privU { color: #6ee7b7; border-color: rgba(16,185,129,0.35); }
+
+  .controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  button {
+    appearance: none; border: 1px solid var(--border); background: var(--panel2); color: var(--text);
+    padding: 5px 10px; border-radius: 6px; font-family: var(--sans); font-size: 12px; font-weight: 600;
+    cursor: pointer; display: inline-flex; align-items: center; gap: 5px; transition: all 0.12s ease;
+  }
+  button:hover { border-color: var(--accent); background: #1a2840; }
+  button:active { transform: translateY(1px); }
+  button.primary { background: rgba(16,185,129,0.18); border-color: rgba(16,185,129,0.5); color: #6ee7b7; }
+  button.warn { background: var(--amber-dim); border-color: rgba(245,158,11,0.45); color: #fcd34d; }
+  button.cow { background: rgba(167,139,250,0.15); border-color: rgba(167,139,250,0.45); color: #ddd6fe; }
+  button.active { background: var(--accent-dim); border-color: var(--accent); color: var(--accent); }
+  select, input[type="text"] {
+    background: #0b101b; color: var(--text); border: 1px solid var(--border); border-radius: 6px;
+    padding: 4px 8px; font-family: var(--mono); font-size: 12px; outline: none;
+  }
+  input[type="text"]:focus, select:focus { border-color: var(--accent); }
+
+  .stats-strip { margin-left: auto; display: flex; align-items: center; gap: 12px; font-family: var(--mono); font-size: 12px; }
+  .stat-item { display: flex; flex-direction: column; align-items: flex-end; line-height: 1.15; }
+  .stat-lbl { font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+  .stat-val { font-weight: 700; color: var(--text); }
+  .stat-val.mips { color: var(--accent); }
+
+  /* Time-Travel Scrubber */
+  .timeline-bar {
+    display: flex; align-items: center; gap: 10px; padding: 6px 14px;
+    background: #0b111d; border-bottom: 1px solid var(--border); font-family: var(--mono); font-size: 11px;
+  }
+  .timeline-bar input[type="range"] { flex: 1; accent-color: var(--accent); cursor: pointer; }
+
+  /* Main 3-Column Studio Grid */
+  .workspace {
+    flex: 1; min-height: 0; display: grid;
+    grid-template-columns: 350px 1fr 430px; gap: 8px; padding: 8px;
+  }
+  @media (max-width: 1220px) {
+    .workspace { grid-template-columns: 310px 1fr 350px; }
+  }
+  @media (max-width: 960px) {
+    body { overflow: auto; }
+    .workspace { grid-template-columns: 1fr; height: auto; }
+  }
+
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+    display: flex; flex-direction: column; min-height: 0; overflow: hidden;
+  }
+  .card-hdr {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 7px 10px; background: var(--panel2); border-bottom: 1px solid var(--border);
+    font-weight: 600; font-size: 12px;
+  }
+  .tabs { display: flex; gap: 4px; }
+  .tab {
+    padding: 4px 8px; border-radius: 5px; font-size: 11px; color: var(--muted); cursor: pointer; border: 1px solid transparent;
+  }
+  .tab.active { color: var(--text); background: var(--panel); border-color: var(--border); }
+  .card-body { flex: 1; min-height: 0; overflow: auto; padding: 8px; }
+
+  /* Register Grid */
+  .reg-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
+  .reg-cell {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 4px 7px; border-radius: 5px; border: 1px solid #182235; background: #0b101b;
+    font-family: var(--mono); font-size: 11px; cursor: pointer; transition: background 0.15s;
+  }
+  .reg-cell:hover { border-color: var(--accent); }
+  .reg-cell.changed { background: var(--amber-dim); border-color: rgba(245,158,11,0.55); }
+  .reg-name { color: var(--muted); }
+  .reg-name b { color: #cbd5e1; font-weight: 600; }
+  .reg-val { color: #e2e8f0; font-weight: 600; }
+  .reg-val.zero { color: #475569; }
+
+  /* CSR & PMP tables */
+  .kv-list { display: flex; flex-direction: column; gap: 4px; font-family: var(--mono); font-size: 11px; }
+  .kv-row {
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    padding: 4px 6px; border-radius: 4px; background: #0b101b; border: 1px solid #172133;
+  }
+  .kv-k { color: var(--muted); }
+  .kv-v { color: var(--text); font-weight: 600; text-align: right; }
+  .flag-row { display: flex; flex-wrap: wrap; gap: 4px; margin: 6px 0; }
+  .flag {
+    padding: 2px 6px; border-radius: 4px; font-family: var(--mono); font-size: 10px;
+    border: 1px solid var(--border); color: #475569; background: #0b101b;
+  }
+  .flag.on { color: var(--accent); border-color: rgba(56,189,248,0.45); background: var(--accent-dim); }
+  .pmp-tbl { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 10.5px; margin-top: 6px; }
+  .pmp-tbl th, .pmp-tbl td { text-align: left; padding: 3px 5px; border-bottom: 1px solid #182235; }
+  .pmp-tbl th { color: var(--muted); font-weight: 600; }
+
+  /* Coverage heat strip */
+  .cov-grid { display: grid; grid-template-columns: repeat(16, 1fr); gap: 3px; margin: 8px 0; }
+  .cov-cell { height: 12px; border-radius: 2px; background: #0b101b; border: 1px solid #182235; }
+
+  /* Center Column Split: Disasm + Memory */
+  .center-col { display: flex; flex-direction: column; gap: 8px; min-height: 0; }
+  .disasm-list { font-family: var(--mono); font-size: 11.5px; line-height: 1.45; }
+  .dis-row {
+    display: grid; grid-template-columns: 18px 92px 86px 1fr; align-items: center; gap: 8px;
+    padding: 2px 6px; border-radius: 4px; cursor: pointer;
+  }
+  .dis-row:hover { background: #162236; }
+  .dis-row.pc { background: rgba(56,189,248,0.16); border-left: 2px solid var(--accent); }
+  .bp-dot { width: 10px; height: 10px; border-radius: 50%; border: 1px solid #334155; display: inline-block; }
+  .bp-dot.on { background: var(--rose); border-color: var(--rose); box-shadow: 0 0 6px var(--rose); }
+  .dis-va { color: var(--accent); }
+  .dis-raw { color: var(--muted); }
+  .dis-asm { color: #f8fafc; white-space: pre; }
+
+  .hex-dump { font-family: var(--mono); font-size: 11.5px; line-height: 1.5; white-space: pre; }
+  .hex-row { display: flex; gap: 12px; padding: 1px 4px; border-radius: 3px; }
+  .hex-row:hover { background: #162236; }
+  .hex-addr { color: var(--accent); }
+  .hex-bytes { color: #e2e8f0; }
+  .hex-ascii { color: #94a3b8; }
+
+  /* Right Column: UART Terminal */
+  .term-wrap {
+    background: #06090f; color: #e2e8f0; font-family: var(--mono); font-size: 12px; line-height: 1.42;
+    padding: 10px; flex: 1; min-height: 0; overflow-y: auto; white-space: pre-wrap; word-break: break-word;
+    outline: none;
+  }
+  .term-wrap:focus { box-shadow: inset 0 0 0 1px rgba(56,189,248,0.35); }
+  .term-input-bar {
+    display: flex; gap: 6px; padding: 7px 8px; background: var(--panel2); border-top: 1px solid var(--border);
+  }
+  .term-input-bar input { flex: 1; }
+  .ev-item { font-family: var(--mono); font-size: 11px; padding: 4px 6px; border-bottom: 1px solid #162033; color: #cbd5e1; }
+  .kbd-hint { font-size: 10px; color: var(--muted); font-family: var(--mono); }
+</style>
+</head>
+<body>
+<div class="app">
+  <!-- Top Bar -->
+  <div class="topbar">
+    <div class="brand">
+      <span>🦀 ferris-v</span>
+      <span id="pill-arch" class="pill">RV32IMA</span>
+      <span id="pill-status" class="pill pause">PAUSED</span>
+      <span id="pill-priv" class="pill privM">M-MODE</span>
+    </div>
+
+    <div class="controls">
+      <button id="btn-run" class="primary" onclick="sendCmd({cmd: window._running ? 'pause' : 'run'})">▶ Run</button>
+      <button onclick="sendCmd({cmd:'step', n:1})" title="Single step (F10)">⏭ Step</button>
+      <button onclick="sendCmd({cmd:'step', n:100})">⏭ ×100</button>
+      <button class="warn" onclick="sendCmd({cmd:'bs', n:1})" title="Reverse single step">⏮ Back (bs)</button>
+      <button class="warn" onclick="sendCmd({cmd:'bc'})" title="Reverse continue to breakpoint">⏪ Rev Cont (bc)</button>
+      <button class="cow" onclick="sendCmd({cmd:'cow_capture'})" title="Capture CoW baseline">📸 CoW</button>
+      <button class="cow" onclick="sendCmd({cmd:'cow_restore'})" title="Microsecond CoW reset">⚡ Reset</button>
+      <button id="btn-cov" onclick="sendCmd({cmd:'toggle_cov'})">📊 Cov</button>
+      <select id="sel-hart" onchange="onSelectHart(this.value)" style="display:none"></select>
+    </div>
+
+    <div class="stats-strip">
+      <div class="stat-item"><span class="stat-lbl">PC</span><span id="st-pc" class="stat-val">0x80000000</span></div>
+      <div class="stat-item"><span class="stat-lbl">Throughput</span><span id="st-mips" class="stat-val mips">0.00 MIPS</span></div>
+      <div class="stat-item"><span class="stat-lbl">Instret</span><span id="st-instret" class="stat-val">0</span></div>
+      <div class="stat-item"><span class="stat-lbl">CLINT mtime</span><span id="st-mtime" class="stat-val">0</span></div>
+    </div>
+  </div>
+
+  <!-- Time-Travel Scrubber -->
+  <div class="timeline-bar">
+    <span style="color:var(--accent);font-weight:700">TIME-TRAVEL</span>
+    <span id="tt-oldest">0</span>
+    <input id="tt-slider" type="range" min="0" max="0" value="0" onchange="onSeekTimeline(this.value)" />
+    <span id="tt-max">0</span>
+    <span id="tt-meta" class="pill">0 ckpts</span>
+    <span id="cow-meta" class="pill">CoW: ready</span>
+  </div>
+
+  <!-- Three-Column Studio -->
+  <div class="workspace">
+    <!-- Left Column: Registers / CSRs / Coverage -->
+    <div class="card">
+      <div class="card-hdr">
+        <div class="tabs">
+          <div class="tab active" onclick="switchLeftTab('regs', this)">Registers</div>
+          <div class="tab" onclick="switchLeftTab('csr', this)">CSR · Sv32 · PMP</div>
+          <div class="tab" onclick="switchLeftTab('cov', this)">Coverage · Events</div>
+        </div>
+      </div>
+      <div id="left-regs" class="card-body">
+        <div id="reg-grid" class="reg-grid"></div>
+        <div id="fpu-section" style="margin-top:10px;display:none">
+          <div class="kbd-hint" style="margin-bottom:4px">FPU (f0–f31)</div>
+          <div id="fpu-grid" class="reg-grid"></div>
+        </div>
+      </div>
+      <div id="left-csr" class="card-body" style="display:none">
+        <div class="kbd-hint">mstatus flags</div>
+        <div id="mstatus-flags" class="flag-row"></div>
+        <div class="kbd-hint" style="margin-top:6px">PLIC IRQ Pending</div>
+        <div id="plic-flags" class="flag-row"></div>
+        <div id="csr-list" class="kv-list" style="margin-top:6px"></div>
+        <div class="kbd-hint" style="margin-top:10px">16-Region PMP</div>
+        <table class="pmp-tbl">
+          <thead><tr><th>#</th><th>Mode</th><th>Perm</th><th>Range</th></tr></thead>
+          <tbody id="pmp-body"></tbody>
+        </table>
+      </div>
+      <div id="left-cov" class="card-body" style="display:none">
+        <div class="kv-list" id="cov-stats"></div>
+        <div class="cov-grid" id="cov-grid"></div>
+        <div class="kbd-hint" style="margin-top:8px">VM Events & Traps</div>
+        <div id="events-list"></div>
+      </div>
+    </div>
+
+    <!-- Center Column: Disassembly + Memory Hex -->
+    <div class="center-col">
+      <div class="card" style="flex: 1.15">
+        <div class="card-hdr">
+          <span>Disassembly <span class="kbd-hint">(click dot to toggle PC breakpoint)</span></span>
+          <div style="display:flex;gap:5px;align-items:center">
+            <input id="bp-input" type="text" placeholder="0x80000000" style="width:110px" />
+            <button onclick="toggleBpInput()">● BP</button>
+            <button onclick="sendCmd({cmd:'bp_clear'})">Clear</button>
+          </div>
+        </div>
+        <div id="disasm-body" class="card-body disasm-list"></div>
+      </div>
+
+      <div class="card" style="flex: 0.95">
+        <div class="card-hdr">
+          <span>Memory</span>
+          <div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap">
+            <button onclick="jumpMem('pc')">pc</button>
+            <button onclick="jumpMem('sp')">sp</button>
+            <button onclick="jumpMem('a0')">a0</button>
+            <input id="mem-addr" type="text" value="0x80000000" style="width:110px" onkeydown="if(event.key==='Enter')refreshState()" />
+            <button id="btn-mem-virt" onclick="toggleMemVirt()">PA</button>
+            <span id="mem-pa-badge" class="pill">PA: 0x80000000</span>
+          </div>
+        </div>
+        <div id="mem-body" class="card-body hex-dump"></div>
+      </div>
+    </div>
+
+    <!-- Right Column: Interactive Serial UART Console -->
+    <div class="card">
+      <div class="card-hdr">
+        <span>Serial Console <span class="kbd-hint">(UART0 0x1000_0000)</span></span>
+        <div style="display:flex;gap:5px">
+          <button onclick="sendUartText('\x03')" title="Send Ctrl+C">^C</button>
+          <button onclick="clearTerminal()">Clear</button>
+        </div>
+      </div>
+      <div id="uart-term" class="term-wrap" tabindex="0" onkeydown="onTermKey(event)"></div>
+      <div class="term-input-bar">
+        <input id="uart-line" type="text" placeholder="Type command + Enter (e.g. uname -a, ls /)" onkeydown="if(event.key==='Enter'){sendUartLine();}" />
+        <button onclick="sendUartLine()">Send ↵</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+const ABI = ["zero","ra","sp","gp","tp","t0","t1","t2","s0","s1","a0","a1","a2","a3","a4","a5","a6","a7","s2","s3","s4","s5","s6","s7","s8","s9","s10","s11","t3","t4","t5","t6"];
+window._running = false;
+let uartSeq = 0;
+let memVirt = false;
+let lastState = null;
+let termAutoScroll = true;
+
+const termEl = document.getElementById("uart-term");
+termEl.addEventListener("scroll", () => {
+  termAutoScroll = (termEl.scrollTop + termEl.clientHeight + 24 >= termEl.scrollHeight);
+});
+
+function hex32(v) { return "0x" + (v >>> 0).toString(16).padStart(8, "0"); }
+
+function switchLeftTab(name, tabEl) {
+  document.querySelectorAll(".tab").forEach(t => t.classList.remove("active"));
+  tabEl.classList.add("active");
+  ["regs", "csr", "cov"].forEach(k => {
+    document.getElementById("left-" + k).style.display = (k === name) ? "block" : "none";
+  });
+}
+
+function toggleMemVirt() {
+  memVirt = !memVirt;
+  const b = document.getElementById("btn-mem-virt");
+  b.textContent = memVirt ? "Sv32 VA" : "PA";
+  b.classList.toggle("active", memVirt);
+  refreshState();
+}
+
+function jumpMem(which) {
+  if (!lastState || !lastState.hart) return;
+  let val = 0x80000000;
+  if (which === "pc") val = lastState.hart.pc_u32 >>> 0;
+  else if (which === "sp") val = lastState.hart.regs[2] >>> 0;
+  else if (which === "a0") val = lastState.hart.regs[10] >>> 0;
+  document.getElementById("mem-addr").value = hex32(val);
+  refreshState();
+}
+
+function onSelectHart(h) { sendCmd({ cmd: "select_hart", hart: parseInt(h, 10) || 0 }); }
+function onSeekTimeline(v) { sendCmd({ cmd: "seek", instret: Number(v) }); }
+function toggleBpInput() {
+  const v = document.getElementById("bp-input").value.trim();
+  if (v) sendCmd({ cmd: "bp_toggle", addr: v });
+}
+
+async function sendCmd(obj) {
+  try {
+    await fetch("/api/cmd", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(obj)
+    });
+    await refreshState();
+  } catch (_) {}
+}
+
+function sendUartText(txt) { sendCmd({ cmd: "uart", data: txt }); }
+function sendUartLine() {
+  const inp = document.getElementById("uart-line");
+  sendUartText(inp.value + "\r");
+  inp.value = "";
+}
+function clearTerminal() { termEl.textContent = ""; }
+
+function onTermKey(e) {
+  if (e.ctrlKey && e.key.toLowerCase() === "c") {
+    e.preventDefault(); sendUartText("\x03"); return;
+  }
+  if (e.ctrlKey && e.key.toLowerCase() === "d") {
+    e.preventDefault(); sendUartText("\x04"); return;
+  }
+  if (e.key === "Enter") { e.preventDefault(); sendUartText("\r"); }
+  else if (e.key === "Backspace") { e.preventDefault(); sendUartText("\x7f"); }
+  else if (e.key === "Tab") { e.preventDefault(); sendUartText("\t"); }
+  else if (e.key === "Escape") { e.preventDefault(); sendUartText("\x1b"); }
+  else if (e.key === "ArrowUp") { e.preventDefault(); sendUartText("\x1b[A"); }
+  else if (e.key === "ArrowDown") { e.preventDefault(); sendUartText("\x1b[B"); }
+  else if (e.key === "ArrowRight") { e.preventDefault(); sendUartText("\x1b[C"); }
+  else if (e.key === "ArrowLeft") { e.preventDefault(); sendUartText("\x1b[D"); }
+  else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    e.preventDefault(); sendUartText(e.key);
+  }
+}
+
+document.addEventListener("keydown", (e) => {
+  if (document.activeElement === termEl || document.activeElement.tagName === "INPUT") return;
+  if (e.code === "Space") { e.preventDefault(); sendCmd({ cmd: window._running ? "pause" : "run" }); }
+  else if (e.key === "F10") { e.preventDefault(); sendCmd({ cmd: "step", n: 1 }); }
+  else if (e.key === "F9" && !e.shiftKey) { e.preventDefault(); sendCmd({ cmd: "bs", n: 1 }); }
+  else if (e.key === "F9" && e.shiftKey) { e.preventDefault(); sendCmd({ cmd: "bc" }); }
+});
+
+function appendUart(chunk) {
+  if (!chunk) return;
+  // Clean CR/BS/ANSI control codes cleanly for crisp display
+  let buf = termEl.textContent;
+  let i = 0;
+  while (i < chunk.length) {
+    const ch = chunk[i];
+    if (ch === "\x1b" && chunk[i + 1] === "[") {
+      const m = chunk.slice(i).match(/^\x1b\[[0-9;?]*[A-Za-z]/);
+      if (m) {
+        if (m[0] === "\x1b[2J") buf = "";
+        i += m[0].length;
+        continue;
+      }
+    }
+    if (ch === "\r") { i++; continue; }
+    if (ch === "\b" || ch === "\x7f") {
+      if (buf.length > 0 && buf[buf.length - 1] !== "\n") buf = buf.slice(0, -1);
+      i++; continue;
+    }
+    buf += ch;
+    i++;
+  }
+  if (buf.length > 160000) buf = buf.slice(-120000);
+  termEl.textContent = buf;
+  if (termAutoScroll) termEl.scrollTop = termEl.scrollHeight;
+}
+
+function editReg(idx, cur) {
+  if (idx === 0) return;
+  const v = prompt("Set x" + idx + " (" + ABI[idx] + ") hex/dec value:", hex32(cur));
+  if (v !== null && v.trim() !== "") sendCmd({ cmd: "set_reg", reg: idx, val: v.trim() });
+}
+
+function renderState(s) {
+  lastState = s;
+  window._running = s.running;
+
+  const exts = [];
+  if (s.exts.c) exts.push("C");
+  if (s.exts.f) exts.push("F");
+  if (s.exts.d) exts.push("D");
+  if (s.exts.b) exts.push("B");
+  if (s.exts.zicond) exts.push("Zicond");
+  if (s.exts.custom) exts.push("Custom");
+  document.getElementById("pill-arch").textContent =
+    s.machine.toUpperCase() + " · RV32IMA" + exts.join("") + (s.smp > 1 ? " ×" + s.smp : "");
+
+  const stPill = document.getElementById("pill-status");
+  const runBtn = document.getElementById("btn-run");
+  if (s.halted) {
+    stPill.className = "pill halt"; stPill.textContent = "■ HALTED";
+    runBtn.textContent = "▶ Run"; runBtn.className = "primary";
+  } else if (s.running && s.wfi) {
+    stPill.className = "pill wfi"; stPill.textContent = "☾ WFI IDLE";
+    runBtn.textContent = "⏸ Pause"; runBtn.className = "warn";
+  } else if (s.running) {
+    stPill.className = "pill run"; stPill.textContent = "● RUNNING";
+    runBtn.textContent = "⏸ Pause"; runBtn.className = "warn";
+  } else {
+    stPill.className = "pill pause"; stPill.textContent = "❚❚ PAUSED";
+    runBtn.textContent = "▶ Run"; runBtn.className = "primary";
+  }
+
+  const pPill = document.getElementById("pill-priv");
+  pPill.textContent = s.hart.priv + "-MODE";
+  pPill.className = "pill priv" + s.hart.priv;
+
+  const selH = document.getElementById("sel-hart");
+  if (s.smp > 1) {
+    selH.style.display = "inline-block";
+    if (selH.options.length !== s.smp) {
+      selH.innerHTML = "";
+      for (let h = 0; h < s.smp; h++) {
+        const opt = document.createElement("option");
+        opt.value = h; opt.textContent = "Hart " + h;
+        selH.appendChild(opt);
+      }
+    }
+    selH.value = String(s.selected_hart);
+  } else {
+    selH.style.display = "none";
+  }
+
+  document.getElementById("st-pc").textContent = s.hart.pc;
+  document.getElementById("st-mips").textContent = s.mips.toFixed(2) + " MIPS";
+  document.getElementById("st-instret").textContent = s.instret.toLocaleString();
+  document.getElementById("st-mtime").textContent = s.mtime.toLocaleString();
+
+  // Timeline
+  const slider = document.getElementById("tt-slider");
+  slider.min = s.tt.oldest;
+  slider.max = Math.max(s.tt.oldest, s.tt.max);
+  if (document.activeElement !== slider) slider.value = s.total_instret;
+  document.getElementById("tt-oldest").textContent = s.tt.oldest.toLocaleString();
+  document.getElementById("tt-max").textContent = s.tt.max.toLocaleString();
+  document.getElementById("tt-meta").textContent = s.tt.checkpoints + " ckpts";
+  document.getElementById("cow-meta").textContent = s.cow.ready
+    ? ("CoW: ready (" + s.cow.last_restored_pages + "p)")
+    : "CoW: off";
+
+  // Coverage button
+  const covBtn = document.getElementById("btn-cov");
+  covBtn.classList.toggle("active", s.cov.enabled);
+
+  // Registers
+  const rg = document.getElementById("reg-grid");
+  let rHtml = "";
+  for (let i = 0; i < 32; i++) {
+    const v = s.hart.regs[i] >>> 0;
+    const chg = (v !== (s.hart.prev_regs[i] >>> 0)) && i !== 0;
+    rHtml += `<div class="reg-cell${chg ? " changed" : ""}" title="Signed: ${v | 0}" onclick="editReg(${i},${v})">`
+      + `<span class="reg-name"><b>${ABI[i]}</b> x${i}</span>`
+      + `<span class="reg-val${v === 0 ? " zero" : ""}">${hex32(v)}</span></div>`;
+  }
+  rg.innerHTML = rHtml;
+
+  const fpuSec = document.getElementById("fpu-section");
+  if (s.exts.f || s.exts.d) {
+    fpuSec.style.display = "block";
+    let fHtml = "";
+    for (let i = 0; i < 32; i++) {
+      fHtml += `<div class="reg-cell"><span class="reg-name">f${i}</span><span class="reg-val">${s.hart.fprs[i]}</span></div>`;
+    }
+    document.getElementById("fpu-grid").innerHTML = fHtml;
+  } else {
+    fpuSec.style.display = "none";
+  }
+
+  // mstatus flags
+  const ms = s.hart.csrs.mstatus >>> 0;
+  const mflags = [
+    ["MIE", (ms >> 3) & 1], ["SIE", (ms >> 1) & 1], ["MPIE", (ms >> 7) & 1], ["SPIE", (ms >> 5) & 1],
+    ["MPRV", (ms >> 17) & 1], ["SUM", (ms >> 18) & 1], ["MXR", (ms >> 19) & 1],
+    ["TVM", (ms >> 20) & 1], ["TW", (ms >> 21) & 1], ["TSR", (ms >> 22) & 1]
+  ];
+  document.getElementById("mstatus-flags").innerHTML =
+    mflags.map(([n, on]) => `<span class="flag${on ? " on" : ""}">${n}</span>`).join("");
+
+  const pflags = [
+    ["blk", s.plic.virtio_blk], ["rng", s.plic.virtio_rng], ["9p", s.plic.virtio_9p],
+    ["net", s.plic.virtio_net], ["uart", s.plic.uart], ["rtc", s.plic.rtc]
+  ];
+  document.getElementById("plic-flags").innerHTML =
+    pflags.map(([n, on]) => `<span class="flag${on ? " on" : ""}">${n}</span>`).join("");
+
+  const c = s.hart.csrs;
+  const rows = [
+    ["satp", `${hex32(c.satp)} (${c.satp_mode} asid=${c.asid} ppn=${hex32(c.root_ppn)})`],
+    ["misa", hex32(c.misa)], ["mie / mip", `${hex32(c.mie)} / ${hex32(c.mip)}`],
+    ["mtvec", hex32(c.mtvec)], ["mepc", hex32(c.mepc)],
+    ["mcause", `${hex32(c.mcause)} (${c.mcause_str})`], ["mtval", hex32(c.mtval)],
+    ["stvec", hex32(c.stvec)], ["sepc", hex32(c.sepc)],
+    ["scause", `${hex32(c.scause)} (${c.scause_str})`], ["stval", hex32(c.stval)],
+    ["stimecmp", c.stimecmp], ["fcsr", hex32(c.fcsr)]
+  ];
+  document.getElementById("csr-list").innerHTML = rows.map(
+    ([k, v]) => `<div class="kv-row"><span class="kv-k">${k}</span><span class="kv-v">${v}</span></div>`
+  ).join("");
+
+  document.getElementById("pmp-body").innerHTML = s.hart.pmp.map(
+    p => `<tr><td>${p.idx}</td><td>${p.mode}</td><td>${p.perms}</td><td>${p.lo}–${p.hi}</td></tr>`
+  ).join("");
+
+  // Coverage & Events
+  document.getElementById("cov-stats").innerHTML =
+    `<div class="kv-row"><span class="kv-k">State</span><span class="kv-v">${s.cov.enabled ? "ACTIVE" : "OFF (click 📊 Cov)"}</span></div>`
+    + `<div class="kv-row"><span class="kv-k">Unique Edges</span><span class="kv-v">${s.cov.unique.toLocaleString()} / 65,536</span></div>`
+    + `<div class="kv-row"><span class="kv-k">Total Branch Transitions</span><span class="kv-v">${s.cov.total.toLocaleString()}</span></div>`;
+  document.getElementById("cov-grid").innerHTML = s.cov.buckets.map(b => {
+    const a = b > 0 ? Math.min(1, 0.22 + b / 255) : 0;
+    return `<div class="cov-cell" style="${a > 0 ? "background:rgba(16,185,129," + a.toFixed(2) + ")" : ""}"></div>`;
+  }).join("");
+  document.getElementById("events-list").innerHTML = s.events.slice().reverse().map(
+    ev => `<div class="ev-item">${ev.replace(/</g, "&lt;")}</div>`
+  ).join("");
+
+  // Disassembly
+  document.getElementById("disasm-body").innerHTML = s.disasm.map(d =>
+    `<div class="dis-row${d.is_pc ? " pc" : ""}" onclick="sendCmd({cmd:'bp_toggle',addr:'${d.va}'})">`
+    + `<span class="bp-dot${d.bp ? " on" : ""}"></span>`
+    + `<span class="dis-va">${d.va}</span>`
+    + `<span class="dis-raw">${d.raw}</span>`
+    + `<span class="dis-asm">${d.text.replace(/</g, "&lt;")}</span></div>`
+  ).join("");
+
+  // Memory hex view
+  const mb = document.getElementById("mem-body");
+  document.getElementById("mem-pa-badge").textContent = s.mem.ok ? ("PA: " + s.mem.pa) : "UNMAPPED / FAULT";
+  if (!s.mem.ok) {
+    mb.textContent = "(Address unreadable or unmapped page in current mode)";
+  } else {
+    const hex = s.mem.hex;
+    const base = s.mem.addr >>> 0;
+    let out = "";
+    for (let off = 0; off < hex.length; off += 32) {
+      const a = hex32(base + (off >> 1));
+      let bStr = "", aStr = "";
+      for (let j = 0; j < 16 && (off + j * 2 + 1) < hex.length; j++) {
+        const byteHex = hex.slice(off + j * 2, off + j * 2 + 2);
+        const val = parseInt(byteHex, 16);
+        bStr += byteHex + (j === 7 ? "  " : " ");
+        aStr += (val >= 32 && val <= 126) ? String.fromCharCode(val) : ".";
+      }
+      out += `<div class="hex-row"><span class="hex-addr">${a}</span>`
+        + `<span class="hex-bytes">${bStr.padEnd(49, " ")}</span>`
+        + `<span class="hex-ascii">|${aStr.replace(/</g, "&lt;")}|</span></div>`;
+    }
+    mb.innerHTML = out;
+  }
+
+  // Incremental UART output
+  if (s.uart && s.uart.text) {
+    appendUart(s.uart.text);
+  }
+  if (s.uart) {
+    uartSeq = s.uart.end;
+  }
+}
+
+let inFlight = false;
+async function refreshState() {
+  if (inFlight) return;
+  inFlight = true;
+  try {
+    const addr = encodeURIComponent(document.getElementById("mem-addr").value.trim() || "0x80000000");
+    const r = await fetch(`/api/state?uart_from=${uartSeq}&mem_addr=${addr}&mem_len=256&mem_virt=${memVirt ? 1 : 0}`);
+    if (r.ok) {
+      const data = await r.json();
+      renderState(data);
+    }
+  } catch (_) {}
+  inFlight = false;
+}
+
+refreshState();
+setInterval(refreshState, 90);
+</script>
+</body>
+</html>

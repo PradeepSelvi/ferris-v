@@ -93,15 +93,18 @@ udhcpc -i eth0   # acquires 10.0.2.15/24, gateway 10.0.2.2, DNS 10.0.2.3
 ferris-v Image --stats
 ```
 
-### 4. Interactive Console Monitor & Telemetry
+### 4. Interactive Console Monitor & Live Web Inspector UI
 
-While running interactively, press `Ctrl+A` followed by:
-- `h` / `?` — show monitor help
-- `i` — print live PC, privilege mode, `instret`, `mtime`, `satp`, and `mstatus`
-- `t` — toggle disassembled instruction trace
-- `x` / `q` — exit cleanly
+Launch the zero-dependency Live Visual Web Dashboard (`--ui`) alongside OpenSBI / Linux or ELF firmware:
 
-Or pass structured stderr logs on startup: `--log trap,irq,mmio,mmu` (or `--log all`).
+```sh
+# Open http://127.0.0.1:8080 in your browser (add --ui-paused to start paused at entry PC)
+ferris-v fw_jump.bin --machine virt --ext-c --kernel Image-sv32 --ui 127.0.0.1:8080 --stats
+```
+
+Features in the browser cockpit: **Run / Pause / Step / `bs` / `bc` / Time-Travel Scrubber**, **CoW Baseline Capture & ⚡ Microsecond Reset**, **Live `x0–x31` / `f0–f31` registers (with diff highlights & inline edits)**, **`mstatus` / `satp` / `Sv32` / 16-region `PMP` / `PLIC` status**, **Clickable Breakpoint Disassembly**, **Physical/Virtual Hex Memory Viewer**, **64 KiB Coverage Heat Map**, and an **Interactive UART0 Serial Terminal**.
+
+When running in terminal mode without `--ui`, press `Ctrl+A` followed by `h` (help), `i` (CPU info), `t` (toggle disassembly trace), or `x`/`q` (quit), or pass `--log trap,irq,mmio,mmu` (or `--log all`).
 
 ---
 
@@ -223,6 +226,7 @@ flowchart LR
     BUS --> IO["8250 UART · Goldfish RTC · VirtIO (blk / rng / 9p / net+SLIRP)"]
     BUS --> REPLAY["CowSnapshot / CowTimeline + FVREC01 ReplayTape"]
     REPLAY --> GDB["GDB RSP Stub (s / c / bs / bc / Z0-Z4 / XML)"]
+    REPLAY --> WEBUI["Zero-Dep HTTP/1.1 Live Web UI (--ui)"]
 ```
 
 ### Physical Address Map (`Mini` & `Virt` Profiles)
@@ -251,7 +255,7 @@ flowchart LR
 | `src/csr.rs`, `src/mmu.rs`, `src/pmp.rs`, `src/trap.rs` | Privileged CSRs, `Sv32` walker & micro-TLB, `PMP`, `Sstc`, `Sdtrig`, trap encoding |
 | `src/ext.rs` | `IsaExtension` trait (`custom-0..3` + custom CSRs), `CustomDemoExt`, `CoverageMap` (`64 KiB`) |
 | `src/cow_snap.rs`, `src/snapshot.rs` | Microsecond `CowSnapshot` / `CowTimeline` dirty-page state & `FVSNAP01–03` serialization |
-| `src/replay.rs`, `src/gdb.rs` | `ReplayTape` (`FVREC01`), `TimeTravelEngine`, TCP GDB RSP stub with `bs`/`bc` reverse debugging |
+| `src/replay.rs`, `src/gdb.rs`, `src/ui.rs`, `src/ui.html` | `ReplayTape` (`FVREC01`), `TimeTravelEngine`, TCP GDB RSP stub, and zero-dep Live Web UI server/SPA |
 | `src/bus.rs`, `src/clint.rs`, `src/plic.rs`, `src/uart.rs`, `src/rtc.rs` | Memory bus routing, multi-hart CLINT, PLIC, 8250 UART, Goldfish RTC |
 | `src/virtq.rs`, `src/virtio*.rs`, `src/slirp.rs` | Split virtqueues + `virtio-blk`, `virtio-rng`, `virtio-9p`, `virtio-net`, and pure-Rust SLIRP NAT |
 | `src/elf.rs`, `src/fdt.rs`, `src/main.rs` | ELF32 loader + `tohost`, automatic DTB generator, CLI runner |
@@ -288,6 +292,8 @@ flowchart LR
 | `--trace` / `--log <cats>` | Print disassembled instruction trace / category diagnostics (`trap,irq,mmio,mmu`) |
 | `--stats` | Print executed instruction count and throughput (MIPS) on exit |
 | `--gdb <host:port>` | Listen for a GDB RSP client before starting execution |
+| `--ui <host:port>` | Launch Live Visual Inspector Web UI over HTTP/1.1 (e.g., `127.0.0.1:8080`) |
+| `--ui-paused` | Start Web Inspector UI paused at entry PC before executing |
 | `--time-travel` | Enable CoW reverse debugging (`bs` / `bc`) for `--gdb` sessions |
 | `--record <path>` / `--replay <path>` | Record or deterministically replay non-deterministic host I/O events (`FVREC01`) |
 | `--no-raw` | Keep host terminal in cooked mode instead of raw TTY mode |
@@ -300,7 +306,7 @@ flowchart LR
 
 | Check | Scope | Result |
 | :--- | :--- | :--- |
-| **`cargo test`** (Windows & WSL `rustc 1.75.0`) | Integration suite (`tests/isa_tests.rs`) + library doc-test (`src/lib.rs`) | **36 / 36** passed + **1 / 1** doc-test passed |
+| **`cargo test`** (Windows & WSL `rustc 1.75.0`) | Integration suite (`tests/isa_tests.rs`) + library doc-test (`src/lib.rs`) | **37 / 37** passed + **1 / 1** doc-test passed |
 | **`cargo clippy --all-targets -- -D warnings`** | Strict linting on Windows (`rustc 1.99.1`) & Linux (`rustc 1.75.0`) | **0 warnings** |
 | **`cargo fmt --all -- --check`** | Workspace formatting check | **Passed** |
 | **Official `riscv-tests` ISA Suite** | `rv32{ui,um,ua,uc,uf,ud,mi,si}-(p\|v)-*` (`--tohost --ext-c --ext-d`) | **180 / 180** ELFs passed |
