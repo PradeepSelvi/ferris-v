@@ -163,6 +163,20 @@ impl VirtioBlk {
         self.disk.sync()
     }
 
+    /// Returns disk capacity in bytes.
+    pub fn capacity_bytes(&self) -> u64 {
+        self.disk.len()
+    }
+
+    /// Returns a static label identifying the disk backing storage (`none`, `mem`, or `file`).
+    pub fn backend_kind(&self) -> &'static str {
+        match self.disk {
+            DiskBackend::Empty => "none",
+            DiskBackend::Memory(_) => "mem",
+            DiskBackend::File { .. } => "file",
+        }
+    }
+
     /// Reads an 8-bit VirtIO-MMIO register/config byte at `offset`.
     pub fn read8(&self, offset: u32) -> u8 {
         let word = self.read32(offset & !3);

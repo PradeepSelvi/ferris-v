@@ -24,6 +24,8 @@ fn csr_name(csr: u32) -> Option<&'static str> {
         0x142 => Some("scause"),
         0x143 => Some("stval"),
         0x144 => Some("sip"),
+        0x14D => Some("stimecmp"),
+        0x15D => Some("stimecmph"),
         0x180 => Some("satp"),
         0x300 => Some("mstatus"),
         0x301 => Some("misa"),
@@ -32,12 +34,19 @@ fn csr_name(csr: u32) -> Option<&'static str> {
         0x304 => Some("mie"),
         0x305 => Some("mtvec"),
         0x306 => Some("mcounteren"),
+        0x30A => Some("menvcfg"),
+        0x310 => Some("mstatush"),
+        0x31A => Some("menvcfgh"),
         0x320 => Some("mcountinhibit"),
         0x340 => Some("mscratch"),
         0x341 => Some("mepc"),
         0x342 => Some("mcause"),
         0x343 => Some("mtval"),
         0x344 => Some("mip"),
+        0x7A0 => Some("tselect"),
+        0x7A1 => Some("tdata1"),
+        0x7A2 => Some("tdata2"),
+        0x800 => Some("cacc"),
         0xB00 => Some("mcycle"),
         0xB02 => Some("minstret"),
         0xB80 => Some("mcycleh"),
@@ -229,9 +238,76 @@ pub fn disassemble(ir: u32, pc: u32) -> String {
             format!("{mnem}.{suffix} f{rd}, f{rs1}, f{rs2}, f{rs3}")
         }
         0x53 => {
-            let suffix = if (f7 & 0x3) == 1 { "d" } else { "s" };
-            format!("fp.{suffix} (0x{f7:02x}) f{rd}, f{rs1}, f{rs2}")
+            let fmt = f7 & 0x3;
+            let suffix = match fmt {
+                0 => "s",
+                1 => "d",
+                _ => return format!(".word {ir:#010x}"),
+            };
+            let op5 = f7 >> 2;
+            match op5 {
+                0x00 => format!("fadd.{suffix} f{rd}, f{rs1}, f{rs2}"),
+                0x01 => format!("fsub.{suffix} f{rd}, f{rs1}, f{rs2}"),
+                0x02 => format!("fmul.{suffix} f{rd}, f{rs1}, f{rs2}"),
+                0x03 => format!("fdiv.{suffix} f{rd}, f{rs1}, f{rs2}"),
+                0x0B if rs2 == 0 => format!("fsqrt.{suffix} f{rd}, f{rs1}"),
+                0x04 => {
+                    let m = match f3 {
+                        0 => "fsgnj",
+                        1 => "fsgnjn",
+                        2 => "fsgnjx",
+                        _ => return format!("fp.{suffix} (0x{f7:02x}) f{rd}, f{rs1}, f{rs2}"),
+                    };
+                    format!("{m}.{suffix} f{rd}, f{rs1}, f{rs2}")
+                }
+                0x05 => {
+                    let m = match f3 {
+                        0 => "fmin",
+                        1 => "fmax",
+                        _ => return format!("fp.{suffix} (0x{f7:02x}) f{rd}, f{rs1}, f{rs2}"),
+                    };
+                    format!("{m}.{suffix} f{rd}, f{rs1}, f{rs2}")
+                }
+                0x14 => {
+                    let m = match f3 {
+                        2 => "feq",
+                        1 => "flt",
+                        0 => "fle",
+                        _ => return format!("fp.{suffix} (0x{f7:02x}) f{rd}, f{rs1}, f{rs2}"),
+                    };
+                    format!("{m}.{suffix} {}, f{rs1}, f{rs2}", reg_name(rd))
+                }
+                0x1C if f3 == 1 && rs2 == 0 => format!("fclass.{suffix} {}, f{rs1}", reg_name(rd)),
+                0x1C if f3 == 0 && fmt == 0 && rs2 == 0 => {
+                    format!("fmv.x.w {}, f{rs1}", reg_name(rd))
+                }
+                0x1E if f3 == 0 && fmt == 0 && rs2 == 0 => {
+                    format!("fmv.w.x f{rd}, {}", reg_name(rs1))
+                }
+                _ => format!("fp.{suffix} (0x{f7:02x}) f{rd}, f{rs1}, f{rs2}"),
+            }
         }
+        0x0B => match f3 {
+            0x0 => format!(
+                "mac4 {}, {}, {}",
+                reg_name(rd),
+                reg_name(rs1),
+                reg_name(rs2)
+            ),
+            0x1 => format!(
+                "crc32c {}, {}, {}",
+                reg_name(rd),
+                reg_name(rs1),
+                reg_name(rs2)
+            ),
+            0x2 => format!("mix {}, {}, {}", reg_name(rd), reg_name(rs1), reg_name(rs2)),
+            _ => format!(
+                ".insn r 0x0b, 0x{f3:x}, 0x{f7:02x}, {}, {}, {}",
+                reg_name(rd),
+                reg_name(rs1),
+                reg_name(rs2)
+            ),
+        },
         0x0F => match f3 {
             0x0 => "fence".to_string(),
             0x1 => "fence.i".to_string(),

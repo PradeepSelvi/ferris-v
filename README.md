@@ -102,7 +102,7 @@ Launch the zero-dependency Live Visual Web Dashboard (`--ui`) alongside OpenSBI 
 ferris-v fw_jump.bin --machine virt --ext-c --kernel Image-sv32 --ui 127.0.0.1:8080 --stats
 ```
 
-Features in the browser cockpit: **Run / Pause / Step / `bs` / `bc` / Time-Travel Scrubber**, **CoW Baseline Capture & ⚡ Microsecond Reset**, **Live `x0–x31` / `f0–f31` registers (with diff highlights & inline edits)**, **`mstatus` / `satp` / `Sv32` / 16-region `PMP` / `PLIC` status**, **Clickable Breakpoint Disassembly**, **Physical/Virtual Hex Memory Viewer**, **64 KiB Coverage Heat Map**, and an **Interactive UART0 Serial Terminal**.
+Features in the browser cockpit: **Run / Pause / Step / `bs` / `bc` / Time-Travel Scrubber**, **CoW Baseline Capture & ⚡ Microsecond Reset**, **One-Click `⬇ .snap` Export (`/api/snapshot`)**, **Live `x0–x31` / `f0–f31` registers (with diff highlights & inline edits)**, **`mstatus` / `satp` / `Sv32` / 16-region `PMP` / `PLIC` status**, **VirtIO & Peripheral Devices Telemetry**, **Free VA/PA Disassembly Browser (`Follow PC` / `pc`/`ra`/`mepc`/`stvec`, clickable BPs & `custom-0`/`Zba`/`Zbb`/`Zbs`/`Zicond`/FPU mnemonics)**, **Physical/Virtual Hex Memory Viewer**, **64 KiB Coverage Heat Map**, and an **Interactive UART0 Serial Terminal**.
 
 When running in terminal mode without `--ui`, press `Ctrl+A` followed by `h` (help), `i` (CPU info), `t` (toggle disassembly trace), or `x`/`q` (quit), or pass `--log trap,irq,mmio,mmu` (or `--log all`).
 
@@ -307,7 +307,7 @@ flowchart LR
 
 | Check | Scope | Result |
 | :--- | :--- | :--- |
-| **`cargo test`** (Windows & WSL `rustc 1.75.0`) | Integration suite (`tests/isa_tests.rs`) + library doc-test (`src/lib.rs`) | **40 / 40** passed + **1 / 1** doc-test passed |
+| **`cargo test`** (Windows & WSL `rustc 1.75.0`) | Integration suite (`tests/isa_tests.rs`) + library doc-test (`src/lib.rs`) | **42 / 42** passed + **1 / 1** doc-test passed |
 | **`cargo clippy --all-targets -- -D warnings`** | Strict linting on Windows (`rustc 1.99.1`) & Linux (`rustc 1.75.0`) | **0 warnings** |
 | **`cargo fmt --all -- --check`** | Workspace formatting check | **Passed** |
 | **Official `riscv-tests` ISA Suite** | `rv32{ui,um,ua,uc,uf,ud,mi,si}-(p\|v)-*` (`--tohost --ext-c --ext-d`) | **180 / 180** ELFs passed |

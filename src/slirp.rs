@@ -135,6 +135,21 @@ impl SlirpBackend {
         !matches!(self.mode, NetMode::None)
     }
 
+    /// Returns backend mode label and `(rx_queued, udp_sessions, tcp_sessions)`.
+    pub fn telemetry(&self) -> (&'static str, usize, usize, usize) {
+        let label = match self.mode {
+            NetMode::None => "none",
+            NetMode::Loopback => "loopback",
+            NetMode::User { .. } => "user",
+        };
+        (
+            label,
+            self.rx_queue.len(),
+            self.udp_sessions.len(),
+            self.tcp_sessions.len(),
+        )
+    }
+
     pub fn next_rx(&mut self) -> Option<Vec<u8>> {
         self.rx_queue.pop_front()
     }

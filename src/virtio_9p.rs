@@ -118,6 +118,14 @@ impl Virtio9p {
         &self.mount_tag
     }
 
+    /// Returns optional shared root path string and open fid count for diagnostics.
+    pub fn telemetry(&self) -> (Option<String>, usize) {
+        (
+            self.root.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            self.fids.len(),
+        )
+    }
+
     pub fn read8(&self, offset: u32) -> u8 {
         if self.mmio.attached && offset >= 0x100 {
             let idx = (offset - 0x100) as usize;
