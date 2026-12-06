@@ -18,6 +18,7 @@ use rv32ima_rs::replay::ReplayTape;
 use rv32ima_rs::slirp::{self, NetMode};
 use rv32ima_rs::snapshot;
 use rv32ima_rs::uart::{Uart8250, MONITOR_HELP, MONITOR_INFO, MONITOR_TRACE};
+use rv32ima_rs::ui;
 use rv32ima_rs::virtio::VirtioBlk;
 use rv32ima_rs::virtio_9p::Virtio9p;
 use rv32ima_rs::virtio_net::VirtioNet;
@@ -56,6 +57,8 @@ struct Config {
     stats: bool,
     log_flags: u8,
     gdb_addr: Option<String>,
+    ui_addr: Option<String>,
+    ui_paused: bool,
     ext_custom: bool,
     coverage_path: Option<String>,
     time_travel: bool,
@@ -99,6 +102,8 @@ fn print_usage(bin: &str) {
          \x20 --log <cats>          Comma-separated diagnostics: trap,irq,mmio,mmu\n\
          \x20 --stats               Print instruction count and MIPS summary on exit\n\
          \x20 --gdb <host:port>     Wait for GDB RSP client before running\n\
+         \x20 --ui <host:port>      Launch Live Visual Inspector Web UI (e.g., 127.0.0.1:8080)\n\
+         \x20 --ui-paused           Start Web Inspector UI paused at entry PC before executing\n\
          \x20 --time-travel         Enable CoW reverse debugging (bs/bc) for GDB sessions\n\
          \x20 --record <path>       Record non-deterministic host events to replay log on exit\n\
          \x20 --replay <path>       Replay execution deterministically from a recorded event log\n\
@@ -106,6 +111,14 @@ fn print_usage(bin: &str) {
          \x20 -V, --version         Print version and exit\n\
          \x20 -h, --help            Show this help message"
     );
+}
+
+fn normalize_bind_addr(addr: &str) -> String {
+    if addr.contains(':') {
+        addr.to_string()
+    } else {
+        format!("127.0.0.1:{addr}")
+    }
 }
 
 fn parse_log_flags(spec: &str) -> Result<u8, i32> {
@@ -162,6 +175,8 @@ fn parse_args() -> Result<Config, i32> {
     let mut stats = false;
     let mut log_flags = 0u8;
     let mut gdb_addr: Option<String> = None;
+    let mut ui_addr: Option<String> = None;
+    let mut ui_paused = false;
     let mut ext_custom = false;
     let mut coverage_path: Option<String> = None;
     let mut time_travel = false;
@@ -407,12 +422,18 @@ fn parse_args() -> Result<Config, i32> {
                     eprintln!("Error: --gdb requires <host:port> or <port>");
                     1
                 })?;
-                let normalized = if addr.contains(':') {
-                    addr.clone()
-                } else {
-                    format!("127.0.0.1:{addr}")
-                };
-                gdb_addr = Some(normalized);
+                gdb_addr = Some(normalize_bind_addr(addr));
+            }
+            "--ui" => {
+                i += 1;
+                let addr = args.get(i).ok_or_else(|| {
+                    eprintln!("Error: --ui requires <host:port> or <port>");
+                    1
+                })?;
+                ui_addr = Some(normalize_bind_addr(addr));
+            }
+            "--ui-paused" => {
+                ui_paused = true;
             }
             "--time-travel" => {
                 time_travel = true;
@@ -489,6 +510,8 @@ fn parse_args() -> Result<Config, i32> {
         stats,
         log_flags,
         gdb_addr,
+        ui_addr,
+        ui_paused,
         ext_custom,
         coverage_path,
         time_travel,
@@ -883,8 +906,9 @@ pub fn main() -> ExitCode {
         _ => None,
     };
 
-    let _raw_guard =
-        RawTerminalGuard::enter(cfg.no_raw || cfg.use_tohost || cfg.gdb_addr.is_some());
+    let _raw_guard = RawTerminalGuard::enter(
+        cfg.no_raw || cfg.use_tohost || cfg.gdb_addr.is_some() || cfg.ui_addr.is_some(),
+    );
     let run_start = Instant::now();
 
     loop {
@@ -903,6 +927,18 @@ pub fn main() -> ExitCode {
             }
         };
 
+        if let Some(addr) = &cfg.ui_addr {
+            if let Err(e) = ui::serve_machine_ui(&mut machine, addr, cfg.ui_paused) {
+                eprintln!("Web UI server error: {e}");
+                return ExitCode::from(1);
+            }
+            if let Err(e) = finish_server_exit(&machine, &cfg, run_start) {
+                eprintln!("{e}");
+                return ExitCode::from(1);
+            }
+            break;
+        }
+
         if let Some(addr) = &cfg.gdb_addr {
             let res = if cfg.time_travel {
                 gdb::serve_machine_time_travel(&mut machine, addr)
@@ -913,19 +949,9 @@ pub fn main() -> ExitCode {
                 eprintln!("GDB server error: {e}");
                 return ExitCode::from(1);
             }
-            if let Err(e) = save_runtime_outputs(&machine, &cfg) {
+            if let Err(e) = finish_server_exit(&machine, &cfg, run_start) {
                 eprintln!("{e}");
                 return ExitCode::from(1);
-            }
-            if cfg.stats {
-                let total_instret: u64 = machine.harts.iter().map(|h| h.instret).sum();
-                let secs = run_start.elapsed().as_secs_f64().max(1e-9);
-                eprintln!(
-                    "Stats: {} instructions in {:.3}s ({:.2} MIPS)",
-                    total_instret,
-                    secs,
-                    (total_instret as f64 / 1e6) / secs
-                );
             }
             break;
         }
@@ -1079,6 +1105,21 @@ pub fn main() -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+fn finish_server_exit(machine: &Machine, cfg: &Config, run_start: Instant) -> Result<(), String> {
+    save_runtime_outputs(machine, cfg)?;
+    if cfg.stats {
+        let total_instret: u64 = machine.harts.iter().map(|h| h.instret).sum();
+        let secs = run_start.elapsed().as_secs_f64().max(1e-9);
+        eprintln!(
+            "Stats: {} instructions in {:.3}s ({:.2} MIPS)",
+            total_instret,
+            secs,
+            (total_instret as f64 / 1e6) / secs
+        );
+    }
+    Ok(())
 }
 
 fn save_runtime_outputs(machine: &Machine, cfg: &Config) -> Result<(), String> {

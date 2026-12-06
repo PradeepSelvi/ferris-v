@@ -30,6 +30,7 @@ use rv32ima_rs::rvc;
 use rv32ima_rs::slirp::{self, NetMode, GATEWAY_IP, GATEWAY_MAC, GUEST_IP, GUEST_MAC};
 use rv32ima_rs::snapshot;
 use rv32ima_rs::uart::Uart8250;
+use rv32ima_rs::ui;
 use rv32ima_rs::virtio::VirtioBlk;
 use rv32ima_rs::virtio_9p::Virtio9p;
 use rv32ima_rs::virtio_net::VirtioNet;
@@ -2982,4 +2983,173 @@ fn deterministic_replay_and_gdb_reverse_debugging() {
     let final_cpu = srv.join().unwrap();
     assert_eq!(final_cpu.pc, 0x8000_0008);
     assert_eq!(final_cpu.reg(10), 3);
+}
+
+#[test]
+fn live_web_ui_inspector_and_time_travel() {
+    // Program writes 'O','K' to UART0, increments x10 across 4 instructions, then loops.
+    let prog = [
+        enc_u(UART_BASE, 1, 0x37),
+        enc_i(b'O' as i32, 0, 0, 2, 0x13),
+        enc_s(0, 2, 1, 0, 0x23),   // sb 'O', 0(UART)
+        enc_i(1, 10, 0, 10, 0x13), // +0x0C: x10 += 1
+        enc_i(2, 10, 0, 10, 0x13), // +0x10: x10 += 2 (BP target)
+        enc_i(4, 10, 0, 10, 0x13), // +0x14: x10 += 4
+        enc_j(0, 0),               // +0x18: j .
+    ];
+    let tx_buf = Arc::new(Mutex::new(Vec::new()));
+    let uart = Uart8250::new_headless(None, Some(Arc::clone(&tx_buf)));
+    let mut bus = Bus::with_ram_size(1024 * 1024, uart);
+    let mut bytes = Vec::new();
+    for inst in prog {
+        bytes.extend_from_slice(&inst.to_le_bytes());
+    }
+    bus.load_bytes(RAM_BASE, &bytes).unwrap();
+    let mut machine = Machine::new(bus, 1);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+        ui::serve_machine_ui_listener(listener, &mut machine, true).unwrap();
+        machine
+    });
+
+    let mut http = TcpStream::connect(addr).unwrap();
+    let req = |s: &mut TcpStream, raw: &[u8]| -> String {
+        s.write_all(raw).unwrap();
+        s.flush().unwrap();
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            assert_eq!(s.read(&mut b).unwrap(), 1);
+            head.push(b[0]);
+        }
+        let hstr = String::from_utf8_lossy(&head);
+        let len: usize = hstr
+            .lines()
+            .find_map(|l| l.strip_prefix("Content-Length: "))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let mut body = vec![0u8; len];
+        s.read_exact(&mut body).unwrap();
+        String::from_utf8_lossy(&body).into_owned()
+    };
+
+    // 1. HTML SPA loads cleanly
+    let html = req(&mut http, b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(html.contains("ferris-v"));
+    assert!(html.contains("/api/state"));
+
+    // 2. Step 6 times -> UART prints 'O', x10 == 7, pc == 0x8000_0018
+    let body_step = "{\"cmd\":\"step\",\"n\":6}";
+    let _ = req(
+        &mut http,
+        format!(
+            "POST /api/cmd HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+            body_step.len(),
+            body_step
+        )
+        .as_bytes(),
+    );
+    let st1 = req(
+        &mut http,
+        b"GET /api/state?uart_from=0&mem_addr=0x80000000&mem_len=32&mem_virt=0 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(st1.contains("\"pc\":\"0x80000018\""));
+    assert!(st1.contains("\"text\":\"O\""));
+    assert!(st1.contains("\"disasm\":["));
+
+    // 3. Reverse-step (bs) back to 0x8000_0014
+    let body_bs = "{\"cmd\":\"bs\",\"n\":1}";
+    let _ = req(
+        &mut http,
+        format!(
+            "POST /api/cmd HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+            body_bs.len(),
+            body_bs
+        )
+        .as_bytes(),
+    );
+    let st2 = req(
+        &mut http,
+        b"GET /api/state?uart_from=1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(st2.contains("\"pc\":\"0x80000014\""));
+
+    // 4. Toggle BP at 0x8000_0010, then reverse-continue (bc) -> lands on 0x8000_0010
+    let body_bp = "{\"cmd\":\"bp_toggle\",\"addr\":\"0x80000010\"}";
+    let _ = req(
+        &mut http,
+        format!(
+            "POST /api/cmd HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+            body_bp.len(),
+            body_bp
+        )
+        .as_bytes(),
+    );
+    let body_bc = "{\"cmd\":\"bc\"}";
+    let _ = req(
+        &mut http,
+        format!(
+            "POST /api/cmd HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+            body_bc.len(),
+            body_bc
+        )
+        .as_bytes(),
+    );
+    let st3 = req(
+        &mut http,
+        b"GET /api/state?uart_from=1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(st3.contains("\"pc\":\"0x80000010\""));
+
+    // 5. CoW Reset restores RAM & PC back to 0x8000_0000
+    let body_cow = "{\"cmd\":\"cow_restore\"}";
+    let _ = req(
+        &mut http,
+        format!(
+            "POST /api/cmd HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+            body_cow.len(),
+            body_cow
+        )
+        .as_bytes(),
+    );
+    let st4 = req(
+        &mut http,
+        b"GET /api/state?uart_from=1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(st4.contains("\"pc\":\"0x80000000\""));
+
+    // 6. Enable live coverage map & quit cleanly
+    let body_cov = "{\"cmd\":\"toggle_cov\"}";
+    let _ = req(
+        &mut http,
+        format!(
+            "POST /api/cmd HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+            body_cov.len(),
+            body_cov
+        )
+        .as_bytes(),
+    );
+    let st5 = req(
+        &mut http,
+        b"GET /api/state?uart_from=1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(st5.contains("\"cov\":{\"enabled\":true"));
+
+    let body_quit = "{\"cmd\":\"quit\"}";
+    let _ = req(
+        &mut http,
+        format!(
+            "POST /api/cmd HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+            body_quit.len(),
+            body_quit
+        )
+        .as_bytes(),
+    );
+    drop(http);
+    let m = srv.join().unwrap();
+    assert_eq!(m.harts[0].pc, RAM_BASE);
 }

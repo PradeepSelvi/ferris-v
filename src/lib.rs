@@ -38,6 +38,7 @@ pub mod slirp;
 pub mod snapshot;
 pub mod trap;
 pub mod uart;
+pub mod ui;
 pub mod virtio;
 pub mod virtio_9p;
 pub mod virtio_net;

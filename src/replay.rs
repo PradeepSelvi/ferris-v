@@ -376,6 +376,16 @@ impl TimeTravelEngine {
         self.timeline.instrets()
     }
 
+    /// Returns the number of checkpoints currently retained.
+    pub fn checkpoint_count(&self) -> usize {
+        self.timeline.len()
+    }
+
+    /// Adjusts the periodic checkpoint capture interval (steps).
+    pub fn set_checkpoint_interval(&mut self, interval: u64) {
+        self.checkpoint_interval = interval.max(1);
+    }
+
     /// Syncs `bus.recorder.mode` based on whether we are replaying history or extending the frontier.
     #[inline]
     pub fn sync_mode_for_forward(&mut self, harts: &[Hart], bus: &mut Bus) {
@@ -458,7 +468,16 @@ impl TimeTravelEngine {
                 }
                 bus.clint.tick(1);
             } else {
-                harts[0].step_with(bus, true);
+                let gap = target_instret - harts[0].instret;
+                let max_b = gap.min(self.checkpoint_interval).min(4096) as usize;
+                let ran = if max_b >= 2 {
+                    harts[0].step_block_batch(bus, max_b, true)
+                } else {
+                    0
+                };
+                if ran == 0 {
+                    harts[0].step_with(bus, true);
+                }
             }
             self.maybe_checkpoint(harts, bus);
         }

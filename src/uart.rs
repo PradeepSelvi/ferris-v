@@ -1,11 +1,88 @@
 //! 8250/16550-compatible UART MMIO device with non-blocking host I/O.
 
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
+
+const UI_TX_CAP: usize = 256 * 1024;
+
+#[derive(Default)]
+struct UiTxRing {
+    buf: VecDeque<u8>,
+    total: u64,
+}
+
+/// Shared TX/RX bridge connecting `Uart8250` with the interactive browser UI console.
+pub struct UiUartTap {
+    tx: Mutex<UiTxRing>,
+    rx: Mutex<VecDeque<u8>>,
+    wake: Option<Arc<(Mutex<u64>, Condvar)>>,
+}
+
+impl UiUartTap {
+    fn new(wake: Option<Arc<(Mutex<u64>, Condvar)>>) -> Self {
+        Self {
+            tx: Mutex::new(UiTxRing {
+                buf: VecDeque::with_capacity(4096),
+                total: 0,
+            }),
+            rx: Mutex::new(VecDeque::new()),
+            wake,
+        }
+    }
+
+    fn push_tx(&self, byte: u8) {
+        if let Ok(mut ring) = self.tx.lock() {
+            if ring.buf.len() >= UI_TX_CAP {
+                ring.buf.pop_front();
+            }
+            ring.buf.push_back(byte);
+            ring.total = ring.total.wrapping_add(1);
+        }
+    }
+
+    fn has_rx(&self) -> bool {
+        self.rx.lock().map(|q| !q.is_empty()).unwrap_or(false)
+    }
+
+    fn pop_rx(&self) -> Option<u8> {
+        self.rx.lock().ok()?.pop_front()
+    }
+
+    /// Appends host browser keystrokes to the UART RX queue and wakes a waiting WFI hart.
+    pub fn push_rx_bytes(&self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if let Ok(mut q) = self.rx.lock() {
+            q.extend(bytes);
+        }
+        if let Some(wake) = &self.wake {
+            if let Ok(mut seq) = wake.0.lock() {
+                *seq = seq.wrapping_add(1);
+                wake.1.notify_one();
+            }
+        }
+    }
+
+    /// Reads newly transmitted UART bytes starting at logical stream offset `from_seq`.
+    /// Returns `(actual_start_seq, end_seq, bytes)`.
+    pub fn read_tx_since(&self, from_seq: u64) -> (u64, u64, Vec<u8>) {
+        let Ok(ring) = self.tx.lock() else {
+            return (from_seq, from_seq, Vec::new());
+        };
+        let end = ring.total;
+        let avail_start = end.saturating_sub(ring.buf.len() as u64);
+        let actual_start = from_seq.max(avail_start).min(end);
+        let skip = (actual_start - avail_start) as usize;
+        let out: Vec<u8> = ring.buf.iter().skip(skip).copied().collect();
+        (actual_start, end, out)
+    }
+}
 
 pub const MONITOR_NONE: u8 = 0;
 pub const MONITOR_HELP: u8 = 1;
@@ -20,6 +97,7 @@ pub struct Uart8250 {
     host_exit: Arc<AtomicBool>,
     monitor_req: Arc<AtomicU8>,
     rx_wake: Option<Arc<(Mutex<u64>, Condvar)>>,
+    ui_tap: Option<Arc<UiUartTap>>,
     ier: u8,
     thre_ipending: bool,
     lcr: u8,
@@ -132,6 +210,7 @@ impl Uart8250 {
             host_exit,
             monitor_req,
             rx_wake,
+            ui_tap: None,
             ier: 0,
             thre_ipending: false,
             lcr: 0,
@@ -140,6 +219,19 @@ impl Uart8250 {
             dll: 0,
             dlm: 0,
         }
+    }
+
+    /// Attaches (or reuses) a browser-UI TX/RX tap for live serial mirroring & input injection.
+    pub fn attach_ui_tap(&mut self) -> Arc<UiUartTap> {
+        if let Some(existing) = &self.ui_tap {
+            return Arc::clone(existing);
+        }
+        if self.rx_wake.is_none() {
+            self.rx_wake = Some(Arc::new((Mutex::new(0u64), Condvar::new())));
+        }
+        let tap = Arc::new(UiUartTap::new(self.rx_wake.clone()));
+        self.ui_tap = Some(Arc::clone(&tap));
+        tap
     }
 
     /// Consumes and returns any pending `Ctrl+A` host monitor escape command (`MONITOR_*`).
@@ -154,13 +246,17 @@ impl Uart8250 {
         if self.pending.is_some()
             || self.host_exit_requested()
             || self.monitor_req.load(Ordering::Relaxed) != MONITOR_NONE
+            || self.ui_tap.as_ref().is_some_and(|t| t.has_rx())
         {
             return;
         }
         if let Some(wake) = self.rx_wake.clone() {
             let seq_before = wake.0.lock().map(|g| *g).unwrap_or(0);
             self.poll_rx();
-            if self.pending.is_some() || self.host_exit_requested() {
+            if self.pending.is_some()
+                || self.host_exit_requested()
+                || self.ui_tap.as_ref().is_some_and(|t| t.has_rx())
+            {
                 return;
             }
             if let Ok(guard) = wake.0.lock() {
@@ -234,12 +330,17 @@ impl Uart8250 {
         (self.lcr & 0x80) == 0 && matches!(offset, 0x00 | 0x02 | 0x05)
     }
 
-    /// Tries to receive one byte from the live host RX channel.
+    /// Tries to receive one byte from the live host RX channel or attached UI tap.
     #[inline]
     pub fn try_recv_live(&mut self) -> Option<u8> {
         if self.pending.is_none() {
             if let Some(rx) = &self.rx {
                 if let Ok(byte) = rx.try_recv() {
+                    return Some(byte);
+                }
+            }
+            if let Some(tap) = &self.ui_tap {
+                if let Some(byte) = tap.pop_rx() {
                     return Some(byte);
                 }
             }
@@ -318,6 +419,9 @@ impl Uart8250 {
                 if dlab {
                     self.dll = val;
                 } else {
+                    if let Some(tap) = &self.ui_tap {
+                        tap.push_tx(val);
+                    }
                     if let Some(sink) = &self.tx_sink {
                         if let Ok(mut buf) = sink.lock() {
                             buf.push(val);

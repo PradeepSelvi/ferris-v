@@ -106,6 +106,15 @@ impl Pmp {
         self.configured || self.strict_unconfigured
     }
 
+    /// Returns decoded `(cfg, lo, hi)` tuples for all 16 PMP entries (for debugger/UI inspection).
+    pub fn decoded_entries(&self) -> [(u8, u64, u64); NUM_PMP] {
+        let mut out = [(0u8, 0u64, 0u64); NUM_PMP];
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = (self.cfg[i], self.ranges[i].0, self.ranges[i].1);
+        }
+        out
+    }
+
     /// Checks whether a physical access `[pa, pa + size)` is permitted in `priv_mode`.
     #[inline(always)]
     pub fn check(&self, pa: u32, size: u32, access: AccessType, priv_mode: u8) -> bool {
