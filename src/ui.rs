@@ -355,13 +355,18 @@ pub fn serve_machine_ui_listener(
             } else {
                 let mut hit_bp = None;
                 let mut hit_wp = None;
-                for _ in 0..256 {
+                session
+                    .tt
+                    .sync_mode_for_forward(&machine.harts, &mut machine.bus);
+                for step_i in 0..2048usize {
                     if machine.should_stop() {
                         break;
                     }
-                    session
-                        .tt
-                        .sync_mode_for_forward(&machine.harts, &mut machine.bus);
+                    if step_i != 0 && (step_i & 0x3F) == 0 {
+                        session
+                            .tt
+                            .sync_mode_for_forward(&machine.harts, &mut machine.bus);
+                    }
                     for h in 0..machine.harts.len() {
                         if !machine.harts[h].halted {
                             machine.harts[h].hit_watchpoint = None;
@@ -376,13 +381,18 @@ pub fn serve_machine_ui_listener(
                         }
                     }
                     machine.bus.clint.tick(1);
-                    session
-                        .tt
-                        .maybe_checkpoint(&machine.harts, &mut machine.bus);
+                    if (step_i & 0x7F) == 0x7F {
+                        session
+                            .tt
+                            .maybe_checkpoint(&machine.harts, &mut machine.bus);
+                    }
                     if hit_bp.is_some() || hit_wp.is_some() {
                         break;
                     }
                 }
+                session
+                    .tt
+                    .maybe_checkpoint(&machine.harts, &mut machine.bus);
                 session.bump_ver();
                 if let Some((h, k, wa, pc)) = hit_wp {
                     session.running = false;

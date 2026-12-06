@@ -98,7 +98,7 @@ ferris-v Image --stats
 Launch the zero-dependency Live Visual Web Dashboard (`--ui`) alongside OpenSBI / Linux or ELF firmware:
 
 ```sh
-# Open http://127.0.0.1:8080 in your browser (add --ui-paused to start paused at entry PC)
+# Open http://127.0.0.1:8080 in your browser (add --ui-paused to pause at PC, --ui-quiet to mute host stdout)
 ferris-v fw_jump.bin --machine virt --ext-c --kernel Image-sv32 --ui 127.0.0.1:8080 --stats
 ```
 
@@ -294,6 +294,7 @@ flowchart LR
 | `--gdb <host:port>` | Listen for a GDB RSP client before starting execution |
 | `--ui <host:port>` | Launch Live Visual Inspector Web UI over HTTP/1.1 (e.g., `127.0.0.1:8080`) |
 | `--ui-paused` | Start Web Inspector UI paused at entry PC before executing |
+| `--ui-quiet` | Suppress mirrored host stdout while keeping full UART0 output in the Web UI |
 | `--time-travel` | Enable CoW reverse debugging (`bs` / `bc`) for `--gdb` sessions |
 | `--record <path>` / `--replay <path>` | Record or deterministically replay non-deterministic host I/O events (`FVREC01`) |
 | `--no-raw` | Keep host terminal in cooked mode instead of raw TTY mode |
@@ -306,7 +307,7 @@ flowchart LR
 
 | Check | Scope | Result |
 | :--- | :--- | :--- |
-| **`cargo test`** (Windows & WSL `rustc 1.75.0`) | Integration suite (`tests/isa_tests.rs`) + library doc-test (`src/lib.rs`) | **37 / 37** passed + **1 / 1** doc-test passed |
+| **`cargo test`** (Windows & WSL `rustc 1.75.0`) | Integration suite (`tests/isa_tests.rs`) + library doc-test (`src/lib.rs`) | **40 / 40** passed + **1 / 1** doc-test passed |
 | **`cargo clippy --all-targets -- -D warnings`** | Strict linting on Windows (`rustc 1.99.1`) & Linux (`rustc 1.75.0`) | **0 warnings** |
 | **`cargo fmt --all -- --check`** | Workspace formatting check | **Passed** |
 | **Official `riscv-tests` ISA Suite** | `rv32{ui,um,ua,uc,uf,ud,mi,si}-(p\|v)-*` (`--tohost --ext-c --ext-d`) | **180 / 180** ELFs passed |

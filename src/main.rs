@@ -59,6 +59,7 @@ struct Config {
     gdb_addr: Option<String>,
     ui_addr: Option<String>,
     ui_paused: bool,
+    ui_quiet: bool,
     ext_custom: bool,
     coverage_path: Option<String>,
     time_travel: bool,
@@ -104,6 +105,7 @@ fn print_usage(bin: &str) {
          \x20 --gdb <host:port>     Wait for GDB RSP client before running\n\
          \x20 --ui <host:port>      Launch Live Visual Inspector Web UI (e.g., 127.0.0.1:8080)\n\
          \x20 --ui-paused           Start Web Inspector UI paused at entry PC before executing\n\
+         \x20 --ui-quiet            Keep host terminal quiet while mirroring UART0 to Web UI\n\
          \x20 --time-travel         Enable CoW reverse debugging (bs/bc) for GDB sessions\n\
          \x20 --record <path>       Record non-deterministic host events to replay log on exit\n\
          \x20 --replay <path>       Replay execution deterministically from a recorded event log\n\
@@ -177,6 +179,7 @@ fn parse_args() -> Result<Config, i32> {
     let mut gdb_addr: Option<String> = None;
     let mut ui_addr: Option<String> = None;
     let mut ui_paused = false;
+    let mut ui_quiet = false;
     let mut ext_custom = false;
     let mut coverage_path: Option<String> = None;
     let mut time_travel = false;
@@ -435,6 +438,9 @@ fn parse_args() -> Result<Config, i32> {
             "--ui-paused" => {
                 ui_paused = true;
             }
+            "--ui-quiet" => {
+                ui_quiet = true;
+            }
             "--time-travel" => {
                 time_travel = true;
             }
@@ -512,6 +518,7 @@ fn parse_args() -> Result<Config, i32> {
         gdb_addr,
         ui_addr,
         ui_paused,
+        ui_quiet,
         ext_custom,
         coverage_path,
         time_travel,
@@ -529,6 +536,7 @@ fn load_machine(
     disk_bytes: Option<&[u8]>,
 ) -> Result<Machine, String> {
     let mut bus = Bus::with_ram_size(cfg.ram_size, Uart8250::new());
+    bus.uart.ui_quiet = cfg.ui_quiet;
     bus.machine = cfg.machine;
     bus.strict_align = cfg.strict_align;
 

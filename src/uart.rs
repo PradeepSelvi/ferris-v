@@ -98,6 +98,8 @@ pub struct Uart8250 {
     monitor_req: Arc<AtomicU8>,
     rx_wake: Option<Arc<(Mutex<u64>, Condvar)>>,
     ui_tap: Option<Arc<UiUartTap>>,
+    pub ui_quiet: bool,
+    stdout_buf: Vec<u8>,
     ier: u8,
     thre_ipending: bool,
     lcr: u8,
@@ -211,6 +213,8 @@ impl Uart8250 {
             monitor_req,
             rx_wake,
             ui_tap: None,
+            ui_quiet: false,
+            stdout_buf: Vec::with_capacity(64),
             ier: 0,
             thre_ipending: false,
             lcr: 0,
@@ -240,8 +244,20 @@ impl Uart8250 {
         self.monitor_req.swap(MONITOR_NONE, Ordering::Relaxed)
     }
 
+    /// Flushes any buffered host `stdout` characters immediately.
+    #[inline]
+    pub fn flush_stdout(&mut self) {
+        if !self.stdout_buf.is_empty() {
+            let mut out = io::stdout();
+            let _ = out.write_all(&self.stdout_buf);
+            let _ = out.flush();
+            self.stdout_buf.clear();
+        }
+    }
+
     /// Waits up to `timeout` for incoming UART stdin bytes without missing concurrent notifications.
     pub fn wait_rx_timeout(&mut self, timeout: Duration) {
+        self.flush_stdout();
         self.poll_rx();
         if self.pending.is_some()
             || self.host_exit_requested()
@@ -426,10 +442,15 @@ impl Uart8250 {
                         if let Ok(mut buf) = sink.lock() {
                             buf.push(val);
                         }
-                    } else {
-                        let mut out = io::stdout();
-                        let _ = out.write_all(&[val]);
-                        let _ = out.flush();
+                    } else if !self.ui_quiet {
+                        self.stdout_buf.push(val);
+                        if val == b'\n'
+                            || val < 0x20
+                            || matches!(val, b':' | b'#' | b'$' | b'>')
+                            || self.stdout_buf.len() >= 64
+                        {
+                            self.flush_stdout();
+                        }
                     }
                     // Byte transmitted immediately; raise THRE interrupt if THRI is enabled.
                     self.thre_ipending = (self.ier & 0x02) != 0;
@@ -455,5 +476,11 @@ impl Uart8250 {
             0x07 => self.scr = val,
             _ => {}
         }
+    }
+}
+
+impl Drop for Uart8250 {
+    fn drop(&mut self) {
+        self.flush_stdout();
     }
 }
