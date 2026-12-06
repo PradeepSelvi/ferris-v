@@ -65,6 +65,7 @@ pub struct Mmu {
     fast_fetch: FastTlbEntry,
     fast_load: FastTlbEntry,
     fast_store: FastTlbEntry,
+    pub last_ad_write_pa: u32,
 }
 
 impl Default for Mmu {
@@ -90,6 +91,7 @@ impl Mmu {
             fast_fetch: FastTlbEntry::empty(),
             fast_load: FastTlbEntry::empty(),
             fast_store: FastTlbEntry::empty(),
+            last_ad_write_pa: 0,
         }
     }
 
@@ -333,6 +335,7 @@ impl Mmu {
             if !write_ram_u32(ram, pte_pa, pte) {
                 return Err(access_fault());
             }
+            self.last_ad_write_pa = pte_pa;
         }
 
         // Physical address bits [33:32] must be zero in a 32-bit physical address space.

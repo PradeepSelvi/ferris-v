@@ -131,6 +131,74 @@ impl VirtioNet {
         self.poll_rx(ram)
     }
 
+    /// Polls inbound frames with optional deterministic replay/record hooks.
+    pub fn poll_with_tape(&mut self, ram: &mut [u8], tape: &mut crate::replay::ReplayTape) -> bool {
+        if !self.mmio.attached {
+            return false;
+        }
+        let seq = tape.begin_net_poll();
+        match tape.mode {
+            crate::replay::ReplayMode::Off => self.poll(ram),
+            crate::replay::ReplayMode::Record => {
+                self.backend.poll();
+                let mut any = false;
+                while !self.backend.rx_queue.is_empty() && self.mmio.queues[0].has_avail(ram) {
+                    let Some(frame) = self.backend.next_rx() else {
+                        break;
+                    };
+                    if self.deliver_rx_frame(ram, &frame) {
+                        tape.record_net_rx(seq, &frame);
+                        any = true;
+                    } else {
+                        self.backend.rx_queue.push_front(frame);
+                        break;
+                    }
+                }
+                any
+            }
+            crate::replay::ReplayMode::Replay => {
+                let mut any = false;
+                while self.mmio.queues[0].has_avail(ram) {
+                    let Some(frame) = tape.next_replay_net_rx(seq) else {
+                        break;
+                    };
+                    if self.deliver_rx_frame(ram, &frame) {
+                        any = true;
+                    } else {
+                        break;
+                    }
+                }
+                any
+            }
+        }
+    }
+
+    fn deliver_rx_frame(&mut self, ram: &mut [u8], frame: &[u8]) -> bool {
+        let hdr = [0u8; VIRTIO_NET_HDR_LEN];
+        let needed = hdr.len() + frame.len();
+        self.mmio.process_one(0, ram, |ram, segs| {
+            let cap: usize = segs.iter().filter(|s| s.2).map(|s| s.1).sum();
+            if cap < needed {
+                return Some(0);
+            }
+            let mut payload = Vec::with_capacity(needed);
+            payload.extend_from_slice(&hdr);
+            payload.extend_from_slice(frame);
+            let mut off = 0usize;
+            for &(pa, len, is_write) in segs {
+                if !is_write || off >= payload.len() {
+                    continue;
+                }
+                let take = len.min(payload.len() - off);
+                if !write_slice(ram, pa, &payload[off..off + take]) {
+                    return Some(off as u32);
+                }
+                off += take;
+            }
+            Some(off as u32)
+        })
+    }
+
     /// Drains queued backend RX frames into available guest RX descriptor chains.
     pub fn poll_rx(&mut self, ram: &mut [u8]) -> bool {
         let mut any = false;
@@ -138,30 +206,7 @@ impl VirtioNet {
             let Some(frame) = self.backend.next_rx() else {
                 break;
             };
-            let hdr = [0u8; VIRTIO_NET_HDR_LEN];
-            let needed = hdr.len() + frame.len();
-            let wrote = self.mmio.process_one(0, ram, |ram, segs| {
-                let cap: usize = segs.iter().filter(|s| s.2).map(|s| s.1).sum();
-                if cap < needed {
-                    return Some(0);
-                }
-                let mut payload = Vec::with_capacity(needed);
-                payload.extend_from_slice(&hdr);
-                payload.extend_from_slice(&frame);
-                let mut off = 0usize;
-                for &(pa, len, is_write) in segs {
-                    if !is_write || off >= payload.len() {
-                        continue;
-                    }
-                    let take = len.min(payload.len() - off);
-                    if !write_slice(ram, pa, &payload[off..off + take]) {
-                        return Some(off as u32);
-                    }
-                    off += take;
-                }
-                Some(off as u32)
-            });
-            if wrote {
+            if self.deliver_rx_frame(ram, &frame) {
                 any = true;
             } else {
                 // Requeue if queue was temporarily full/unwritable

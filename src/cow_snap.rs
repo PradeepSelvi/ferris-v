@@ -1,0 +1,424 @@
+//! Microsecond Copy-on-Write / dirty-page in-memory VM snapshots (`CowSnapshot` & `CowTimeline`).
+//!
+//! Avoids copying full guest RAM on reset or reverse-debugging rollback by tracking 4 KiB
+//! modified pages in `Bus::dirty_bitmap` and restoring only dirty pages.
+
+use std::collections::VecDeque;
+
+use crate::bus::{Bus, MachineKind, RAM_BASE};
+use crate::clint::{Clint, MAX_HARTS};
+use crate::cpu::{Cpu, Hart, Machine};
+use crate::csr::CsrFile;
+use crate::plic::Plic;
+use crate::rtc::GoldfishRtc;
+use crate::virtq::{VirtioMmio, VirtioMmioMulti};
+
+pub const PAGE_SIZE: usize = 4096;
+
+/// Captured architectural state of a single hart.
+#[derive(Clone)]
+pub struct HartSnap {
+    pub regs: [u32; 32],
+    pub fprs: [u64; 32],
+    pub pc: u32,
+    pub priv_mode: u8,
+    pub instret: u64,
+    pub csr: CsrFile,
+    pub reservation: Option<u32>,
+    pub wfi: bool,
+    pub halted: bool,
+    pub enable_c: bool,
+    pub enable_f: bool,
+    pub enable_d: bool,
+    pub enable_b: bool,
+    pub enable_zicond: bool,
+    pub poll_tick: u8,
+}
+
+impl HartSnap {
+    /// Captures all architectural state from `hart`.
+    pub fn capture(hart: &Hart) -> Self {
+        Self {
+            regs: hart.regs,
+            fprs: hart.fprs,
+            pc: hart.pc,
+            priv_mode: hart.priv_mode,
+            instret: hart.instret,
+            csr: hart.csr.clone(),
+            reservation: hart.reservation,
+            wfi: hart.wfi,
+            halted: hart.halted,
+            enable_c: hart.enable_c,
+            enable_f: hart.enable_f,
+            enable_d: hart.enable_d,
+            enable_b: hart.enable_b,
+            enable_zicond: hart.enable_zicond,
+            poll_tick: hart.poll_tick_raw(),
+        }
+    }
+
+    /// Restores captured architectural state back into `hart` and flushes its TLB.
+    pub fn restore(&self, hart: &mut Hart) {
+        hart.regs = self.regs;
+        hart.fprs = self.fprs;
+        hart.pc = self.pc;
+        hart.priv_mode = self.priv_mode;
+        hart.instret = self.instret;
+        hart.csr = self.csr.clone();
+        hart.reservation = self.reservation;
+        hart.wfi = self.wfi;
+        hart.halted = self.halted;
+        hart.set_enable_c(self.enable_c);
+        hart.set_enable_f(self.enable_f);
+        hart.set_enable_d(self.enable_d);
+        hart.set_enable_b(self.enable_b);
+        hart.set_enable_zicond(self.enable_zicond);
+        hart.set_poll_tick_raw(self.poll_tick);
+        hart.mmu.flush_all();
+        hart.mmu.last_ad_write_pa = 0;
+    }
+}
+
+/// Captured state of bus-attached peripherals and reservations.
+#[derive(Clone)]
+pub struct DeviceSnap {
+    pub clint: Clint,
+    pub plic: Plic,
+    pub rtc: GoldfishRtc,
+    pub uart_raw: (u8, bool, u8, u8, u8, u8, u8, Option<u8>),
+    pub virtio_blk: VirtioMmio,
+    pub virtio_rng: VirtioMmio,
+    pub virtio_9p: VirtioMmio,
+    pub virtio_net: VirtioMmioMulti<2>,
+    pub smp_reservations: [Option<u32>; MAX_HARTS],
+    pub tohost_value: Option<u32>,
+    pub machine: MachineKind,
+    pub strict_align: bool,
+}
+
+impl DeviceSnap {
+    /// Captures device MMIO state from `bus`.
+    pub fn capture(bus: &Bus) -> Self {
+        let mut virtio_blk = bus.virtio.mmio.clone();
+        let mut virtio_rng = bus.virtio_rng.mmio.clone();
+        let mut virtio_9p = bus.virtio_9p.mmio.clone();
+        let mut virtio_net = bus.virtio_net.mmio.clone();
+        virtio_blk.dirty_dma.clear();
+        virtio_rng.dirty_dma.clear();
+        virtio_9p.dirty_dma.clear();
+        virtio_net.dirty_dma.clear();
+        Self {
+            clint: bus.clint.clone(),
+            plic: bus.plic.clone(),
+            rtc: bus.rtc.clone(),
+            uart_raw: bus.uart.snapshot_raw(),
+            virtio_blk,
+            virtio_rng,
+            virtio_9p,
+            virtio_net,
+            smp_reservations: bus.smp_reservations,
+            tohost_value: bus.tohost_value,
+            machine: bus.machine,
+            strict_align: bus.strict_align,
+        }
+    }
+
+    /// Restores device MMIO state back into `bus`, preserving dirty tracking mode.
+    pub fn restore(&self, bus: &mut Bus) {
+        bus.clint = self.clint.clone();
+        bus.plic = self.plic.clone();
+        bus.rtc = self.rtc.clone();
+        let (ier, thre, lcr, mcr, scr, dll, dlm, rx) = self.uart_raw;
+        bus.uart.restore_raw(ier, thre, lcr, mcr, scr, dll, dlm, rx);
+
+        let track = bus.dirty_tracking;
+        bus.virtio.mmio = self.virtio_blk.clone();
+        bus.virtio.mmio.record_dirty = track;
+        bus.virtio.mmio.dirty_dma.clear();
+
+        bus.virtio_rng.mmio = self.virtio_rng.clone();
+        bus.virtio_rng.mmio.record_dirty = track;
+        bus.virtio_rng.mmio.dirty_dma.clear();
+
+        bus.virtio_9p.mmio = self.virtio_9p.clone();
+        bus.virtio_9p.mmio.record_dirty = track;
+        bus.virtio_9p.mmio.dirty_dma.clear();
+
+        bus.virtio_net.mmio = self.virtio_net.clone();
+        bus.virtio_net.mmio.record_dirty = track;
+        bus.virtio_net.mmio.dirty_dma.clear();
+
+        bus.smp_reservations = self.smp_reservations;
+        bus.syscon_action = None;
+        bus.tohost_value = self.tohost_value;
+        bus.machine = self.machine;
+        bus.strict_align = self.strict_align;
+    }
+}
+
+/// High-frequency Copy-on-Write baseline snapshot for microsecond VM resets.
+///
+/// Captures full RAM once and enables 4 KiB dirty-page tracking on `Bus`.
+/// Subsequent calls to `restore*` only overwrite pages dirtied since capture or previous reset.
+pub struct CowSnapshot {
+    base_ram: Vec<u8>,
+    harts: Vec<HartSnap>,
+    devices: DeviceSnap,
+}
+
+impl CowSnapshot {
+    /// Captures a baseline snapshot from a single-hart `Cpu` and enables dirty-page tracking.
+    pub fn capture(cpu: &mut Cpu) -> Self {
+        Self::capture_harts(std::slice::from_ref(&cpu.hart), &mut cpu.bus)
+    }
+
+    /// Captures a baseline snapshot from an SMP `Machine` and enables dirty-page tracking.
+    pub fn capture_machine(machine: &mut Machine) -> Self {
+        Self::capture_harts(&machine.harts, &mut machine.bus)
+    }
+
+    /// Captures a baseline snapshot from `harts` + `bus` and enables dirty-page tracking.
+    pub fn capture_harts(harts: &[Hart], bus: &mut Bus) -> Self {
+        bus.enable_dirty_tracking();
+        Self {
+            base_ram: bus.ram.clone(),
+            harts: harts.iter().map(HartSnap::capture).collect(),
+            devices: DeviceSnap::capture(bus),
+        }
+    }
+
+    /// Returns the number of 4 KiB pages currently marked dirty on `bus`.
+    pub fn dirty_page_count(bus: &Bus) -> usize {
+        bus.dirty_bitmap
+            .iter()
+            .map(|w| w.count_ones() as usize)
+            .sum()
+    }
+
+    /// Restores `cpu` back to this baseline snapshot in O(dirty pages) time.
+    /// Returns the number of 4 KiB RAM pages restored.
+    pub fn restore(&self, cpu: &mut Cpu) -> usize {
+        self.restore_harts(std::slice::from_mut(&mut cpu.hart), &mut cpu.bus)
+    }
+
+    /// Restores `machine` back to this baseline snapshot in O(dirty pages) time.
+    /// Returns the number of 4 KiB RAM pages restored.
+    pub fn restore_machine(&self, machine: &mut Machine) -> usize {
+        self.restore_harts(&mut machine.harts, &mut machine.bus)
+    }
+
+    /// Restores `harts` and `bus` back to this baseline snapshot in O(dirty pages) time.
+    /// Returns the number of 4 KiB RAM pages restored.
+    pub fn restore_harts(&self, harts: &mut [Hart], bus: &mut Bus) -> usize {
+        for (snap, hart) in self.harts.iter().zip(harts.iter_mut()) {
+            snap.restore(hart);
+        }
+        self.devices.restore(bus);
+
+        let ram_len = bus.ram.len().min(self.base_ram.len());
+        let mut restored_pages = 0usize;
+        for (word_idx, word) in bus.dirty_bitmap.iter_mut().enumerate() {
+            let mut w = *word;
+            if w == 0 {
+                continue;
+            }
+            *word = 0;
+            while w != 0 {
+                let bit = w.trailing_zeros() as usize;
+                w &= w - 1;
+                let page_idx = (word_idx << 6) | bit;
+                let start = page_idx << 12;
+                if start < ram_len {
+                    let end = (start + PAGE_SIZE).min(ram_len);
+                    bus.ram[start..end].copy_from_slice(&self.base_ram[start..end]);
+                    restored_pages += 1;
+                }
+            }
+        }
+        if restored_pages > 0 {
+            bus.invalidate_icache_all();
+        }
+        bus.enable_dirty_tracking();
+        restored_pages
+    }
+
+    /// Marks the entire `[addr, addr + len)` range as dirty if manually copied into RAM outside `Bus`.
+    pub fn mark_external_dirty(bus: &mut Bus, addr: u32, len: usize) {
+        if addr >= RAM_BASE {
+            bus.mark_dirty_pa(addr, len);
+        }
+    }
+}
+
+/// Incremental CoW checkpoint storing only the pre-modification 4 KiB pages for fast undo.
+#[derive(Clone)]
+pub struct CowDeltaCheckpoint {
+    pub instret: u64,
+    pub harts: Vec<HartSnap>,
+    pub devices: DeviceSnap,
+    /// Pages dirtied during the interval ending at this checkpoint, holding the
+    /// *previous* page bytes before those writes occurred so rollback can undo them in O(pages).
+    pub undo_pages: Vec<(usize, Box<[u8; PAGE_SIZE]>)>,
+}
+
+/// Rolling in-memory delta timeline backed by one `shadow_ram` mirror + incremental undo deltas.
+///
+/// Capturing a checkpoint copies ONLY pages dirtied since the previous checkpoint, and rewinding
+/// to any checkpoint in the ring applies the reverse undo deltas in microseconds.
+pub struct CowTimeline {
+    shadow_ram: Vec<u8>,
+    checkpoints: VecDeque<CowDeltaCheckpoint>,
+    max_checkpoints: usize,
+}
+
+impl CowTimeline {
+    /// Initializes a timeline from the starting VM state (`checkpoints[0]`), enabling dirty tracking.
+    pub fn new(harts: &[Hart], bus: &mut Bus, max_checkpoints: usize) -> Self {
+        let mut checkpoints = VecDeque::new();
+        checkpoints.push_back(CowDeltaCheckpoint {
+            instret: harts.first().map_or(0, |h| h.instret),
+            harts: harts.iter().map(HartSnap::capture).collect(),
+            devices: DeviceSnap::capture(bus),
+            undo_pages: Vec::new(),
+        });
+        let shadow_ram = bus.ram.clone();
+        bus.enable_dirty_tracking();
+        Self {
+            shadow_ram,
+            checkpoints,
+            max_checkpoints: max_checkpoints.max(2),
+        }
+    }
+
+    /// Returns the number of checkpoints currently retained.
+    pub fn len(&self) -> usize {
+        self.checkpoints.len()
+    }
+
+    /// Returns `true` if no checkpoints exist.
+    pub fn is_empty(&self) -> bool {
+        self.checkpoints.is_empty()
+    }
+
+    /// Returns the instret of the earliest retained checkpoint.
+    pub fn oldest_instret(&self) -> Option<u64> {
+        self.checkpoints.front().map(|c| c.instret)
+    }
+
+    /// Returns the latest checkpoint without modifying state.
+    pub fn latest(&self) -> Option<&CowDeltaCheckpoint> {
+        self.checkpoints.back()
+    }
+
+    /// Returns all retained checkpoint instrets in chronological order.
+    pub fn instrets(&self) -> Vec<u64> {
+        self.checkpoints.iter().map(|c| c.instret).collect()
+    }
+
+    /// Captures a new incremental checkpoint at the current VM state.
+    /// Returns the number of dirty 4 KiB pages recorded in this delta.
+    pub fn capture(&mut self, harts: &[Hart], bus: &mut Bus) -> usize {
+        if self.shadow_ram.len() != bus.ram.len() {
+            self.shadow_ram.resize(bus.ram.len(), 0);
+        }
+        let ram_len = bus.ram.len();
+        let mut undo_pages = Vec::new();
+        for (word_idx, word) in bus.dirty_bitmap.iter_mut().enumerate() {
+            let mut w = *word;
+            if w == 0 {
+                continue;
+            }
+            *word = 0;
+            while w != 0 {
+                let bit = w.trailing_zeros() as usize;
+                w &= w - 1;
+                let page_idx = (word_idx << 6) | bit;
+                let start = page_idx << 12;
+                if start >= ram_len {
+                    continue;
+                }
+                let end = (start + PAGE_SIZE).min(ram_len);
+                let mut prev = Box::new([0u8; PAGE_SIZE]);
+                prev[..(end - start)].copy_from_slice(&self.shadow_ram[start..end]);
+                self.shadow_ram[start..end].copy_from_slice(&bus.ram[start..end]);
+                undo_pages.push((page_idx, prev));
+            }
+        }
+        let recorded = undo_pages.len();
+        let instret = harts.first().map_or(0, |h| h.instret);
+        self.checkpoints.push_back(CowDeltaCheckpoint {
+            instret,
+            harts: harts.iter().map(HartSnap::capture).collect(),
+            devices: DeviceSnap::capture(bus),
+            undo_pages,
+        });
+        while self.checkpoints.len() > self.max_checkpoints {
+            self.checkpoints.pop_front();
+        }
+        recorded
+    }
+
+    /// Rewinds `harts` and `bus` to the latest checkpoint at or before `target_instret`.
+    /// Drops any checkpoints strictly after the restored checkpoint so forward re-execution
+    /// stays consistent. Returns `Some(restored_instret)` or `None` if no checkpoint `<= target_instret`.
+    pub fn rewind_to_at_or_before(
+        &mut self,
+        target_instret: u64,
+        harts: &mut [Hart],
+        bus: &mut Bus,
+    ) -> Option<u64> {
+        let keep_idx = self
+            .checkpoints
+            .iter()
+            .rposition(|c| c.instret <= target_instret)?;
+
+        // 1. Discard any RAM modifications made after `self.checkpoints.back()` (which `shadow_ram` mirrors).
+        let ram_len = bus.ram.len().min(self.shadow_ram.len());
+        let mut dirty_any = false;
+        for (word_idx, word) in bus.dirty_bitmap.iter_mut().enumerate() {
+            let mut w = *word;
+            if w == 0 {
+                continue;
+            }
+            *word = 0;
+            while w != 0 {
+                let bit = w.trailing_zeros() as usize;
+                w &= w - 1;
+                let page_idx = (word_idx << 6) | bit;
+                let start = page_idx << 12;
+                if start < ram_len {
+                    let end = (start + PAGE_SIZE).min(ram_len);
+                    bus.ram[start..end].copy_from_slice(&self.shadow_ram[start..end]);
+                    dirty_any = true;
+                }
+            }
+        }
+
+        // 2. Pop and undo checkpoints strictly newer than `keep_idx` from back -> front.
+        while self.checkpoints.len() - 1 > keep_idx {
+            if let Some(newer) = self.checkpoints.pop_back() {
+                for (page_idx, old_page) in newer.undo_pages {
+                    let start = page_idx << 12;
+                    if start < ram_len {
+                        let end = (start + PAGE_SIZE).min(ram_len);
+                        let slice = &old_page[..(end - start)];
+                        self.shadow_ram[start..end].copy_from_slice(slice);
+                        bus.ram[start..end].copy_from_slice(slice);
+                        dirty_any = true;
+                    }
+                }
+            }
+        }
+
+        let ckpt = &self.checkpoints[keep_idx];
+        for (snap, hart) in ckpt.harts.iter().zip(harts.iter_mut()) {
+            snap.restore(hart);
+        }
+        ckpt.devices.restore(bus);
+        if dirty_any {
+            bus.invalidate_icache_all();
+        }
+        bus.enable_dirty_tracking();
+        Some(ckpt.instret)
+    }
+}

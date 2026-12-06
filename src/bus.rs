@@ -1,8 +1,10 @@
 //! Physical memory bus routing RAM, PLIC, 8250 UART, VirtIO-blk, CLINT, SYSCON/SiFive-test, and `tohost`.
 
+use crate::block::{DecodedBlock, BLOCK_CACHE_SIZE};
 use crate::clint::{Clint, MAX_HARTS};
 use crate::cpu::DecodedOp;
 use crate::plic::Plic;
+use crate::replay::ReplayTape;
 use crate::rtc::GoldfishRtc;
 use crate::trap::Trap;
 use crate::uart::Uart8250;
@@ -99,6 +101,12 @@ pub struct Bus {
     pub smp_res_mask: u8,
     pub icache_tags: Vec<u32>,
     pub decode_cache: Vec<CachedInst>,
+    pub block_cache: Vec<DecodedBlock>,
+    pub block_page_gen: Vec<u32>,
+    pub block_global_gen: u32,
+    pub dirty_tracking: bool,
+    pub dirty_bitmap: Vec<u64>,
+    pub recorder: ReplayTape,
 }
 
 impl Default for Bus {
@@ -143,6 +151,72 @@ impl Bus {
                 };
                 ICACHE_SIZE
             ],
+            block_cache: vec![DecodedBlock::empty(); BLOCK_CACHE_SIZE],
+            block_page_gen: vec![0u32; ram_size.div_ceil(4096)],
+            block_global_gen: 1,
+            dirty_tracking: false,
+            dirty_bitmap: vec![0u64; ram_size.div_ceil(4096).div_ceil(64)],
+            recorder: ReplayTape::off(),
+        }
+    }
+
+    /// Enables page-granular dirty-page tracking for microsecond CoW snapshots and time-travel.
+    pub fn enable_dirty_tracking(&mut self) {
+        let needed = self.ram.len().div_ceil(4096).div_ceil(64);
+        if self.dirty_bitmap.len() != needed {
+            self.dirty_bitmap.resize(needed, 0);
+        } else {
+            self.dirty_bitmap.fill(0);
+        }
+        self.dirty_tracking = true;
+        self.virtio.mmio.record_dirty = true;
+        self.virtio_rng.mmio.record_dirty = true;
+        self.virtio_9p.mmio.record_dirty = true;
+        self.virtio_net.mmio.record_dirty = true;
+    }
+
+    #[inline(always)]
+    pub fn mark_dirty_off(&mut self, off: usize, size: usize) {
+        if !self.dirty_tracking || size == 0 {
+            return;
+        }
+        let first = off >> 12;
+        let last = (off + size - 1) >> 12;
+        if let Some(slot) = self.dirty_bitmap.get_mut(first >> 6) {
+            *slot |= 1u64 << (first & 63);
+        }
+        if last != first {
+            for p in (first + 1)..=last {
+                if let Some(slot) = self.dirty_bitmap.get_mut(p >> 6) {
+                    *slot |= 1u64 << (p & 63);
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn mark_dirty_pa(&mut self, pa: u32, size: usize) {
+        if !self.dirty_tracking || size == 0 {
+            return;
+        }
+        if let Some(off) = pa.checked_sub(RAM_BASE).map(|v| v as usize) {
+            if off < self.ram.len() {
+                let bounded = size.min(self.ram.len() - off);
+                self.mark_dirty_off(off, bounded);
+            }
+        }
+    }
+
+    fn drain_virtio_dirty(&mut self) {
+        if !self.dirty_tracking {
+            return;
+        }
+        let d0 = std::mem::take(&mut self.virtio.mmio.dirty_dma);
+        let d1 = std::mem::take(&mut self.virtio_rng.mmio.dirty_dma);
+        let d2 = std::mem::take(&mut self.virtio_9p.mmio.dirty_dma);
+        let d3 = std::mem::take(&mut self.virtio_net.mmio.dirty_dma);
+        for (pa, len) in d0.into_iter().chain(d1).chain(d2).chain(d3) {
+            self.mark_dirty_pa(pa, len);
         }
     }
 
@@ -180,16 +254,65 @@ impl Bus {
         }
     }
 
+    #[inline(always)]
+    fn poll_uart_rx(&mut self) {
+        if !self.uart.has_rx_buffered() {
+            let uart = &mut self.uart;
+            if let Some(b) = self.recorder.on_uart_poll(|| uart.try_recv_live()) {
+                self.uart.push_rx_byte(b);
+            }
+        }
+    }
+
+    #[inline]
+    fn uart_read8_recorded(&mut self, offset: u32) -> u8 {
+        if self.uart.needs_rx_poll(offset) {
+            self.poll_uart_rx();
+        }
+        self.uart.read8_no_poll(offset)
+    }
+
+    #[inline]
+    fn rtc_host_ns_if_needed(&mut self, offset: u32) -> u64 {
+        if self.rtc.offset_needs_host_ns(offset) {
+            self.recorder.on_rtc_host_ns(GoldfishRtc::host_ns)
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn write_virtio_rng(&mut self, size: u8, offset: u32, val: u32) -> bool {
+        let rec = &mut self.recorder;
+        let rng = &mut self.virtio_rng;
+        let ram = &mut self.ram;
+        let fill = |dst: &mut [u8], prng: &mut u64, det: bool| {
+            let bytes = rec.on_virtio_rng(dst.len(), |buf| {
+                crate::virtio_rng::fill_entropy(buf, prng, det);
+            });
+            dst.copy_from_slice(&bytes);
+        };
+        match size {
+            1 => rng.write8_with(offset, val as u8, ram, fill),
+            2 => rng.write16_with(offset, val as u16, ram, fill),
+            _ => rng.write32_with(offset, val, ram, fill),
+        }
+    }
+
     /// Synchronizes external device interrupt lines into the PLIC.
     #[inline]
     pub fn sync_irqs(&mut self, poll_uart: bool) {
         if poll_uart {
-            self.uart.poll_rx();
-            if self.virtio_net.poll(&mut self.ram) {
+            self.poll_uart_rx();
+            if self
+                .virtio_net
+                .poll_with_tape(&mut self.ram, &mut self.recorder)
+            {
                 self.invalidate_icache_all();
                 self.dma_touched = true;
                 self.smp_reservations = [None; MAX_HARTS];
                 self.smp_res_mask = 0;
+                self.drain_virtio_dirty();
             }
         }
         self.plic.set_source(1, self.virtio.irq_pending());
@@ -197,17 +320,31 @@ impl Bus {
         self.plic.set_source(3, self.virtio_9p.irq_pending());
         self.plic.set_source(4, self.virtio_net.irq_pending());
         self.plic.set_source(10, self.uart.irq_pending());
-        self.plic.set_source(11, self.rtc.irq_pending());
+        if self.rtc.alarm_armed {
+            let ns = self.recorder.on_rtc_host_ns(GoldfishRtc::host_ns);
+            self.plic.set_source(11, self.rtc.irq_pending_at(ns));
+        } else {
+            self.plic
+                .set_source(11, self.rtc.irq_enabled && self.rtc.irq_status);
+        }
     }
 
-    /// Invalidates all decoded instruction cache entries.
+    /// Invalidates all decoded instruction and basic-block cache entries.
     #[inline]
     pub fn invalidate_icache_all(&mut self) {
         self.icache_tags.fill(u32::MAX);
+        self.block_global_gen = self.block_global_gen.wrapping_add(1);
+        if self.block_global_gen == 0 {
+            self.block_global_gen = 1;
+            for b in &mut self.block_cache {
+                b.tag_pa = u32::MAX;
+            }
+        }
     }
 
     /// Invalidates decoded instruction cache slot(s) overlapping `[addr, addr + size)`
-    /// as well as a preceding halfword slot for 32-bit instructions aligned at `addr - 2`.
+    /// as well as a preceding halfword slot for 32-bit instructions aligned at `addr - 2`,
+    /// and bumps the 4 KiB page generation counter for `block_cache` coherence.
     #[inline(always)]
     fn invalidate_icache_addr(&mut self, addr: u32, size: u32) {
         self.icache_tags[((addr.wrapping_sub(2) >> 1) as usize) & ICACHE_MASK] = u32::MAX;
@@ -218,6 +355,18 @@ impl Bus {
             }
             self.icache_tags[((addr.wrapping_add(size - 1) >> 1) as usize) & ICACHE_MASK] =
                 u32::MAX;
+        }
+        if let Some(off) = addr.checked_sub(RAM_BASE) {
+            let first = (off as usize) >> 12;
+            let last = ((off as usize).saturating_add((size as usize).saturating_sub(1))) >> 12;
+            if let Some(g) = self.block_page_gen.get_mut(first) {
+                *g = g.wrapping_add(1);
+            }
+            if last != first {
+                if let Some(g) = self.block_page_gen.get_mut(last) {
+                    *g = g.wrapping_add(1);
+                }
+            }
         }
     }
 
@@ -238,6 +387,7 @@ impl Bus {
             ));
         }
         self.ram[start..end].copy_from_slice(data);
+        self.mark_dirty_off(start, data.len());
         self.invalidate_icache_all();
         Ok(())
     }
@@ -323,14 +473,18 @@ impl Bus {
             return Ok(0);
         }
         match addr {
-            RTC_BASE..=RTC_END => Ok(self.rtc.read8(addr - RTC_BASE)),
+            RTC_BASE..=RTC_END => {
+                let off = addr - RTC_BASE;
+                let ns = self.rtc_host_ns_if_needed(off);
+                Ok(self.rtc.read8_at(off, ns))
+            }
             PLIC_BASE..=PLIC_END => {
                 let off = addr - PLIC_BASE;
                 let word = self.plic.read32(off & !3);
                 Ok(((word >> ((off & 3) * 8)) & 0xFF) as u8)
             }
             UART_BASE..=UART_END => {
-                let val = self.uart.read8(addr - UART_BASE);
+                let val = self.uart_read8_recorded(addr - UART_BASE);
                 self.sync_irqs(false);
                 Ok(val)
             }
@@ -364,14 +518,18 @@ impl Bus {
             return Ok(0);
         }
         match addr {
-            RTC_BASE..=RTC_END => Ok(self.rtc.read16(addr - RTC_BASE)),
+            RTC_BASE..=RTC_END => {
+                let off = addr - RTC_BASE;
+                let ns = self.rtc_host_ns_if_needed(off);
+                Ok(self.rtc.read16_at(off, ns))
+            }
             PLIC_BASE..=PLIC_END => {
                 let off = addr - PLIC_BASE;
                 let word = self.plic.read32(off & !3);
                 Ok(((word >> ((off & 2) * 8)) & 0xFFFF) as u16)
             }
             UART_BASE..=UART_END => {
-                let val = self.uart.read8(addr - UART_BASE) as u16;
+                let val = self.uart_read8_recorded(addr - UART_BASE) as u16;
                 self.sync_irqs(false);
                 Ok(val)
             }
@@ -404,14 +562,18 @@ impl Bus {
             return Ok(0);
         }
         match addr {
-            RTC_BASE..=RTC_END => Ok(self.rtc.read32(addr - RTC_BASE)),
+            RTC_BASE..=RTC_END => {
+                let off = addr - RTC_BASE;
+                let ns = self.rtc_host_ns_if_needed(off);
+                Ok(self.rtc.read32_at(off, ns))
+            }
             PLIC_BASE..=PLIC_END => {
                 let val = self.plic.read32(addr - PLIC_BASE);
                 self.sync_irqs(false);
                 Ok(val)
             }
             UART_BASE..=UART_END => {
-                let val = self.uart.read8(addr - UART_BASE) as u32;
+                let val = self.uart_read8_recorded(addr - UART_BASE) as u32;
                 self.sync_irqs(false);
                 Ok(val)
             }
@@ -427,6 +589,7 @@ impl Bus {
     pub fn write8(&mut self, addr: u32, val: u8) -> Result<(), Trap> {
         if let Some(off) = self.ram_offset(addr, 1) {
             self.ram[off] = val;
+            self.mark_dirty_off(off, 1);
             self.invalidate_icache_addr(addr, 1);
             self.invalidate_competing_reservations(addr);
             return Ok(());
@@ -440,7 +603,9 @@ impl Bus {
         }
         match addr {
             RTC_BASE..=RTC_END => {
-                self.rtc.write8(addr - RTC_BASE, val);
+                let off = addr - RTC_BASE;
+                let ns = self.rtc_host_ns_if_needed(off);
+                self.rtc.write8_at(off, val, ns);
                 self.sync_irqs(false);
                 Ok(())
             }
@@ -460,9 +625,7 @@ impl Bus {
                 Ok(())
             }
             VIRTIO_RNG_BASE..=VIRTIO_RNG_END => {
-                let dma = self
-                    .virtio_rng
-                    .write8(addr - VIRTIO_RNG_BASE, val, &mut self.ram);
+                let dma = self.write_virtio_rng(1, addr - VIRTIO_RNG_BASE, val as u32);
                 self.finish_virtio_write(dma);
                 Ok(())
             }
@@ -491,6 +654,7 @@ impl Bus {
         }
         if let Some(off) = self.ram_offset(addr, 2) {
             self.ram[off..off + 2].copy_from_slice(&val.to_le_bytes());
+            self.mark_dirty_off(off, 2);
             self.invalidate_icache_addr(addr, 2);
             self.invalidate_competing_reservations(addr);
             return Ok(());
@@ -509,7 +673,9 @@ impl Bus {
         }
         match addr {
             RTC_BASE..=RTC_END => {
-                self.rtc.write16(addr - RTC_BASE, val);
+                let off = addr - RTC_BASE;
+                let ns = self.rtc_host_ns_if_needed(off);
+                self.rtc.write16_at(off, val, ns);
                 self.sync_irqs(false);
                 Ok(())
             }
@@ -529,9 +695,7 @@ impl Bus {
                 Ok(())
             }
             VIRTIO_RNG_BASE..=VIRTIO_RNG_END => {
-                let dma = self
-                    .virtio_rng
-                    .write16(addr - VIRTIO_RNG_BASE, val, &mut self.ram);
+                let dma = self.write_virtio_rng(2, addr - VIRTIO_RNG_BASE, val as u32);
                 self.finish_virtio_write(dma);
                 Ok(())
             }
@@ -561,6 +725,7 @@ impl Bus {
         }
         if let Some(off) = self.ram_offset(addr, 4) {
             self.ram[off..off + 4].copy_from_slice(&val.to_le_bytes());
+            self.mark_dirty_off(off, 4);
             self.invalidate_icache_addr(addr, 4);
             self.invalidate_competing_reservations(addr);
             if self.tohost_addr == Some(addr) && val != 0 {
@@ -581,7 +746,13 @@ impl Bus {
         }
         match addr {
             RTC_BASE..=RTC_END => {
-                self.rtc.write32(addr - RTC_BASE, val);
+                let off = addr - RTC_BASE;
+                let ns = if off == 0x00 {
+                    self.recorder.on_rtc_host_ns(GoldfishRtc::host_ns)
+                } else {
+                    0
+                };
+                self.rtc.write32_at(off, val, ns);
                 self.sync_irqs(false);
                 Ok(())
             }
@@ -601,9 +772,7 @@ impl Bus {
                 Ok(())
             }
             VIRTIO_RNG_BASE..=VIRTIO_RNG_END => {
-                let dma = self
-                    .virtio_rng
-                    .write32(addr - VIRTIO_RNG_BASE, val, &mut self.ram);
+                let dma = self.write_virtio_rng(4, addr - VIRTIO_RNG_BASE, val);
                 self.finish_virtio_write(dma);
                 Ok(())
             }
@@ -628,6 +797,7 @@ impl Bus {
     #[inline]
     fn finish_virtio_write(&mut self, dma_wrote_ram: bool) {
         if dma_wrote_ram {
+            self.drain_virtio_dirty();
             self.invalidate_icache_all();
             self.dma_touched = true;
             self.smp_reservations = [None; MAX_HARTS];

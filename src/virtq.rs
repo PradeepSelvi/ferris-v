@@ -31,6 +31,8 @@ pub struct VirtioMmio {
     pub last_avail_idx: u16,
     pub status: u32,
     pub interrupt_status: u32,
+    pub record_dirty: bool,
+    pub dirty_dma: Vec<(u32, usize)>,
 }
 
 impl VirtioMmio {
@@ -49,6 +51,8 @@ impl VirtioMmio {
             last_avail_idx: 0,
             status: 0,
             interrupt_status: 0,
+            record_dirty: false,
+            dirty_dma: Vec::new(),
         }
     }
 
@@ -185,6 +189,13 @@ impl VirtioMmio {
                 break;
             };
             let written = if let Some(segs) = collect_chain(ram, desc_base, qsize, head) {
+                if self.record_dirty {
+                    for &(pa, len, is_write) in &segs {
+                        if is_write && len > 0 {
+                            self.dirty_dma.push((pa, len));
+                        }
+                    }
+                }
                 handler(ram, &segs)
             } else {
                 0
@@ -196,6 +207,10 @@ impl VirtioMmio {
             let _ = write_u32(ram, elem_addr, head as u32);
             let _ = write_u32(ram, elem_addr.wrapping_add(4), written);
             let _ = write_u16(ram, used_base.wrapping_add(2), used_idx.wrapping_add(1));
+            if self.record_dirty {
+                self.dirty_dma.push((elem_addr, 8));
+                self.dirty_dma.push((used_base.wrapping_add(2), 2));
+            }
 
             self.last_avail_idx = self.last_avail_idx.wrapping_add(1);
             processed = true;
@@ -247,6 +262,8 @@ pub struct VirtioMmioMulti<const N: usize> {
     pub queues: [VirtioQueueState; N],
     pub status: u32,
     pub interrupt_status: u32,
+    pub record_dirty: bool,
+    pub dirty_dma: Vec<(u32, usize)>,
 }
 
 impl<const N: usize> VirtioMmioMulti<N> {
@@ -260,6 +277,8 @@ impl<const N: usize> VirtioMmioMulti<N> {
             queues: [VirtioQueueState::default(); N],
             status: 0,
             interrupt_status: 0,
+            record_dirty: false,
+            dirty_dma: Vec::new(),
         }
     }
 
@@ -421,6 +440,13 @@ impl<const N: usize> VirtioMmioMulti<N> {
                 break;
             };
             let written = if let Some(segs) = collect_chain(ram, desc_base, qsize, head) {
+                if self.record_dirty {
+                    for &(pa, len, is_write) in &segs {
+                        if is_write && len > 0 {
+                            self.dirty_dma.push((pa, len));
+                        }
+                    }
+                }
                 handler(ram, &segs)
             } else {
                 0
@@ -432,6 +458,10 @@ impl<const N: usize> VirtioMmioMulti<N> {
             let _ = write_u32(ram, elem_addr, head as u32);
             let _ = write_u32(ram, elem_addr.wrapping_add(4), written);
             let _ = write_u16(ram, used_base.wrapping_add(2), used_idx.wrapping_add(1));
+            if self.record_dirty {
+                self.dirty_dma.push((elem_addr, 8));
+                self.dirty_dma.push((used_base.wrapping_add(2), 2));
+            }
 
             q.last_avail_idx = q.last_avail_idx.wrapping_add(1);
             processed = true;
@@ -477,6 +507,13 @@ impl<const N: usize> VirtioMmioMulti<N> {
         let Some(written) = handler(ram, &segs) else {
             return false;
         };
+        if self.record_dirty {
+            for &(pa, len, is_write) in &segs {
+                if is_write && len > 0 {
+                    self.dirty_dma.push((pa, len));
+                }
+            }
+        }
 
         let used_idx = read_u16(ram, used_base.wrapping_add(2)).unwrap_or(0);
         let used_slot = (used_idx % qsize) as u32;
@@ -484,6 +521,10 @@ impl<const N: usize> VirtioMmioMulti<N> {
         let _ = write_u32(ram, elem_addr, head as u32);
         let _ = write_u32(ram, elem_addr.wrapping_add(4), written);
         let _ = write_u16(ram, used_base.wrapping_add(2), used_idx.wrapping_add(1));
+        if self.record_dirty {
+            self.dirty_dma.push((elem_addr, 8));
+            self.dirty_dma.push((used_base.wrapping_add(2), 2));
+        }
 
         q.last_avail_idx = q.last_avail_idx.wrapping_add(1);
         self.interrupt_status |= 1;

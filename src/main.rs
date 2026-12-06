@@ -11,8 +11,10 @@ use rv32ima_rs::clint::MAX_HARTS;
 use rv32ima_rs::cpu::{Machine, LOG_IRQ, LOG_MMIO, LOG_MMU, LOG_TRAP};
 use rv32ima_rs::csr::MENVCFGH_STCE;
 use rv32ima_rs::elf;
+use rv32ima_rs::ext::{CoverageMap, CustomDemoExt};
 use rv32ima_rs::fdt::{self, FdtConfig};
 use rv32ima_rs::gdb;
+use rv32ima_rs::replay::ReplayTape;
 use rv32ima_rs::slirp::{self, NetMode};
 use rv32ima_rs::snapshot;
 use rv32ima_rs::uart::{Uart8250, MONITOR_HELP, MONITOR_INFO, MONITOR_TRACE};
@@ -54,6 +56,11 @@ struct Config {
     stats: bool,
     log_flags: u8,
     gdb_addr: Option<String>,
+    ext_custom: bool,
+    coverage_path: Option<String>,
+    time_travel: bool,
+    record_path: Option<String>,
+    replay_path: Option<String>,
 }
 
 fn print_usage(bin: &str) {
@@ -83,13 +90,18 @@ fn print_usage(bin: &str) {
          \x20 --ext-d               Enable RV32D double-precision floating-point (implies --ext-f)\n\
          \x20 --ext-b               Enable Zba/Zbb/Zbs bit-manipulation extensions\n\
          \x20 --ext-zicond          Enable Zicond integer conditional operations\n\
+         \x20 --ext-custom          Enable pluggable custom-0 demo ISA extension (mac4/crc32c/mix)\n\
+         \x20 --coverage <path>     Record 64 KiB edge-coverage map and save to file on exit\n\
          \x20 --strict-align        Trap on unaligned RAM loads/stores\n\
          \x20 --strict-pmp          Enforce default-deny PMP even before software configures regions\n\
-         \x20 --no-cache            Disable decoded instruction cache\n\
+         \x20 --no-cache            Disable decoded instruction & block caches\n\
          \x20 --trace               Print disassembled instruction trace to stderr\n\
          \x20 --log <cats>          Comma-separated diagnostics: trap,irq,mmio,mmu\n\
          \x20 --stats               Print instruction count and MIPS summary on exit\n\
          \x20 --gdb <host:port>     Wait for GDB RSP client before running\n\
+         \x20 --time-travel         Enable CoW reverse debugging (bs/bc) for GDB sessions\n\
+         \x20 --record <path>       Record non-deterministic host events to replay log on exit\n\
+         \x20 --replay <path>       Replay execution deterministically from a recorded event log\n\
          \x20 --no-raw              Disable raw terminal mode on interactive stdin\n\
          \x20 -V, --version         Print version and exit\n\
          \x20 -h, --help            Show this help message"
@@ -150,6 +162,11 @@ fn parse_args() -> Result<Config, i32> {
     let mut stats = false;
     let mut log_flags = 0u8;
     let mut gdb_addr: Option<String> = None;
+    let mut ext_custom = false;
+    let mut coverage_path: Option<String> = None;
+    let mut time_travel = false;
+    let mut record_path: Option<String> = None;
+    let mut replay_path: Option<String> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -359,6 +376,17 @@ fn parse_args() -> Result<Config, i32> {
             "--ext-zicond" => {
                 enable_zicond = true;
             }
+            "--ext-custom" => {
+                ext_custom = true;
+            }
+            "--coverage" => {
+                i += 1;
+                let path = args.get(i).ok_or_else(|| {
+                    eprintln!("Error: --coverage requires a file path");
+                    1
+                })?;
+                coverage_path = Some(path.clone());
+            }
             "--trace" => {
                 trace = true;
             }
@@ -385,6 +413,25 @@ fn parse_args() -> Result<Config, i32> {
                     format!("127.0.0.1:{addr}")
                 };
                 gdb_addr = Some(normalized);
+            }
+            "--time-travel" => {
+                time_travel = true;
+            }
+            "--record" => {
+                i += 1;
+                let path = args.get(i).ok_or_else(|| {
+                    eprintln!("Error: --record requires a file path");
+                    1
+                })?;
+                record_path = Some(path.clone());
+            }
+            "--replay" => {
+                i += 1;
+                let path = args.get(i).ok_or_else(|| {
+                    eprintln!("Error: --replay requires a file path");
+                    1
+                })?;
+                replay_path = Some(path.clone());
             }
             arg if arg.starts_with('-') => {
                 eprintln!("Error: unknown option '{arg}'");
@@ -442,6 +489,11 @@ fn parse_args() -> Result<Config, i32> {
         stats,
         log_flags,
         gdb_addr,
+        ext_custom,
+        coverage_path,
+        time_travel,
+        record_path,
+        replay_path,
     })
 }
 
@@ -481,6 +533,13 @@ fn load_machine(
         bus.virtio = VirtioBlk::with_disk(disk.to_vec());
     }
 
+    if let Some(ref rec_load) = cfg.replay_path {
+        bus.recorder = ReplayTape::load_file(rec_load)
+            .map_err(|e| format!("failed to load replay log '{rec_load}': {e}"))?;
+    } else if cfg.record_path.is_some() || cfg.time_travel {
+        bus.recorder = ReplayTape::record();
+    }
+
     let mut machine = Machine::new(bus, cfg.smp_cpus);
     machine.set_enable_c(cfg.enable_c);
     machine.set_enable_f(cfg.enable_f);
@@ -492,6 +551,12 @@ fn load_machine(
         hart.trace = cfg.trace;
         hart.log_flags = cfg.log_flags;
         hart.csr.pmp.strict_unconfigured = cfg.strict_pmp;
+        if cfg.ext_custom {
+            hart.extension = Some(Box::new(CustomDemoExt::new()));
+        }
+        if cfg.coverage_path.is_some() {
+            hart.coverage = Some(Box::new(CoverageMap::new()));
+        }
     }
 
     if let Some(snap_path) = &cfg.load_path {
@@ -499,6 +564,14 @@ fn load_machine(
             .map_err(|e| format!("failed to load snapshot '{snap_path}': {e}"))?;
         if machine.bus.machine == MachineKind::Virt && !machine.bus.virtio_rng.mmio.attached {
             machine.bus.virtio_rng = VirtioRng::new();
+        }
+        for hart in &mut machine.harts {
+            if cfg.ext_custom {
+                hart.extension = Some(Box::new(CustomDemoExt::new()));
+            }
+            if cfg.coverage_path.is_some() {
+                hart.coverage = Some(Box::new(CoverageMap::new()));
+            }
         }
         return Ok(machine);
     }
@@ -831,8 +904,17 @@ pub fn main() -> ExitCode {
         };
 
         if let Some(addr) = &cfg.gdb_addr {
-            if let Err(e) = gdb::serve_machine(&mut machine, addr) {
+            let res = if cfg.time_travel {
+                gdb::serve_machine_time_travel(&mut machine, addr)
+            } else {
+                gdb::serve_machine(&mut machine, addr)
+            };
+            if let Err(e) = res {
                 eprintln!("GDB server error: {e}");
+                return ExitCode::from(1);
+            }
+            if let Err(e) = save_runtime_outputs(&machine, &cfg) {
+                eprintln!("{e}");
                 return ExitCode::from(1);
             }
             if cfg.stats {
@@ -977,6 +1059,11 @@ pub fn main() -> ExitCode {
             let _ = machine.bus.virtio.sync();
         }
 
+        if let Err(e) = save_runtime_outputs(&machine, &cfg) {
+            eprintln!("{e}");
+            return ExitCode::from(1);
+        }
+
         if let Some(save_path) = &cfg.save_path {
             if let Err(e) = snapshot::save_machine_snapshot(&machine, save_path) {
                 eprintln!("Failed to save snapshot '{save_path}': {e}");
@@ -992,4 +1079,42 @@ pub fn main() -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+fn save_runtime_outputs(machine: &Machine, cfg: &Config) -> Result<(), String> {
+    if let Some(cov_path) = &cfg.coverage_path {
+        let mut combined = [0u8; rv32ima_rs::ext::COVERAGE_MAP_SIZE];
+        let mut total_hits = 0u64;
+        for hart in &machine.harts {
+            if let Some(cov) = &hart.coverage {
+                total_hits += cov.total_edges;
+                for (dst, &src) in combined.iter_mut().zip(cov.bitmap.iter()) {
+                    *dst = dst.saturating_add(src);
+                }
+            }
+        }
+        let unique = combined.iter().filter(|&&b| b > 0).count();
+        fs::write(cov_path, combined)
+            .map_err(|e| format!("Failed to save coverage map '{cov_path}': {e}"))?;
+        eprintln!(
+            "Coverage: {} unique edges ({:.2}% of 64 KiB map), {} total transitions -> {}",
+            unique,
+            (unique as f64 * 100.0) / (rv32ima_rs::ext::COVERAGE_MAP_SIZE as f64),
+            total_hits,
+            cov_path
+        );
+    }
+    if let Some(rec_path) = &cfg.record_path {
+        machine
+            .bus
+            .recorder
+            .save_file(rec_path)
+            .map_err(|e| format!("Failed to save replay log '{rec_path}': {e}"))?;
+        eprintln!(
+            "Replay log: {} non-deterministic events -> {}",
+            machine.bus.recorder.events.len(),
+            rec_path
+        );
+    }
+    Ok(())
 }

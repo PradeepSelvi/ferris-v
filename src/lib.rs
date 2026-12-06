@@ -15,19 +15,23 @@
 //! assert_eq!(cpu.reg(10), 42);
 //! ```
 
+pub mod block;
 pub mod bus;
 pub mod clint;
+pub mod cow_snap;
 pub mod cpu;
 pub mod csr;
 pub mod decode;
 pub mod disasm;
 pub mod elf;
+pub mod ext;
 pub mod fdt;
 pub mod fpu;
 pub mod gdb;
 pub mod mmu;
 pub mod plic;
 pub mod pmp;
+pub mod replay;
 pub mod rtc;
 pub mod rvc;
 pub mod slirp;
