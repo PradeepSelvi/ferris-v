@@ -1,8 +1,9 @@
 //! Zero-dependency HTTP/1.1 Live Visual Inspector UI (`--ui <host:port>`).
 //!
 //! Serves a self-contained single-page application (`src/ui.html`) over TCP and exposes
-//! lock-free mailbox snapshots/commands across registers, CSRs, Sv32 MMU, PMP, disassembly,
-//! memory, CoW resets, coverage, serial UART console, and time-travel (`bs` / `bc` / scrub).
+//! low-overhead mailbox snapshots/commands across registers, CSRs, Sv32 PTE walks, PMP,
+//! disassembly, memory patching, data watchpoints, CoW resets, coverage, serial UART console,
+//! and time-travel (`bs` / `bc` / scrubber seek).
 
 use std::collections::{HashSet, VecDeque};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -15,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use crate::bus::RAM_BASE;
 use crate::cow_snap::CowSnapshot;
-use crate::cpu::{Cpu, Hart, Machine, PRIV_MACHINE, PRIV_SUPERVISOR};
+use crate::cpu::{Cpu, Hart, Machine, Watchpoint, PRIV_MACHINE, PRIV_SUPERVISOR};
 use crate::disasm;
 use crate::ext::{CoverageMap, COVERAGE_MAP_SIZE};
 use crate::replay::{ReplayMode, TimeTravelEngine};
@@ -23,7 +24,7 @@ use crate::rvc;
 use crate::uart::UiUartTap;
 
 const INDEX_HTML: &str = include_str!("ui.html");
-const COARSE_TT_INTERVAL: u64 = 131_072;
+const COARSE_TT_INTERVAL: u64 = 262_144;
 const DENSE_TT_INTERVAL: u64 = 128;
 
 /// Control commands dispatched from the browser UI to the emulator loop.
@@ -32,6 +33,7 @@ pub enum UiCommand {
     Run,
     Pause,
     Step(usize),
+    RunTo(u32),
     ReverseStep(usize),
     ReverseContinue,
     Seek(u64),
@@ -39,18 +41,38 @@ pub enum UiCommand {
     CowRestore,
     BpToggle(u32),
     BpClear,
+    AddWatchpoint {
+        addr: u32,
+        len: u32,
+        kind: u8,
+    },
+    ClearWatchpoints,
     ToggleCoverage,
+    ToggleBlockCache,
     SelectHart(usize),
-    SetReg { reg: u32, val: u32 },
+    SetReg {
+        reg: u32,
+        val: u32,
+    },
+    WriteMem {
+        addr: u32,
+        bytes: Vec<u8>,
+        virt: bool,
+    },
     Quit,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct StateQuery {
     uart_from: u64,
+    client_ver: u64,
     mem_addr: u32,
     mem_len: usize,
     mem_virt: bool,
+}
+
+struct QueryEnvelope {
+    query: StateQuery,
     reply: Sender<String>,
 }
 
@@ -62,7 +84,7 @@ struct CmdEnvelope {
 #[derive(Default)]
 struct MailboxInner {
     cmds: VecDeque<CmdEnvelope>,
-    queries: VecDeque<StateQuery>,
+    queries: VecDeque<QueryEnvelope>,
 }
 
 struct UiMailbox {
@@ -90,16 +112,10 @@ impl UiMailbox {
         let _ = rx.recv_timeout(Duration::from_secs(2));
     }
 
-    fn query_state(&self, uart_from: u64, mem_addr: u32, mem_len: usize, mem_virt: bool) -> String {
+    fn query_state(&self, query: StateQuery) -> String {
         let (reply, rx) = mpsc::channel();
         if let Ok(mut g) = self.inner.lock() {
-            g.queries.push_back(StateQuery {
-                uart_from,
-                mem_addr,
-                mem_len,
-                mem_virt,
-                reply,
-            });
+            g.queries.push_back(QueryEnvelope { query, reply });
             self.has_work.store(true, Ordering::Release);
             self.wake.notify_all();
         }
@@ -107,7 +123,7 @@ impl UiMailbox {
             .unwrap_or_else(|_| "{\"error\":\"timeout\"}".to_string())
     }
 
-    fn drain_if_pending(&self) -> (Vec<CmdEnvelope>, Vec<StateQuery>) {
+    fn drain_if_pending(&self) -> (Vec<CmdEnvelope>, Vec<QueryEnvelope>) {
         let Ok(mut g) = self.inner.lock() else {
             return (Vec::new(), Vec::new());
         };
@@ -115,7 +131,7 @@ impl UiMailbox {
         (g.cmds.drain(..).collect(), g.queries.drain(..).collect())
     }
 
-    fn wait_for_work(&self, timeout: Duration) -> (Vec<CmdEnvelope>, Vec<StateQuery>) {
+    fn wait_for_work(&self, timeout: Duration) -> (Vec<CmdEnvelope>, Vec<QueryEnvelope>) {
         let Ok(mut g) = self.inner.lock() else {
             return (Vec::new(), Vec::new());
         };
@@ -133,8 +149,11 @@ impl UiMailbox {
 
 struct UiSession {
     running: bool,
+    state_ver: u64,
+    own_tape: bool,
     selected_hart: usize,
     breakpoints: HashSet<u32>,
+    temp_bp: Option<u32>,
     prev_regs: Vec<[u32; 32]>,
     events: VecDeque<String>,
     cow_baseline: Option<CowSnapshot>,
@@ -144,6 +163,7 @@ struct UiSession {
     mips: f64,
     mips_window_start: Instant,
     mips_window_instret: u64,
+    round_tick: u32,
     last_privs: Vec<u8>,
 }
 
@@ -155,11 +175,13 @@ impl UiSession {
         } else {
             COARSE_TT_INTERVAL
         };
-        if machine.bus.recorder.mode == ReplayMode::Off {
+        let own_tape = machine.bus.recorder.mode == ReplayMode::Off;
+        if own_tape {
             machine.bus.recorder.mode = ReplayMode::Record;
         }
         let cow_baseline = Some(CowSnapshot::capture_machine(machine));
-        let tt = TimeTravelEngine::new(&machine.harts, &mut machine.bus, interval, 128);
+        let mut tt = TimeTravelEngine::new(&machine.harts, &mut machine.bus, interval, 128);
+        tt.prune_old_events = own_tape;
         let prev_regs = machine.harts.iter().map(|h| h.regs).collect();
         let last_privs = machine.harts.iter().map(|h| h.priv_mode).collect();
         let total_ins: u64 = machine.harts.iter().map(|h| h.instret).sum();
@@ -171,8 +193,11 @@ impl UiSession {
         ));
         Self {
             running: !start_paused,
+            state_ver: 1,
+            own_tape,
             selected_hart: 0,
             breakpoints: HashSet::new(),
+            temp_bp: None,
             prev_regs,
             events,
             cow_baseline,
@@ -182,8 +207,13 @@ impl UiSession {
             mips: 0.0,
             mips_window_start: Instant::now(),
             mips_window_instret: total_ins,
+            round_tick: 0,
             last_privs,
         }
+    }
+
+    fn bump_ver(&mut self) {
+        self.state_ver = self.state_ver.wrapping_add(1).max(1);
     }
 
     fn push_event(&mut self, msg: String) {
@@ -191,6 +221,7 @@ impl UiSession {
             self.events.pop_front();
         }
         self.events.push_back(msg);
+        self.bump_ver();
     }
 
     fn snapshot_prev_regs(&mut self, machine: &Machine) {
@@ -231,6 +262,7 @@ impl UiSession {
                         self.events.pop_front();
                     }
                     self.events.push_back(msg);
+                    self.bump_ver();
                 }
             }
         }
@@ -300,6 +332,10 @@ pub fn serve_machine_ui_listener(
     loop {
         if session.running && !machine.should_stop() && !machine.bus.uart.host_exit_requested() {
             let all_wfi = machine.harts.iter().all(|h| h.wfi || h.halted);
+            let has_watch = machine.harts.iter().any(|h| !h.watchpoints.is_empty());
+            let need_step_check =
+                !session.breakpoints.is_empty() || session.temp_bp.is_some() || has_watch;
+
             if all_wfi {
                 machine.bus.uart.wait_rx_timeout(Duration::from_millis(2));
                 machine.bus.clint.tick(50);
@@ -307,17 +343,18 @@ pub fn serve_machine_ui_listener(
                 session
                     .tt
                     .sync_mode_for_forward(&machine.harts, &mut machine.bus);
-            } else if session.breakpoints.is_empty() {
+            } else if !need_step_check {
                 session
                     .tt
                     .sync_mode_for_forward(&machine.harts, &mut machine.bus);
-                machine.run_round(4096);
+                machine.run_round(8192);
                 session
                     .tt
                     .maybe_checkpoint(&machine.harts, &mut machine.bus);
+                session.bump_ver();
             } else {
-                // Check breakpoints precisely when user placed PC breakpoints.
                 let mut hit_bp = None;
+                let mut hit_wp = None;
                 for _ in 0..256 {
                     if machine.should_stop() {
                         break;
@@ -327,8 +364,13 @@ pub fn serve_machine_ui_listener(
                         .sync_mode_for_forward(&machine.harts, &mut machine.bus);
                     for h in 0..machine.harts.len() {
                         if !machine.harts[h].halted {
+                            machine.harts[h].hit_watchpoint = None;
                             machine.step_hart(h);
-                            if session.breakpoints.contains(&machine.harts[h].pc) {
+                            if let Some((k, wa)) = machine.harts[h].hit_watchpoint.take() {
+                                hit_wp = Some((h, k, wa, machine.harts[h].pc));
+                            } else if session.breakpoints.contains(&machine.harts[h].pc)
+                                || session.temp_bp == Some(machine.harts[h].pc)
+                            {
                                 hit_bp = Some((h, machine.harts[h].pc));
                             }
                         }
@@ -337,20 +379,41 @@ pub fn serve_machine_ui_listener(
                     session
                         .tt
                         .maybe_checkpoint(&machine.harts, &mut machine.bus);
-                    if hit_bp.is_some() {
+                    if hit_bp.is_some() || hit_wp.is_some() {
                         break;
                     }
                 }
-                if let Some((h, pc)) = hit_bp {
+                session.bump_ver();
+                if let Some((h, k, wa, pc)) = hit_wp {
                     session.running = false;
-                    session.selected_hart = h;
                     session.tt.set_checkpoint_interval(DENSE_TT_INTERVAL);
-                    session.push_event(format!("Breakpoint hit on hart {h} at {pc:#010x}"));
+                    session.selected_hart = h;
+                    let kind_str = match k {
+                        1 => "WRITE",
+                        2 => "READ",
+                        _ => "ACCESS",
+                    };
+                    session.push_event(format!(
+                        "[h{h}] Watchpoint {kind_str} @ {wa:#010x} (pc={pc:#010x})"
+                    ));
+                } else if let Some((h, pc)) = hit_bp {
+                    session.running = false;
+                    session.tt.set_checkpoint_interval(DENSE_TT_INTERVAL);
+                    session.selected_hart = h;
+                    if session.temp_bp == Some(pc) {
+                        session.temp_bp = None;
+                        session.push_event(format!("Run-to reached {pc:#010x} on hart {h}"));
+                    } else {
+                        session.push_event(format!("Breakpoint hit on hart {h} at {pc:#010x}"));
+                    }
                 }
             }
 
-            session.observe_transitions(machine);
-            session.update_mips(machine);
+            session.round_tick = session.round_tick.wrapping_add(1);
+            if (session.round_tick & 0xF) == 0 || !session.running {
+                session.observe_transitions(machine);
+                session.update_mips(machine);
+            }
 
             if machine.should_stop() || machine.bus.uart.host_exit_requested() {
                 session.running = false;
@@ -390,7 +453,7 @@ fn process_batch(
     machine: &mut Machine,
     session: &mut UiSession,
     cmds: Vec<CmdEnvelope>,
-    queries: Vec<StateQuery>,
+    queries: Vec<QueryEnvelope>,
 ) -> bool {
     let mut should_quit = false;
     for env in cmds {
@@ -407,7 +470,9 @@ fn process_batch(
             UiCommand::Pause => {
                 if session.running {
                     session.running = false;
+                    session.temp_bp = None;
                     session.tt.set_checkpoint_interval(DENSE_TT_INTERVAL);
+                    session.observe_transitions(machine);
                     session.push_event(format!(
                         "Paused at pc={:#010x} (instret={})",
                         machine.harts[session.selected_hart].pc,
@@ -433,6 +498,17 @@ fn process_batch(
                         .maybe_checkpoint(&machine.harts, &mut machine.bus);
                 }
                 session.observe_transitions(machine);
+                session.bump_ver();
+            }
+            UiCommand::RunTo(addr) => {
+                if !machine.should_stop() {
+                    session.temp_bp = Some(addr);
+                    session.running = true;
+                    session.tt.set_checkpoint_interval(DENSE_TT_INTERVAL);
+                    session.mips_window_start = Instant::now();
+                    session.mips_window_instret = machine.harts.iter().map(|h| h.instret).sum();
+                    session.push_event(format!("Running to temporary bp {addr:#010x}"));
+                }
             }
             UiCommand::ReverseStep(n) => {
                 session.running = false;
@@ -528,6 +604,7 @@ fn process_batch(
                         DENSE_TT_INTERVAL,
                         128,
                     );
+                    session.tt.prune_old_events = session.own_tape;
                     session.push_event(format!(
                         "CoW reset restored {pages} dirty 4 KiB pages in {us} us"
                     ));
@@ -543,7 +620,38 @@ fn process_batch(
             }
             UiCommand::BpClear => {
                 session.breakpoints.clear();
+                session.temp_bp = None;
                 session.push_event("Cleared all breakpoints".to_string());
+            }
+            UiCommand::AddWatchpoint { addr, len, kind } => {
+                let wp = Watchpoint {
+                    addr,
+                    len: len.max(1),
+                    kind: kind & 0x3,
+                };
+                if wp.kind != 0 {
+                    for h in &mut machine.harts {
+                        if !h.watchpoints.contains(&wp) {
+                            h.watchpoints.push(wp);
+                        }
+                    }
+                    let ks = match wp.kind {
+                        1 => "W",
+                        2 => "R",
+                        _ => "RW",
+                    };
+                    session.push_event(format!(
+                        "Watchpoint {ks} added @ {addr:#010x} ({}B)",
+                        wp.len
+                    ));
+                }
+            }
+            UiCommand::ClearWatchpoints => {
+                for h in &mut machine.harts {
+                    h.watchpoints.clear();
+                    h.hit_watchpoint = None;
+                }
+                session.push_event("Cleared all watchpoints".to_string());
             }
             UiCommand::ToggleCoverage => {
                 let turning_on = machine.harts[0].coverage.is_none();
@@ -559,9 +667,20 @@ fn process_batch(
                     if turning_on { "ENABLED" } else { "DISABLED" }
                 ));
             }
+            UiCommand::ToggleBlockCache => {
+                let next = !machine.harts[0].block_cache_enabled;
+                for h in &mut machine.harts {
+                    h.block_cache_enabled = next;
+                }
+                session.push_event(format!(
+                    "Basic-block cache {}",
+                    if next { "ENABLED" } else { "DISABLED" }
+                ));
+            }
             UiCommand::SelectHart(h) => {
                 if h < machine.harts.len() {
                     session.selected_hart = h;
+                    session.bump_ver();
                 }
             }
             UiCommand::SetReg { reg, val } => {
@@ -574,6 +693,37 @@ fn process_batch(
                     session.push_event(format!("Edited h{target}.x{reg} = {val:#010x}"));
                 }
             }
+            UiCommand::WriteMem { addr, bytes, virt } => {
+                let sel = session
+                    .selected_hart
+                    .min(machine.harts.len().saturating_sub(1));
+                let hart = &machine.harts[sel];
+                let eff_priv = if virt && (hart.csr.satp >> 31) != 0 {
+                    hart.priv_mode.min(PRIV_SUPERVISOR)
+                } else {
+                    PRIV_MACHINE
+                };
+                let mut ok_count = 0usize;
+                for (off, &b) in bytes.iter().enumerate() {
+                    let cur_va = addr.wrapping_add(off as u32);
+                    let pa = if virt {
+                        hart.mmu
+                            .peek_translate(cur_va, eff_priv, hart.csr.satp, &machine.bus.ram)
+                    } else {
+                        Some(cur_va)
+                    };
+                    if let Some(p) = pa {
+                        if machine.bus.write8(p, b).is_ok() {
+                            ok_count += 1;
+                        }
+                    }
+                }
+                session.push_event(format!(
+                    "Patched {ok_count}/{} bytes at {addr:#010x}{}",
+                    bytes.len(),
+                    if virt { " (VA)" } else { " (PA)" }
+                ));
+            }
             UiCommand::Quit => {
                 should_quit = true;
             }
@@ -584,11 +734,29 @@ fn process_batch(
         }
     }
 
-    for q in queries {
-        let json = build_state_json(machine, session, &q);
-        let _ = q.reply.send(json);
+    for env in queries {
+        let q = &env.query;
+        let json = if !session.running && q.client_ver == session.state_ver {
+            build_unchanged_json(session, q.uart_from)
+        } else {
+            build_state_json(machine, session, q)
+        };
+        let _ = env.reply.send(json);
     }
     should_quit
+}
+
+fn build_unchanged_json(session: &UiSession, uart_from: u64) -> String {
+    let (u_start, u_end, u_bytes) = session.uart_tap.read_tx_since(uart_from);
+    let uart_text = String::from_utf8_lossy(&u_bytes);
+    let mut out = String::with_capacity(128 + uart_text.len());
+    out.push_str(&format!(
+        "{{\"unchanged\":true,\"ver\":{},\"uart\":{{\"start\":{u_start},\"end\":{u_end},\"text\":\"",
+        session.state_ver
+    ));
+    push_json_escaped(&mut out, &uart_text);
+    out.push_str("\"}}");
+    out
 }
 
 fn find_prev_breakpoint(
@@ -656,7 +824,7 @@ fn handle_http_client(
     uart_tap: &UiUartTap,
     shutdown: &AtomicBool,
 ) -> io::Result<()> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
     let _ = stream.set_nodelay(true);
 
     while !shutdown.load(Ordering::Relaxed) {
@@ -722,6 +890,9 @@ fn handle_http_client(
                 let uart_from = query_param(query, "uart_from")
                     .and_then(|s| s.parse::<u64>().ok())
                     .unwrap_or(0);
+                let client_ver = query_param(query, "ver")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
                 let mem_addr = query_param(query, "mem_addr")
                     .as_deref()
                     .and_then(parse_u32_flex)
@@ -731,7 +902,13 @@ fn handle_http_client(
                     .unwrap_or(256)
                     .clamp(16, 512);
                 let mem_virt = query_param(query, "mem_virt").as_deref() == Some("1");
-                let json = hub.query_state(uart_from, mem_addr, mem_len, mem_virt);
+                let json = hub.query_state(StateQuery {
+                    uart_from,
+                    client_ver,
+                    mem_addr,
+                    mem_len,
+                    mem_virt,
+                });
                 ("200 OK", "application/json; charset=utf-8", json)
             }
             ("POST", "/api/cmd") => {
@@ -775,6 +952,9 @@ fn dispatch_cmd_json(body: &str, uart_tap: &UiUartTap) -> Option<UiCommand> {
         "step" => Some(UiCommand::Step(
             json_get_u64(body, "n").unwrap_or(1) as usize
         )),
+        "run_to" => json_get_str(body, "addr")
+            .and_then(|s| parse_u32_flex(&s))
+            .map(UiCommand::RunTo),
         "bs" => Some(UiCommand::ReverseStep(
             json_get_u64(body, "n").unwrap_or(1) as usize
         )),
@@ -786,7 +966,15 @@ fn dispatch_cmd_json(body: &str, uart_tap: &UiUartTap) -> Option<UiCommand> {
             .and_then(|s| parse_u32_flex(&s))
             .map(UiCommand::BpToggle),
         "bp_clear" => Some(UiCommand::BpClear),
+        "add_watch" => {
+            let addr = json_get_str(body, "addr").and_then(|s| parse_u32_flex(&s))?;
+            let len = json_get_u64(body, "len").unwrap_or(4) as u32;
+            let kind = json_get_u64(body, "kind").unwrap_or(1) as u8;
+            Some(UiCommand::AddWatchpoint { addr, len, kind })
+        }
+        "clear_watch" => Some(UiCommand::ClearWatchpoints),
         "toggle_cov" => Some(UiCommand::ToggleCoverage),
+        "toggle_block" => Some(UiCommand::ToggleBlockCache),
         "select_hart" => Some(UiCommand::SelectHart(
             json_get_u64(body, "hart").unwrap_or(0) as usize,
         )),
@@ -794,6 +982,16 @@ fn dispatch_cmd_json(body: &str, uart_tap: &UiUartTap) -> Option<UiCommand> {
             let reg = json_get_u64(body, "reg")? as u32;
             let val = json_get_str(body, "val").and_then(|s| parse_u32_flex(&s))?;
             Some(UiCommand::SetReg { reg, val })
+        }
+        "write_mem" => {
+            let addr = json_get_str(body, "addr").and_then(|s| parse_u32_flex(&s))?;
+            let hex = json_get_str(body, "hex")?;
+            let virt = json_get_bool(body, "virt").unwrap_or(false);
+            let bytes = decode_hex_loose(&hex)?;
+            if bytes.is_empty() {
+                return None;
+            }
+            Some(UiCommand::WriteMem { addr, bytes, virt })
         }
         "uart" => {
             if let Some(data) = json_get_str(body, "data") {
@@ -816,7 +1014,6 @@ fn build_state_json(machine: &Machine, session: &UiSession, q: &StateQuery) -> S
     let total_instret: u64 = machine.harts.iter().map(|h| h.instret).sum();
     let wfi = machine.harts.iter().all(|h| h.wfi || h.halted) && !machine.should_stop();
 
-    // Coverage aggregation
     let cov_enabled = machine.harts.iter().any(|h| h.coverage.is_some());
     let mut cov_unique = 0usize;
     let mut cov_total = 0u64;
@@ -840,20 +1037,25 @@ fn build_state_json(machine: &Machine, session: &UiSession, q: &StateQuery) -> S
         }
     }
 
-    // Read new UART TX bytes cleanly without allocating full terminal buffer.
     let (u_start, u_end, u_bytes) = session.uart_tap.read_tx_since(q.uart_from);
     let uart_text = String::from_utf8_lossy(&u_bytes);
 
     let mut out = String::with_capacity(8192);
     out.push('{');
     out.push_str(&format!(
-        "\"running\":{},\"halted\":{},\"wfi\":{},\"selected_hart\":{},\"smp\":{},\"machine\":\"{}\",\"ram_mb\":{},\"instret\":{},\"total_instret\":{},\"mips\":{:.2},\"mtime\":{},",
+        "\"ver\":{},\"running\":{},\"halted\":{},\"wfi\":{},\"block_cache\":{},\"selected_hart\":{},\"smp\":{},\"machine\":\"{}\",\"ram_mb\":{},\"instret\":{},\"total_instret\":{},\"mips\":{:.2},\"mtime\":{},",
+        session.state_ver,
         session.running,
         machine.should_stop(),
         wfi,
+        hart.block_cache_enabled,
         sel,
         machine.harts.len(),
-        if matches!(machine.bus.machine, crate::bus::MachineKind::Virt) { "virt" } else { "mini" },
+        if matches!(machine.bus.machine, crate::bus::MachineKind::Virt) {
+            "virt"
+        } else {
+            "mini"
+        },
         machine.bus.ram.len() / (1024 * 1024),
         hart.instret,
         total_instret,
@@ -881,7 +1083,24 @@ fn build_state_json(machine: &Machine, session: &UiSession, q: &StateQuery) -> S
         session.cow_last_restored_pages,
     ));
 
-    // Coverage JSON
+    // Watchpoints
+    out.push_str("\"watchpoints\":[");
+    for (i, wp) in hart.watchpoints.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let ks = match wp.kind {
+            1 => "W",
+            2 => "R",
+            _ => "RW",
+        };
+        out.push_str(&format!(
+            "{{\"addr\":\"{:#010x}\",\"len\":{},\"kind\":\"{ks}\"}}",
+            wp.addr, wp.len
+        ));
+    }
+    out.push_str("],");
+
     out.push_str(&format!(
         "\"cov\":{{\"enabled\":{},\"unique\":{},\"total\":{},\"buckets\":[",
         cov_enabled, cov_unique, cov_total
@@ -894,7 +1113,6 @@ fn build_state_json(machine: &Machine, session: &UiSession, q: &StateQuery) -> S
     }
     out.push_str("]},");
 
-    // Hart registers & CSRs
     out.push_str(&format!(
         "\"hart\":{{\"id\":{},\"pc\":\"{:#010x}\",\"pc_u32\":{},\"priv\":\"{}\",\"regs\":[",
         hart.hart_id,
@@ -974,7 +1192,6 @@ fn build_state_json(machine: &Machine, session: &UiSession, q: &StateQuery) -> S
     }
     out.push_str("]},");
 
-    // PLIC status flags (read-only checks without mutating alarms/queues)
     out.push_str(&format!(
         "\"plic\":{{\"virtio_blk\":{},\"virtio_rng\":{},\"virtio_9p\":{},\"virtio_net\":{},\"uart\":{},\"rtc\":{}}},",
         machine.bus.virtio.irq_pending(),
@@ -985,16 +1202,13 @@ fn build_state_json(machine: &Machine, session: &UiSession, q: &StateQuery) -> S
         machine.bus.rtc.irq_enabled && machine.bus.rtc.irq_status,
     ));
 
-    // Disassembly window starting at hart.pc
     out.push_str("\"disasm\":[");
     append_disasm_json(&mut out, hart, &machine.bus.ram, &session.breakpoints);
     out.push_str("],");
 
-    // Memory hex dump
     append_mem_json(&mut out, hart, &machine.bus.ram, q);
     out.push(',');
 
-    // Incremental UART text + events
     out.push_str(&format!(
         "\"uart\":{{\"start\":{u_start},\"end\":{u_end},\"text\":\""
     ));
@@ -1067,6 +1281,11 @@ fn append_mem_json(out: &mut String, hart: &Hart, ram: &[u8], q: &StateQuery) {
     } else {
         PRIV_MACHINE
     };
+    let walk = if q.mem_virt {
+        hart.mmu.peek_walk_details(q.mem_addr, hart.csr.satp, ram)
+    } else {
+        None
+    };
     let pa = if q.mem_virt {
         hart.mmu
             .peek_translate(q.mem_addr, eff_priv, hart.csr.satp, ram)
@@ -1097,8 +1316,25 @@ fn append_mem_json(out: &mut String, hart: &Hart, ram: &[u8], q: &StateQuery) {
         }
     }
     let pa_disp = pa.unwrap_or(0);
+    let pte_str = match walk {
+        Some((_, pte_pa, pte, superp)) => format!(
+            "{} PTE@{:#010x}={:#010x} [{}{}{}{}{}{}{}{}]",
+            if superp { "4MiB" } else { "4KiB" },
+            pte_pa,
+            pte,
+            if (pte & 1) != 0 { 'V' } else { '-' },
+            if (pte & 2) != 0 { 'R' } else { '-' },
+            if (pte & 4) != 0 { 'W' } else { '-' },
+            if (pte & 8) != 0 { 'X' } else { '-' },
+            if (pte & 16) != 0 { 'U' } else { '-' },
+            if (pte & 32) != 0 { 'G' } else { '-' },
+            if (pte & 64) != 0 { 'A' } else { '-' },
+            if (pte & 128) != 0 { 'D' } else { '-' },
+        ),
+        None => String::new(),
+    };
     out.push_str(&format!(
-        "\"mem\":{{\"addr\":{},\"virt\":{},\"pa\":\"{pa_disp:#010x}\",\"ok\":{ok},\"hex\":\"{hex}\"}}",
+        "\"mem\":{{\"addr\":{},\"virt\":{},\"pa\":\"{pa_disp:#010x}\",\"pte\":\"{pte_str}\",\"ok\":{ok},\"hex\":\"{hex}\"}}",
         q.mem_addr, q.mem_virt
     ));
 }
@@ -1171,6 +1407,18 @@ fn push_json_escaped(out: &mut String, s: &str) {
     }
 }
 
+fn decode_hex_loose(s: &str) -> Option<Vec<u8>> {
+    let cleaned: String = s.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    if cleaned.is_empty() || (cleaned.len() & 1) != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(cleaned.len() / 2);
+    for i in (0..cleaned.len()).step_by(2) {
+        out.push(u8::from_str_radix(&cleaned[i..i + 2], 16).ok()?);
+    }
+    Some(out)
+}
+
 fn query_param(query: &str, key: &str) -> Option<String> {
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
@@ -1215,11 +1463,60 @@ fn parse_u32_flex(s: &str) -> Option<u32> {
     }
 }
 
+/// Finds top-level JSON object key `key` while skipping string literals and nested objects/arrays.
+fn find_json_field_value<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let bytes = json.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b'"' => {
+                let start = i + 1;
+                i += 1;
+                let mut esc = false;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if esc {
+                        esc = false;
+                    } else if b == b'\\' {
+                        esc = true;
+                    } else if b == b'"' {
+                        break;
+                    }
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return None;
+                }
+                let raw_str = &json[start..i];
+                i += 1;
+                if depth == 1 && raw_str == key {
+                    let mut j = i;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b':' {
+                        return Some(json[j + 1..].trim_start());
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
 fn json_get_str(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let pos = json.find(&needle)?;
-    let rest = json[pos + needle.len()..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = find_json_field_value(json, key)?;
     let rest = rest.strip_prefix('"')?;
     let mut out = String::new();
     let mut chars = rest.chars();
@@ -1256,12 +1553,20 @@ fn json_get_str(json: &str, key: &str) -> Option<String> {
 }
 
 fn json_get_u64(json: &str, key: &str) -> Option<u64> {
-    let needle = format!("\"{key}\"");
-    let pos = json.find(&needle)?;
-    let rest = json[pos + needle.len()..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = find_json_field_value(json, key)?;
     let end = rest
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(rest.len());
     rest[..end].parse::<u64>().ok()
+}
+
+fn json_get_bool(json: &str, key: &str) -> Option<bool> {
+    let rest = find_json_field_value(json, key)?;
+    if rest.starts_with("true") {
+        Some(true)
+    } else if rest.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
 }

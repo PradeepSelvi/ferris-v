@@ -44,6 +44,7 @@ pub enum NonDetEvent {
 pub struct ReplayTape {
     pub mode: ReplayMode,
     pub events: Vec<NonDetEvent>,
+    pub event_base_idx: usize,
     pub cursor: ReplayCursor,
 }
 
@@ -58,6 +59,7 @@ impl ReplayTape {
         Self {
             mode: ReplayMode::Record,
             events: Vec::new(),
+            event_base_idx: 0,
             cursor: ReplayCursor::default(),
         }
     }
@@ -67,7 +69,32 @@ impl ReplayTape {
         Self {
             mode: ReplayMode::Replay,
             events,
+            event_base_idx: 0,
             cursor: ReplayCursor::default(),
+        }
+    }
+
+    /// Total logical event count including any pruned prefix events.
+    #[inline(always)]
+    pub fn total_event_count(&self) -> usize {
+        self.event_base_idx.saturating_add(self.events.len())
+    }
+
+    #[inline(always)]
+    fn get_event(&self, abs_idx: usize) -> Option<&NonDetEvent> {
+        abs_idx
+            .checked_sub(self.event_base_idx)
+            .and_then(|rel| self.events.get(rel))
+    }
+
+    /// Drops retained events strictly before absolute index `abs_idx` while keeping cursors valid.
+    pub fn prune_before(&mut self, abs_idx: usize) {
+        if let Some(rel) = abs_idx.checked_sub(self.event_base_idx) {
+            let drop_n = rel.min(self.events.len());
+            if drop_n > 0 {
+                self.events.drain(..drop_n);
+                self.event_base_idx += drop_n;
+            }
         }
     }
 
@@ -91,7 +118,7 @@ impl ReplayTape {
                 let byte = poll_live();
                 if let Some(b) = byte {
                     self.events.push(NonDetEvent::UartRx { seq, byte: b });
-                    self.cursor.event_idx = self.events.len();
+                    self.cursor.event_idx = self.total_event_count();
                 }
                 byte
             }
@@ -99,11 +126,12 @@ impl ReplayTape {
                 let seq = self.cursor.uart_seq;
                 self.cursor.uart_seq = seq.wrapping_add(1);
                 if let Some(NonDetEvent::UartRx { seq: ev_seq, byte }) =
-                    self.events.get(self.cursor.event_idx)
+                    self.get_event(self.cursor.event_idx)
                 {
                     if *ev_seq == seq {
+                        let out = *byte;
                         self.cursor.event_idx += 1;
-                        return Some(*byte);
+                        return Some(out);
                     }
                 }
                 None
@@ -124,24 +152,25 @@ impl ReplayTape {
                 self.cursor.rtc_seq = seq.wrapping_add(1);
                 let ns = read_live();
                 self.events.push(NonDetEvent::RtcHostNs { seq, ns });
-                self.cursor.event_idx = self.events.len();
+                self.cursor.event_idx = self.total_event_count();
                 ns
             }
             ReplayMode::Replay => {
                 let seq = self.cursor.rtc_seq;
                 self.cursor.rtc_seq = seq.wrapping_add(1);
                 if let Some(NonDetEvent::RtcHostNs { seq: ev_seq, ns }) =
-                    self.events.get(self.cursor.event_idx)
+                    self.get_event(self.cursor.event_idx)
                 {
                     if *ev_seq == seq {
+                        let out = *ns;
                         self.cursor.event_idx += 1;
-                        return *ns;
+                        return out;
                     }
                 }
                 for (idx, ev) in self.events.iter().enumerate() {
                     if let NonDetEvent::RtcHostNs { seq: ev_seq, ns } = ev {
                         if *ev_seq == seq {
-                            self.cursor.event_idx = idx + 1;
+                            self.cursor.event_idx = self.event_base_idx + idx + 1;
                             return *ns;
                         }
                     }
@@ -172,18 +201,19 @@ impl ReplayTape {
                     seq,
                     bytes: buf.clone(),
                 });
-                self.cursor.event_idx = self.events.len();
+                self.cursor.event_idx = self.total_event_count();
                 buf
             }
             ReplayMode::Replay => {
                 let seq = self.cursor.rng_seq;
                 self.cursor.rng_seq = seq.wrapping_add(1);
                 if let Some(NonDetEvent::VirtioRng { seq: ev_seq, bytes }) =
-                    self.events.get(self.cursor.event_idx)
+                    self.get_event(self.cursor.event_idx)
                 {
                     if *ev_seq == seq && bytes.len() == len {
+                        let out = bytes.clone();
                         self.cursor.event_idx += 1;
-                        return bytes.clone();
+                        return out;
                     }
                 }
                 vec![0u8; len]
@@ -209,7 +239,7 @@ impl ReplayTape {
                 seq,
                 frame: frame.to_vec(),
             });
-            self.cursor.event_idx = self.events.len();
+            self.cursor.event_idx = self.total_event_count();
         }
     }
 
@@ -220,11 +250,12 @@ impl ReplayTape {
             return None;
         }
         if let Some(NonDetEvent::VirtioNetRx { seq: ev_seq, frame }) =
-            self.events.get(self.cursor.event_idx)
+            self.get_event(self.cursor.event_idx)
         {
             if *ev_seq == seq {
+                let out = frame.clone();
                 self.cursor.event_idx += 1;
-                return Some(frame.clone());
+                return Some(out);
             }
         }
         None
@@ -338,6 +369,7 @@ pub struct TimeTravelEngine {
     checkpoint_interval: u64,
     last_ckpt_instret: u64,
     pub recorded_max_instret: u64,
+    pub prune_old_events: bool,
 }
 
 impl TimeTravelEngine {
@@ -363,6 +395,7 @@ impl TimeTravelEngine {
             checkpoint_interval: checkpoint_interval.max(1),
             last_ckpt_instret: start_instret,
             recorded_max_instret: start_instret,
+            prune_old_events: false,
         }
     }
 
@@ -393,7 +426,7 @@ impl TimeTravelEngine {
         if cur >= self.recorded_max_instret {
             if bus.recorder.mode == ReplayMode::Replay {
                 bus.recorder.mode = ReplayMode::Record;
-                bus.recorder.cursor.event_idx = bus.recorder.events.len();
+                bus.recorder.cursor.event_idx = bus.recorder.total_event_count();
             }
             self.recorded_max_instret = cur;
         } else {
@@ -414,8 +447,15 @@ impl TimeTravelEngine {
         if cur >= latest && cur.saturating_sub(self.last_ckpt_instret) >= self.checkpoint_interval {
             self.timeline.capture(harts, bus);
             self.cursors.push_back((cur, bus.recorder.cursor));
+            let mut evicted = false;
             while self.cursors.len() > self.max_checkpoints {
                 self.cursors.pop_front();
+                evicted = true;
+            }
+            if evicted && self.prune_old_events {
+                if let Some((_, oldest_cur)) = self.cursors.front() {
+                    bus.recorder.prune_before(oldest_cur.event_idx);
+                }
             }
             self.last_ckpt_instret = cur;
         }
