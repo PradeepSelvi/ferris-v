@@ -1,4 +1,4 @@
-﻿use std::fs;
+use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc;
@@ -457,7 +457,8 @@ fn elf32_loader_and_tohost_termination() {
     sh_str[20..24].copy_from_slice(&(strtab.len() as u32).to_le_bytes());
     elf_bytes.extend_from_slice(&sh_str);
 
-    let uart = Uart8250::new_headless(None, None);
+    let mut uart = Uart8250::new_headless(None, None);
+    uart.ui_quiet = true;
     let mut bus = Bus::with_ram_size(1024 * 1024, uart);
     let info = elf::load_elf(&mut bus, &elf_bytes).unwrap();
     assert_eq!(info.entry, RAM_BASE);
@@ -726,7 +727,8 @@ fn rvc_compressed_execution_and_cross_boundary_32bit_fetch() {
 
 #[test]
 fn plic_and_virtio_blk_read_write_roundtrip() {
-    let uart = Uart8250::new_headless(None, None);
+    let mut uart = Uart8250::new_headless(None, None);
+    uart.ui_quiet = true;
     let mut bus = Bus::with_ram_size(1024 * 1024, uart);
     let mut disk = vec![0u8; 4096];
     disk[512..516].copy_from_slice(b"BOOT");
@@ -3262,7 +3264,8 @@ fn ui_run_to_and_watchpoint_stop_within_large_batch() {
         enc_i(99, 0, 0, 11, 0x13),   // 0x8000_0020: li x11, 99 (run_to target)
         enc_j(0, 0),                 // 0x8000_0024: j .
     ];
-    let uart = Uart8250::new_headless(None, None);
+    let mut uart = Uart8250::new_headless(None, None);
+    uart.ui_quiet = true;
     let mut bus = Bus::with_ram_size(1024 * 1024, uart);
     let mut bytes = Vec::new();
     for inst in prog {
@@ -3405,7 +3408,8 @@ fn ui_free_disasm_browsing_peripherals_and_snapshot_download() {
         enc_r(0x10, 12, 11, 4, 10, 0x33),        // 0x8000_0010: sh2add a0, a1, a2
         enc_j(0, 0),                             // 0x8000_0014: j .
     ];
-    let uart = Uart8250::new_headless(None, None);
+    let mut uart = Uart8250::new_headless(None, None);
+    uart.ui_quiet = true;
     let mut bus = Bus::with_ram_size(1024 * 1024, uart);
     bus.virtio = VirtioBlk::with_disk(vec![0u8; 4096]);
     bus.virtio_net = VirtioNet::with_mode(NetMode::Loopback).unwrap();
@@ -3488,4 +3492,278 @@ fn ui_free_disasm_browsing_peripherals_and_snapshot_download() {
     );
     drop(http);
     let _ = srv.join().unwrap();
+}
+
+#[test]
+fn disasm_bitmanip_and_fpu_variants() {
+    // Zbb / Zbs I-type and R-type bitmanip encodings
+    let clz = enc_i(0x600, 11, 1, 10, 0x13);
+    let ctz = enc_i(0x601, 11, 1, 10, 0x13);
+    let cpop = enc_i(0x602, 11, 1, 10, 0x13);
+    let sext_b = enc_i(0x604, 11, 1, 10, 0x13);
+    let sext_h = enc_i(0x605, 11, 1, 10, 0x13);
+    let orc_b = enc_i(0x287, 11, 5, 10, 0x13);
+    let rev8 = enc_i(0x698, 11, 5, 10, 0x13);
+    let zext_h = enc_r(0x04, 0, 11, 4, 10, 0x33);
+    let bseti = enc_r(0x14, 7, 11, 1, 10, 0x13);
+    let bclri = enc_r(0x24, 5, 11, 1, 10, 0x13);
+    let binvi = enc_r(0x34, 3, 11, 1, 10, 0x13);
+    let bexti = enc_r(0x24, 9, 11, 5, 10, 0x13);
+    let rori = enc_r(0x30, 4, 11, 5, 10, 0x13);
+    let rol = enc_r(0x30, 12, 11, 1, 10, 0x33);
+    let maxu = enc_r(0x05, 12, 11, 7, 10, 0x33);
+
+    assert_eq!(disasm::disassemble(clz, RAM_BASE), "clz a0, a1");
+    assert_eq!(disasm::disassemble(ctz, RAM_BASE), "ctz a0, a1");
+    assert_eq!(disasm::disassemble(cpop, RAM_BASE), "cpop a0, a1");
+    assert_eq!(disasm::disassemble(sext_b, RAM_BASE), "sext.b a0, a1");
+    assert_eq!(disasm::disassemble(sext_h, RAM_BASE), "sext.h a0, a1");
+    assert_eq!(disasm::disassemble(orc_b, RAM_BASE), "orc.b a0, a1");
+    assert_eq!(disasm::disassemble(rev8, RAM_BASE), "rev8 a0, a1");
+    assert_eq!(disasm::disassemble(zext_h, RAM_BASE), "zext.h a0, a1");
+    assert_eq!(disasm::disassemble(bseti, RAM_BASE), "bseti a0, a1, 7");
+    assert_eq!(disasm::disassemble(bclri, RAM_BASE), "bclri a0, a1, 5");
+    assert_eq!(disasm::disassemble(binvi, RAM_BASE), "binvi a0, a1, 3");
+    assert_eq!(disasm::disassemble(bexti, RAM_BASE), "bexti a0, a1, 9");
+    assert_eq!(disasm::disassemble(rori, RAM_BASE), "rori a0, a1, 4");
+    assert_eq!(disasm::disassemble(rol, RAM_BASE), "rol a0, a1, a2");
+    assert_eq!(disasm::disassemble(maxu, RAM_BASE), "maxu a0, a1, a2");
+
+    // RV32F / RV32D mnemonics
+    let fsqrt_s = enc_r(0x2C, 0, 1, 0, 2, 0x53);
+    let fmin_d = enc_r(0x15, 4, 2, 0, 6, 0x53);
+    let fmv_w_x = enc_r(0x78, 0, 10, 0, 3, 0x53);
+    let fclass_s = enc_r(0x70, 0, 1, 1, 10, 0x53);
+    assert_eq!(disasm::disassemble(fsqrt_s, RAM_BASE), "fsqrt.s f2, f1");
+    assert_eq!(disasm::disassemble(fmin_d, RAM_BASE), "fmin.d f6, f2, f4");
+    assert_eq!(disasm::disassemble(fmv_w_x, RAM_BASE), "fmv.w.x f3, a0");
+    assert_eq!(disasm::disassemble(fclass_s, RAM_BASE), "fclass.s a0, f1");
+}
+
+#[test]
+fn ui_json_escaping_save_snap_and_multitab_state_ver() {
+    // UART RX -> TX echo loop so UI JSON unescaping + escaping are both exercised live.
+    let prog = [
+        enc_u(UART_BASE, 1, 0x37), // lui x1, UART_BASE
+        enc_i(5, 1, 4, 2, 0x03),   // 0x8000_0004: lbu x2, 5(UART) (LSR)
+        enc_i(1, 2, 7, 2, 0x13),   // andi x2, x2, 1
+        enc_b(-8, 0, 2, 0),        // beq x2, x0, -8 (poll LSR DR)
+        enc_i(0, 1, 4, 3, 0x03),   // lbu x3, 0(UART) (RBR)
+        enc_s(0, 3, 1, 0, 0x23),   // sb x3, 0(UART) (THR echo)
+        enc_j(-20, 0),             // j 0x8000_0004
+    ];
+    let mut uart = Uart8250::new_headless(None, None);
+    uart.ui_quiet = true;
+    let mut bus = Bus::with_ram_size(1024 * 1024, uart);
+    let mut bytes = Vec::new();
+    for inst in prog {
+        bytes.extend_from_slice(&inst.to_le_bytes());
+    }
+    bus.load_bytes(RAM_BASE, &bytes).unwrap();
+    // Write distinct sentinel bytes at 0x8000_0100 for multi-tab memory checks.
+    bus.load_bytes(RAM_BASE + 0x100, &[0xCA, 0xFE, 0xBA, 0xBE])
+        .unwrap();
+    let mut machine = Machine::new(bus, 1);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+        ui::serve_machine_ui_listener(listener, &mut machine, true).unwrap();
+        machine
+    });
+
+    let req = |s: &mut TcpStream, raw: &[u8]| -> String {
+        s.write_all(raw).unwrap();
+        s.flush().unwrap();
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            assert_eq!(s.read(&mut b).unwrap(), 1);
+            head.push(b[0]);
+        }
+        let hstr = String::from_utf8_lossy(&head);
+        let len: usize = hstr
+            .lines()
+            .find_map(|l| l.strip_prefix("Content-Length: "))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let mut body = vec![0u8; len];
+        s.read_exact(&mut body).unwrap();
+        String::from_utf8(body).unwrap()
+    };
+
+    let mut tab1 = TcpStream::connect(addr).unwrap();
+    let mut tab2 = TcpStream::connect(addr).unwrap();
+
+    // Multi-tab check while paused: each tab queries a different memory address cleanly with ver=0,
+    // and matching state_ver returns `unchanged:true`.
+    let st_t1 = req(
+        &mut tab1,
+        b"GET /api/state?ver=0&mem_addr=0x80000000&mem_len=16 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    let st_t2 = req(
+        &mut tab2,
+        b"GET /api/state?ver=0&mem_addr=0x80000100&mem_len=16 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(!st_t1.contains("\"hex\":\"cafebabe"));
+    assert!(st_t2.contains("\"hex\":\"cafebabe"));
+    let st_t1_cached = req(
+        &mut tab1,
+        b"GET /api/state?ver=1&mem_addr=0x80000000&mem_len=16 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(st_t1_cached.contains("\"unchanged\":true"));
+
+    // Quote & backslash escaped JSON UART payload + run to verify lossless roundtrip.
+    let body_uart = "{\"cmd\":\"uart\",\"data\":\"say \\\"ok\\\"\\\\x\\n\"}";
+    let _ = req(
+        &mut tab1,
+        format!(
+            "POST /api/cmd HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+            body_uart.len(),
+            body_uart
+        )
+        .as_bytes(),
+    );
+    let body_run = "{\"cmd\":\"run\"}";
+    let _ = req(
+        &mut tab1,
+        format!(
+            "POST /api/cmd HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+            body_run.len(),
+            body_run
+        )
+        .as_bytes(),
+    );
+
+    let mut echoed = String::new();
+    for _ in 0..80 {
+        let st = req(
+            &mut tab1,
+            b"GET /api/state?ver=0&uart_from=0 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        if st.contains("say \\\"ok\\\"\\\\x\\n") {
+            echoed = st;
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        echoed.contains("say \\\"ok\\\"\\\\x\\n"),
+        "unexpected echoed state: {echoed}"
+    );
+
+    // Pause, trigger server-side save_snap, verify FVSNAP03 written to disk.
+    let body_pause = "{\"cmd\":\"pause\"}";
+    let _ = req(
+        &mut tab1,
+        format!(
+            "POST /api/cmd HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+            body_pause.len(),
+            body_pause
+        )
+        .as_bytes(),
+    );
+    let snap_path = std::env::temp_dir().join("ferris_v_phase_d_save_snap.snap");
+    let snap_str = snap_path.to_string_lossy().replace('\\', "\\\\");
+    let body_save = format!("{{\"cmd\":\"save_snap\",\"path\":\"{snap_str}\"}}");
+    let _ = req(
+        &mut tab1,
+        format!(
+            "POST /api/cmd HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+            body_save.len(),
+            body_save
+        )
+        .as_bytes(),
+    );
+    let saved_bytes = fs::read(&snap_path).unwrap();
+    let _ = fs::remove_file(&snap_path);
+    assert!(saved_bytes.starts_with(b"FVSNAP03"));
+
+    let body_quit = "{\"cmd\":\"quit\"}";
+    let _ = req(
+        &mut tab1,
+        format!(
+            "POST /api/cmd HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+            body_quit.len(),
+            body_quit
+        )
+        .as_bytes(),
+    );
+    drop(tab1);
+    drop(tab2);
+    let _ = srv.join().unwrap();
+}
+
+#[test]
+fn phase_e_code_page_bitmap_smc_and_watchpoint_coverage_batch() {
+    use rv32ima_rs::cpu::Watchpoint;
+
+    // Code page 0 (0x8000_0000) stores data into non-code page 16 (0x8001_0000),
+    // verifying `block_page_gen[16]` is untouched and page 0 catches self-modifying code.
+    let new_inst = enc_i(77, 0, 0, 12, 0x13); // li x12, 77
+    let prog = [
+        enc_u(0x8001_0000, 2, 0x37), // 0x8000_0000: lui x2, 0x80010 (non-code data page)
+        enc_i(42, 0, 0, 10, 0x13),   // 0x8000_0004: li x10, 42
+        enc_s(0, 10, 2, 2, 0x23),    // 0x8000_0008: sw x10, 0(x2) -> data store only
+        enc_u(0x8000_0000, 3, 0x37), // 0x8000_000c: lui x3, 0x80000 (code page)
+        enc_u(new_inst & 0xFFFF_F000, 4, 0x37),
+        enc_i((new_inst & 0xFFF) as i32, 4, 0, 4, 0x13),
+        enc_s(0x20, 4, 3, 2, 0x23), // 0x8000_0018: sw x4, 0x20(x3) -> SMC at 0x8000_0020
+        enc_j(0, 0),                // 0x8000_001c: spacer/fallthrough
+        enc_i(1, 0, 0, 12, 0x13),   // 0x8000_0020: overwritten with `li x12, 77`
+        enc_i(0, 0, 0, 11, 0x13),   // 0x8000_0024: nop
+    ];
+    let (mut cpu, _) = make_cpu(&prog);
+    cpu.hart.coverage = Some(Box::new(CoverageMap::new()));
+    // Replace opcode 0x8000_001c with `j +4` (to 0x8000_0020) so both SMC and CoverageMap trigger
+    cpu.bus.write32(RAM_BASE + 0x1c, enc_j(4, 0)).unwrap();
+    // Step 1 cycle to clear initial `poll_tick == 255`, then run block batch with CoverageMap active.
+    cpu.run_steps(1);
+    let batch_ran = cpu.hart.step_block_batch(&mut cpu.bus, 12, true);
+    assert!(
+        batch_ran > 0,
+        "expected step_block_batch to run with CoverageMap active"
+    );
+    assert_eq!(
+        cpu.bus.block_page_gen[16], 0,
+        "non-code page store must not bump gen"
+    );
+    assert_eq!(
+        cpu.bus.code_page_bitmap[16 >> 6] & (1u64 << (16 & 63)),
+        0,
+        "non-code page must not be marked as code page"
+    );
+    assert!(
+        cpu.bus.block_page_gen[0] > 0,
+        "SMC on code page 0 must bump block_page_gen"
+    );
+    // Finish remaining instructions to 0x8000_0028 and verify SMC result + coverage
+    cpu.run_steps(4);
+    assert_eq!(cpu.reg(12), 77);
+    let cov = cpu.hart.coverage.as_ref().unwrap();
+    assert!(cov.total_edges >= 1 && cov.unique_edges >= 1);
+
+    // Watchpoint inside `step_block_batch`: must trigger `hit_watchpoint` on the exact store
+    let wp_prog = [
+        enc_u(0x8001_0000, 2, 0x37),
+        enc_i(9, 0, 0, 10, 0x13),
+        enc_s(0, 10, 2, 2, 0x23), // write watchpoint target
+        enc_i(1, 10, 0, 10, 0x13),
+        enc_j(0, 0),
+    ];
+    let (mut wp_cpu, _) = make_cpu(&wp_prog);
+    wp_cpu.hart.watchpoints.push(Watchpoint {
+        addr: 0x8001_0000,
+        len: 4,
+        kind: 1,
+    });
+    wp_cpu.run_steps(1);
+    let ran = wp_cpu.hart.step_block_batch(&mut wp_cpu.bus, 16, true);
+    assert_eq!(
+        ran, 2,
+        "watchpoint store on 2nd instruction of batch should stop immediately"
+    );
+    assert_eq!(wp_cpu.hart.hit_watchpoint, Some((2, 0x8001_0000)));
 }

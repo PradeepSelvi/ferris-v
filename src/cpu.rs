@@ -341,9 +341,9 @@ impl Hart {
         }
     }
 
-    /// Translates `va` to a physical address (if Sv32 active) and checks PMP.
+    /// Translates `va` assuming Sv32 (`Mmu::is_active`) is already known true, and checks PMP.
     #[inline(always)]
-    fn translate(
+    fn translate_active(
         &mut self,
         bus: &mut Bus,
         va: u32,
@@ -355,20 +355,15 @@ impl Hart {
         } else {
             None
         };
-        let (pa, pmp_page_ok) =
-            if Mmu::is_active(access, self.priv_mode, self.csr.mstatus, self.csr.satp) {
-                self.mmu.translate_checked_fast(
-                    va,
-                    access,
-                    self.priv_mode,
-                    self.csr.mstatus,
-                    self.csr.satp,
-                    &mut bus.ram,
-                    pmp,
-                )?
-            } else {
-                (va, false)
-            };
+        let (pa, pmp_page_ok) = self.mmu.translate_checked_fast(
+            va,
+            access,
+            self.priv_mode,
+            self.csr.mstatus,
+            self.csr.satp,
+            &mut bus.ram,
+            pmp,
+        )?;
         if bus.dirty_tracking && self.mmu.last_ad_write_pa != 0 {
             bus.mark_dirty_pa(self.mmu.last_ad_write_pa, 4);
             self.mmu.last_ad_write_pa = 0;
@@ -377,6 +372,24 @@ impl Hart {
             self.check_pmp(va, pa, size, access)?;
         }
         Ok(pa)
+    }
+
+    /// Translates `va` to a physical address (if Sv32 active) and checks PMP.
+    #[inline(always)]
+    fn translate(
+        &mut self,
+        bus: &mut Bus,
+        va: u32,
+        access: AccessType,
+        size: u32,
+    ) -> Result<u32, Trap> {
+        if Mmu::is_active(access, self.priv_mode, self.csr.mstatus, self.csr.satp) {
+            return self.translate_active(bus, va, access, size);
+        }
+        if self.csr.pmp.is_active() {
+            self.check_pmp(va, va, size, access)?;
+        }
+        Ok(va)
     }
 
     #[inline(always)]
@@ -535,8 +548,6 @@ impl Hart {
             || self.halted
             || self.wfi
             || self.trace
-            || self.coverage.is_some()
-            || !self.watchpoints.is_empty()
             || self.csr.triggers_enabled
             || bus.tohost_value.is_some()
             || bus.syscon_action.is_some()
@@ -612,6 +623,7 @@ impl Hart {
         let isa_flags =
             (self.enable_c as u8) | ((self.enable_f as u8) << 1) | ((self.enable_d as u8) << 2);
         let inhibit_instret = (self.csr.mcountinhibit & 0x4) != 0;
+        let check_wp = !self.watchpoints.is_empty();
         let mut executed = 0usize;
 
         while executed < budget {
@@ -623,14 +635,14 @@ impl Hart {
             let page_gen = bus.block_page_gen[page_idx];
             let global_gen = bus.block_global_gen;
 
-            let cached = bus.block_cache[slot];
-            let blk = if cached.tag_pa == fetch_pa
-                && cached.page_gen == page_gen
-                && cached.epoch == global_gen
-                && cached.isa_flags == isa_flags
-            {
-                cached
-            } else {
+            let hit = {
+                let c = &bus.block_cache[slot];
+                c.tag_pa == fetch_pa
+                    && c.page_gen == page_gen
+                    && c.epoch == global_gen
+                    && c.isa_flags == isa_flags
+            };
+            if !hit {
                 let built = crate::block::build_block(
                     &bus.ram,
                     fetch_pa,
@@ -646,13 +658,14 @@ impl Hart {
                     break;
                 }
                 bus.block_cache[slot] = built;
-                built
-            };
+                bus.mark_code_page(fetch_pa);
+            }
 
-            let count = (blk.len as usize).min(budget - executed);
+            let count = (bus.block_cache[slot].len as usize).min(budget - executed);
+            let has_store = bus.block_cache[slot].has_store;
             let mut trap_or_halt = false;
             for i in 0..count {
-                let inst = blk.insts[i];
+                let inst = bus.block_cache[slot].insts[i];
                 match self.execute_op(bus, inst.op, inst.ir, inst.len as u32) {
                     Ok(next_pc) => {
                         self.pc = next_pc;
@@ -666,11 +679,12 @@ impl Hart {
                         break;
                     }
                 }
-                if blk.has_store
+                if (has_store
                     && (bus.block_page_gen[page_idx] != page_gen
                         || bus.block_global_gen != global_gen
                         || bus.syscon_action.is_some()
-                        || bus.tohost_value.is_some())
+                        || bus.tohost_value.is_some()))
+                    || (check_wp && self.hit_watchpoint.is_some())
                 {
                     if let Some(action) = bus.syscon_action {
                         self.handle_syscon_action(action);
@@ -679,7 +693,7 @@ impl Hart {
                     break;
                 }
             }
-            if trap_or_halt || self.halted {
+            if trap_or_halt || self.halted || self.wfi {
                 break;
             }
         }
@@ -805,6 +819,7 @@ impl Hart {
                     op,
                 };
                 bus.icache_tags[slot] = fetch_pa;
+                bus.mark_code_page(fetch_pa);
             }
             (ir, inst_len, op)
         };
@@ -986,12 +1001,12 @@ impl Hart {
             return bus.read16(va);
         }
         if (va & 0xFFF) <= 0xFFE {
-            let pa = self.translate(bus, va, AccessType::Load, 2)?;
+            let pa = self.translate_active(bus, va, AccessType::Load, 2)?;
             return bus.read16(pa);
         }
         // Unaligned halfword straddling two virtual pages
-        let pa0 = self.translate(bus, va, AccessType::Load, 1)?;
-        let pa1 = self.translate(bus, va.wrapping_add(1), AccessType::Load, 1)?;
+        let pa0 = self.translate_active(bus, va, AccessType::Load, 1)?;
+        let pa1 = self.translate_active(bus, va.wrapping_add(1), AccessType::Load, 1)?;
         let b0 = bus.read8(pa0)? as u16;
         let b1 = bus.read8(pa1)? as u16;
         Ok(b0 | (b1 << 8))
@@ -1012,12 +1027,12 @@ impl Hart {
             return bus.read32(va);
         }
         if (va & 0xFFF) <= 0xFFC {
-            let pa = self.translate(bus, va, AccessType::Load, 4)?;
+            let pa = self.translate_active(bus, va, AccessType::Load, 4)?;
             return bus.read32(pa);
         }
         let mut bytes = [0u8; 4];
         for (i, slot) in bytes.iter_mut().enumerate() {
-            let pa = self.translate(bus, va.wrapping_add(i as u32), AccessType::Load, 1)?;
+            let pa = self.translate_active(bus, va.wrapping_add(i as u32), AccessType::Load, 1)?;
             *slot = bus.read8(pa)?;
         }
         Ok(u32::from_le_bytes(bytes))
@@ -1038,12 +1053,12 @@ impl Hart {
             return bus.write16(va, val);
         }
         if (va & 0xFFF) <= 0xFFE {
-            let pa = self.translate(bus, va, AccessType::Store, 2)?;
+            let pa = self.translate_active(bus, va, AccessType::Store, 2)?;
             return bus.write16(pa, val);
         }
         let bytes = val.to_le_bytes();
-        let pa0 = self.translate(bus, va, AccessType::Store, 1)?;
-        let pa1 = self.translate(bus, va.wrapping_add(1), AccessType::Store, 1)?;
+        let pa0 = self.translate_active(bus, va, AccessType::Store, 1)?;
+        let pa1 = self.translate_active(bus, va.wrapping_add(1), AccessType::Store, 1)?;
         bus.write8(pa0, bytes[0])?;
         bus.write8(pa1, bytes[1])
     }
@@ -1063,12 +1078,12 @@ impl Hart {
             return bus.write32(va, val);
         }
         if (va & 0xFFF) <= 0xFFC {
-            let pa = self.translate(bus, va, AccessType::Store, 4)?;
+            let pa = self.translate_active(bus, va, AccessType::Store, 4)?;
             return bus.write32(pa, val);
         }
         let bytes = val.to_le_bytes();
         for (i, &b) in bytes.iter().enumerate() {
-            let pa = self.translate(bus, va.wrapping_add(i as u32), AccessType::Store, 1)?;
+            let pa = self.translate_active(bus, va.wrapping_add(i as u32), AccessType::Store, 1)?;
             bus.write8(pa, b)?;
         }
         Ok(())
@@ -2217,6 +2232,36 @@ impl Machine {
                 } else {
                     self.harts[0].step_with(&mut self.bus, true);
                     done += 1;
+                    if self.harts[0].wfi && !self.harts[0].halted && done < quantum {
+                        let until_poll = 255usize.saturating_sub(self.harts[0].poll_tick as usize);
+                        let mut skip = (quantum - done).min(until_poll);
+                        if self.harts[0].csr.mie != 0 {
+                            if (self.harts[0].csr.mie & MIP_MTIP) != 0 {
+                                let cmp = self.bus.clint.mtimecmps[0];
+                                if self.bus.clint.mtime < cmp {
+                                    skip = skip.min((cmp - self.bus.clint.mtime) as usize);
+                                } else {
+                                    skip = 0;
+                                }
+                            }
+                            if (self.harts[0].csr.mie & MIP_STIP) != 0
+                                && (self.harts[0].csr.menvcfgh & MENVCFGH_STCE) != 0
+                            {
+                                let scmp = self.harts[0].csr.stimecmp;
+                                if self.bus.clint.mtime < scmp {
+                                    skip = skip.min((scmp - self.bus.clint.mtime) as usize);
+                                } else {
+                                    skip = 0;
+                                }
+                            }
+                        }
+                        if skip > 0 {
+                            self.harts[0].poll_tick =
+                                self.harts[0].poll_tick.wrapping_add(skip as u8);
+                            self.bus.clint.tick(skip as u64);
+                            done += skip;
+                        }
+                    }
                 }
             }
             return;

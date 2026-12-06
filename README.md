@@ -307,7 +307,7 @@ flowchart LR
 
 | Check | Scope | Result |
 | :--- | :--- | :--- |
-| **`cargo test`** (Windows & WSL `rustc 1.75.0`) | Integration suite (`tests/isa_tests.rs`) + library doc-test (`src/lib.rs`) | **42 / 42** passed + **1 / 1** doc-test passed |
+| **`cargo test`** (Windows & WSL `rustc 1.75.0`) | Integration suite (`tests/isa_tests.rs`) + library doc-test (`src/lib.rs`) | **45 / 45** passed + **1 / 1** doc-test passed |
 | **`cargo clippy --all-targets -- -D warnings`** | Strict linting on Windows (`rustc 1.99.1`) & Linux (`rustc 1.75.0`) | **0 warnings** |
 | **`cargo fmt --all -- --check`** | Workspace formatting check | **Passed** |
 | **Official `riscv-tests` ISA Suite** | `rv32{ui,um,ua,uc,uf,ud,mi,si}-(p\|v)-*` (`--tohost --ext-c --ext-d`) | **180 / 180** ELFs passed |
