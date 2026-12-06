@@ -3231,3 +3231,125 @@ fn replay_tape_bounded_pruning_and_time_travel() {
     assert_eq!(harts[0].reg(10), expected_x10);
     assert_eq!(harts[0].reg(11), expected_x11);
 }
+
+#[test]
+fn uart_ui_quiet_and_buffered_flush() {
+    let mut uart = Uart8250::new_headless(None, None);
+    let tap = uart.attach_ui_tap();
+    uart.ui_quiet = true;
+    for &b in b"Linux boot OK\n" {
+        uart.write8(0, b);
+    }
+    let (_, end_seq, bytes) = tap.read_tx_since(0);
+    assert_eq!(end_seq, 14);
+    assert_eq!(bytes, b"Linux boot OK\n");
+    uart.flush_stdout();
+}
+
+#[test]
+fn ui_run_to_and_watchpoint_stop_within_large_batch() {
+    // x10 counts iterations 0..40; when x10 == 5 it stores x10 to 0x8001_0000.
+    // Tests multi-step 2048-cycle UI batch stopping precisely on write watchpoint & run_to.
+    let prog = [
+        enc_u(0x8001_0000, 2, 0x37), // 0x8000_0000: lui x2, 0x80010
+        enc_i(0, 0, 0, 10, 0x13),    // 0x8000_0004: li x10, 0
+        enc_i(5, 0, 0, 3, 0x13),     // 0x8000_0008: li x3, 5
+        enc_i(40, 0, 0, 4, 0x13),    // 0x8000_000c: li x4, 40
+        enc_i(1, 10, 0, 10, 0x13),   // 0x8000_0010: addi x10, x10, 1 (loop head)
+        enc_b(8, 3, 10, 1),          // 0x8000_0014: bne x10, x3, +8 (skip sw)
+        enc_s(0, 10, 2, 2, 0x23),    // 0x8000_0018: sw x10, 0(x2) -> watchpoint hit
+        enc_b(-12, 4, 10, 1),        // 0x8000_001c: bne x10, x4, -12 (loop)
+        enc_i(99, 0, 0, 11, 0x13),   // 0x8000_0020: li x11, 99 (run_to target)
+        enc_j(0, 0),                 // 0x8000_0024: j .
+    ];
+    let uart = Uart8250::new_headless(None, None);
+    let mut bus = Bus::with_ram_size(1024 * 1024, uart);
+    let mut bytes = Vec::new();
+    for inst in prog {
+        bytes.extend_from_slice(&inst.to_le_bytes());
+    }
+    bus.load_bytes(RAM_BASE, &bytes).unwrap();
+    let mut machine = Machine::new(bus, 1);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+        ui::serve_machine_ui_listener(listener, &mut machine, true).unwrap();
+        machine
+    });
+
+    let mut http = TcpStream::connect(addr).unwrap();
+    let req = |s: &mut TcpStream, raw: &[u8]| -> String {
+        s.write_all(raw).unwrap();
+        s.flush().unwrap();
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            assert_eq!(s.read(&mut b).unwrap(), 1);
+            head.push(b[0]);
+        }
+        let hstr = String::from_utf8_lossy(&head);
+        let len: usize = hstr
+            .lines()
+            .find_map(|l| l.strip_prefix("Content-Length: "))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let mut body = vec![0u8; len];
+        s.read_exact(&mut body).unwrap();
+        String::from_utf8(body).unwrap()
+    };
+    let post_cmd = |s: &mut TcpStream, body: &str| {
+        let _ = req(
+            s,
+            format!(
+                "POST /api/cmd HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .as_bytes(),
+        );
+    };
+    let wait_paused = |s: &mut TcpStream| -> String {
+        for _ in 0..80 {
+            let st = req(
+                s,
+                b"GET /api/state?ver=0&uart_from=0 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            );
+            if st.contains("\"running\":false") {
+                return st;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("timed out waiting for UI pause");
+    };
+
+    post_cmd(
+        &mut http,
+        "{\"cmd\":\"add_watch\",\"kind\":\"w\",\"addr\":\"0x80010000\"}",
+    );
+    post_cmd(&mut http, "{\"cmd\":\"run\"}");
+    let st_wp = wait_paused(&mut http);
+    assert!(st_wp.contains("\"pc\":\"0x8000001c\""));
+    assert!(st_wp.contains("Watchpoint"));
+
+    post_cmd(&mut http, "{\"cmd\":\"run_to\",\"addr\":\"0x80000020\"}");
+    let st_to = wait_paused(&mut http);
+    assert!(st_to.contains("\"pc\":\"0x80000020\""));
+
+    let body_quit = "{\"cmd\":\"quit\"}";
+    let _ = req(
+        &mut http,
+        format!(
+            "POST /api/cmd HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+            body_quit.len(),
+            body_quit
+        )
+        .as_bytes(),
+    );
+    drop(http);
+    let m = srv.join().unwrap();
+    assert_eq!(m.harts[0].pc, 0x8000_0020);
+    assert_eq!(m.harts[0].reg(10), 40);
+}

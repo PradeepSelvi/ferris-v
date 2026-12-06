@@ -332,8 +332,21 @@ let memVirt = false;
 let lastState = null;
 let termAutoScroll = true;
 
-// Cache DOM keys so paused polls avoid DOM replacement / selection loss.
-let domCache = { regs: "", disasm: "", mem: "", csr: "", pmp: "", cov: "", events: "" };
+// Cache DOM values/markup so redundant polls avoid layout thrash and selection loss.
+const domCache = Object.create(null);
+function patchHtml(key, id, html) {
+  if (domCache[key] !== html) {
+    domCache[key] = html;
+    document.getElementById(id).innerHTML = html;
+  }
+}
+function patchText(key, id, txt) {
+  const s = String(txt);
+  if (domCache[key] !== s) {
+    domCache[key] = s;
+    document.getElementById(id).textContent = s;
+  }
+}
 
 const termEl = document.getElementById("uart-term");
 let termState = { esc: "", fg: null, bold: false };
@@ -525,6 +538,7 @@ function renderState(s) {
 
   lastState = s;
   window._running = s.running;
+  pollDelayMs = (s.running && !s.wfi && !s.halted) ? 75 : 220;
 
   const exts = [];
   if (s.exts.c) exts.push("C");
@@ -533,28 +547,35 @@ function renderState(s) {
   if (s.exts.b) exts.push("B");
   if (s.exts.zicond) exts.push("Zicond");
   if (s.exts.custom) exts.push("Custom");
-  document.getElementById("pill-arch").textContent =
-    s.machine.toUpperCase() + " · RV32IMA" + exts.join("") + (s.smp > 1 ? " ×" + s.smp : "");
+  patchText(
+    "arch",
+    "pill-arch",
+    s.machine.toUpperCase() + " · RV32IMA" + exts.join("") + (s.smp > 1 ? " ×" + s.smp : "")
+  );
 
   const stPill = document.getElementById("pill-status");
   const runBtn = document.getElementById("btn-run");
+  let statusTxt = "❚❚ PAUSED", statusCls = "pill pause", runTxt = "▶ Run", runCls = "primary";
   if (s.halted) {
-    stPill.className = "pill halt"; stPill.textContent = "■ HALTED";
-    runBtn.textContent = "▶ Run"; runBtn.className = "primary";
+    statusTxt = "■ HALTED"; statusCls = "pill halt";
   } else if (s.running && s.wfi) {
-    stPill.className = "pill wfi"; stPill.textContent = "☾ WFI IDLE";
-    runBtn.textContent = "⏸ Pause"; runBtn.className = "warn";
+    statusTxt = "☾ WFI IDLE"; statusCls = "pill wfi"; runTxt = "⏸ Pause"; runCls = "warn";
   } else if (s.running) {
-    stPill.className = "pill run"; stPill.textContent = "● RUNNING";
-    runBtn.textContent = "⏸ Pause"; runBtn.className = "warn";
-  } else {
-    stPill.className = "pill pause"; stPill.textContent = "❚❚ PAUSED";
-    runBtn.textContent = "▶ Run"; runBtn.className = "primary";
+    statusTxt = "● RUNNING"; statusCls = "pill run"; runTxt = "⏸ Pause"; runCls = "warn";
+  }
+  if (domCache.statusKey !== statusCls + statusTxt) {
+    domCache.statusKey = statusCls + statusTxt;
+    stPill.className = statusCls; stPill.textContent = statusTxt;
+    runBtn.textContent = runTxt; runBtn.className = runCls;
   }
 
   const pPill = document.getElementById("pill-priv");
-  pPill.textContent = s.hart.priv + "-MODE";
-  pPill.className = "pill priv" + s.hart.priv;
+  patchText("privTxt", "pill-priv", s.hart.priv + "-MODE");
+  const privCls = "pill priv" + s.hart.priv;
+  if (domCache.privCls !== privCls) {
+    domCache.privCls = privCls;
+    pPill.className = privCls;
+  }
 
   const selH = document.getElementById("sel-hart");
   if (s.smp > 1) {
@@ -572,21 +593,21 @@ function renderState(s) {
     selH.style.display = "none";
   }
 
-  document.getElementById("st-pc").textContent = s.hart.pc;
-  document.getElementById("st-mips").textContent = s.mips.toFixed(2) + " MIPS";
-  document.getElementById("st-instret").textContent = s.instret.toLocaleString();
-  document.getElementById("st-mtime").textContent = s.mtime.toLocaleString();
+  patchText("stPc", "st-pc", s.hart.pc);
+  patchText("stMips", "st-mips", s.mips.toFixed(2) + " MIPS");
+  patchText("stInst", "st-instret", s.instret.toLocaleString());
+  patchText("stMtime", "st-mtime", s.mtime.toLocaleString());
 
   const slider = document.getElementById("tt-slider");
   slider.min = s.tt.oldest;
   slider.max = Math.max(s.tt.oldest, s.tt.max);
   if (document.activeElement !== slider) slider.value = s.total_instret;
-  document.getElementById("tt-oldest").textContent = s.tt.oldest.toLocaleString();
-  document.getElementById("tt-max").textContent = s.tt.max.toLocaleString();
-  document.getElementById("tt-meta").textContent = s.tt.checkpoints + " ckpts";
-  document.getElementById("cow-meta").textContent = s.cow.ready
+  patchText("ttOld", "tt-oldest", s.tt.oldest.toLocaleString());
+  patchText("ttMax", "tt-max", s.tt.max.toLocaleString());
+  patchText("ttMeta", "tt-meta", s.tt.checkpoints + " ckpts");
+  patchText("cowMeta", "cow-meta", s.cow.ready
     ? ("CoW: ready (" + s.cow.last_restored_pages + "p)")
-    : "CoW: off";
+    : "CoW: off");
 
   document.getElementById("btn-blk").classList.toggle("active", s.block_cache);
   document.getElementById("btn-cov").classList.toggle("active", s.cov.enabled);
@@ -600,10 +621,7 @@ function renderState(s) {
       + `<span class="reg-name"><b>${ABI[i]}</b> x${i}</span>`
       + `<span class="reg-val${v === 0 ? " zero" : ""}">${hex32(v)}</span></div>`;
   }
-  if (domCache.regs !== rHtml) {
-    domCache.regs = rHtml;
-    document.getElementById("reg-grid").innerHTML = rHtml;
-  }
+  patchHtml("regs", "reg-grid", rHtml);
 
   const fpuSec = document.getElementById("fpu-section");
   if (s.exts.f || s.exts.d) {
@@ -612,7 +630,7 @@ function renderState(s) {
     for (let i = 0; i < 32; i++) {
       fHtml += `<div class="reg-cell"><span class="reg-name">f${i}</span><span class="reg-val">${s.hart.fprs[i]}</span></div>`;
     }
-    document.getElementById("fpu-grid").innerHTML = fHtml;
+    patchHtml("fpu", "fpu-grid", fHtml);
   } else {
     fpuSec.style.display = "none";
   }
@@ -623,15 +641,21 @@ function renderState(s) {
     ["MPRV", (ms >> 17) & 1], ["SUM", (ms >> 18) & 1], ["MXR", (ms >> 19) & 1],
     ["TVM", (ms >> 20) & 1], ["TW", (ms >> 21) & 1], ["TSR", (ms >> 22) & 1]
   ];
-  document.getElementById("mstatus-flags").innerHTML =
-    mflags.map(([n, on]) => `<span class="flag${on ? " on" : ""}">${n}</span>`).join("");
+  patchHtml(
+    "mflags",
+    "mstatus-flags",
+    mflags.map(([n, on]) => `<span class="flag${on ? " on" : ""}">${n}</span>`).join("")
+  );
 
   const pflags = [
     ["blk", s.plic.virtio_blk], ["rng", s.plic.virtio_rng], ["9p", s.plic.virtio_9p],
     ["net", s.plic.virtio_net], ["uart", s.plic.uart], ["rtc", s.plic.rtc]
   ];
-  document.getElementById("plic-flags").innerHTML =
-    pflags.map(([n, on]) => `<span class="flag${on ? " on" : ""}">${n}</span>`).join("");
+  patchHtml(
+    "pflags",
+    "plic-flags",
+    pflags.map(([n, on]) => `<span class="flag${on ? " on" : ""}">${n}</span>`).join("")
+  );
 
   const c = s.hart.csrs;
   const rows = [
@@ -646,44 +670,39 @@ function renderState(s) {
   const csrHtml = rows.map(
     ([k, v]) => `<div class="kv-row"><span class="kv-k">${k}</span><span class="kv-v">${v}</span></div>`
   ).join("");
-  if (domCache.csr !== csrHtml) {
-    domCache.csr = csrHtml;
-    document.getElementById("csr-list").innerHTML = csrHtml;
-  }
+  patchHtml("csr", "csr-list", csrHtml);
 
   const pmpHtml = s.hart.pmp.map(
     p => `<tr><td>${p.idx}</td><td>${p.mode}</td><td>${p.perms}</td><td>${p.lo}–${p.hi}</td></tr>`
   ).join("");
-  if (domCache.pmp !== pmpHtml) {
-    domCache.pmp = pmpHtml;
-    document.getElementById("pmp-body").innerHTML = pmpHtml;
-  }
+  patchHtml("pmp", "pmp-body", pmpHtml);
 
   // Watchpoints + Coverage + Events
-  document.getElementById("wp-list").innerHTML = s.watchpoints.length
-    ? s.watchpoints.map(w => `<span class="flag on">${w.kind} @ ${w.addr}</span>`).join("")
-    : `<span class="kbd-hint">(none)</span>`;
+  patchHtml(
+    "wp",
+    "wp-list",
+    s.watchpoints.length
+      ? s.watchpoints.map(w => `<span class="flag on">${w.kind} @ ${w.addr}</span>`).join("")
+      : `<span class="kbd-hint">(none)</span>`
+  );
 
-  document.getElementById("cov-stats").innerHTML =
+  patchHtml(
+    "covStats",
+    "cov-stats",
     `<div class="kv-row"><span class="kv-k">State</span><span class="kv-v">${s.cov.enabled ? "ACTIVE" : "OFF (click 📊 Cov)"}</span></div>`
     + `<div class="kv-row"><span class="kv-k">Unique Edges</span><span class="kv-v">${s.cov.unique.toLocaleString()} / 65,536</span></div>`
-    + `<div class="kv-row"><span class="kv-k">Total Transitions</span><span class="kv-v">${s.cov.total.toLocaleString()}</span></div>`;
+    + `<div class="kv-row"><span class="kv-k">Total Transitions</span><span class="kv-v">${s.cov.total.toLocaleString()}</span></div>`
+  );
   const covHtml = s.cov.buckets.map(b => {
     const a = b > 0 ? Math.min(1, 0.22 + b / 255) : 0;
     return `<div class="cov-cell" style="${a > 0 ? "background:rgba(16,185,129," + a.toFixed(2) + ")" : ""}"></div>`;
   }).join("");
-  if (domCache.cov !== covHtml) {
-    domCache.cov = covHtml;
-    document.getElementById("cov-grid").innerHTML = covHtml;
-  }
+  patchHtml("cov", "cov-grid", covHtml);
 
   const evHtml = s.events.slice().reverse().map(
     ev => `<div class="ev-item">${ev.replace(/</g, "&lt;")}</div>`
   ).join("");
-  if (domCache.events !== evHtml) {
-    domCache.events = evHtml;
-    document.getElementById("events-list").innerHTML = evHtml;
-  }
+  patchHtml("events", "events-list", evHtml);
 
   const disHtml = s.disasm.map(d =>
     `<div class="dis-row${d.is_pc ? " pc" : ""}">`
@@ -693,13 +712,10 @@ function renderState(s) {
     + `<span class="dis-asm">${d.text.replace(/</g, "&lt;")}</span>`
     + `<button class="mini runto-btn" onclick="sendCmd({cmd:'run_to',addr:'${d.va}'})" title="Run until ${d.va}">▶ To</button></div>`
   ).join("");
-  if (domCache.disasm !== disHtml) {
-    domCache.disasm = disHtml;
-    document.getElementById("disasm-body").innerHTML = disHtml;
-  }
+  patchHtml("disasm", "disasm-body", disHtml);
 
-  document.getElementById("mem-pa-badge").textContent = s.mem.ok ? ("PA: " + s.mem.pa) : "UNMAPPED";
-  document.getElementById("mem-pte-badge").textContent = s.mem.pte || "";
+  patchText("memPa", "mem-pa-badge", s.mem.ok ? ("PA: " + s.mem.pa) : "UNMAPPED");
+  patchText("memPte", "mem-pte-badge", s.mem.pte || "");
   let memHtml = "";
   if (!s.mem.ok) {
     memHtml = "(Address unreadable or unmapped page in current mode)";
@@ -720,13 +736,12 @@ function renderState(s) {
         + `<span class="hex-ascii">|${aStr.replace(/</g, "&lt;")}|</span></div>`;
     }
   }
-  if (domCache.mem !== memHtml) {
-    domCache.mem = memHtml;
-    document.getElementById("mem-body").innerHTML = memHtml;
-  }
+  patchHtml("mem", "mem-body", memHtml);
 }
 
 let inFlight = false;
+let pollDelayMs = 90;
+let pollTimer = null;
 async function refreshState(force = false) {
   if (inFlight && !force) return;
   inFlight = true;
@@ -742,8 +757,13 @@ async function refreshState(force = false) {
   inFlight = false;
 }
 
-refreshState(true);
-setInterval(() => refreshState(false), 90);
+async function pollLoop() {
+  clearTimeout(pollTimer);
+  await refreshState(false);
+  pollTimer = setTimeout(pollLoop, pollDelayMs);
+}
+
+refreshState(true).then(() => { pollTimer = setTimeout(pollLoop, pollDelayMs); });
 </script>
 </body>
 </html>
