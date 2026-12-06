@@ -3767,3 +3767,98 @@ fn phase_e_code_page_bitmap_smc_and_watchpoint_coverage_batch() {
     );
     assert_eq!(wp_cpu.hart.hit_watchpoint, Some((2, 0x8001_0000)));
 }
+
+#[test]
+fn phase_f_jit_tail_chain_bare_sv32_and_smc_parity() {
+    // 1. Hot Bare-mode multi-block tail-chained loop with Zba, Zicond, mul, lw/sw, jal & jalr.
+    // Code layout (page 0x8000_0000):
+    //  +0x00: lui x2, 0x80010        (data base 0x8001_0000)
+    //  +0x04: li x10, 0              (sum)
+    //  +0x08: li x11, 1              (counter)
+    //  +0x0c: li x12, 64             (limit)
+    //  loop (+0x10):
+    //  +0x10: jal x1, +16            (calls helper at +0x20, tests intra-page call/ret tail-chain)
+    //  +0x14: addi x11, x11, 1
+    //  +0x18: bne x11, x12, -8       (branches back to +0x10)
+    //  +0x1c: j 0                    (done halt loop)
+    //  helper (+0x20):
+    //  +0x20: sh2add x13, x11, x10   (x13 = x10 + (x11 << 2))
+    //  +0x24: mul x14, x11, x11
+    //  +0x28: czero.eqz x14, x14, x11
+    //  +0x2c: add x10, x13, x14
+    //  +0x30: sw x10, 0(x2)
+    //  +0x34: lw x15, 0(x2)
+    //  +0x38: jalr x0, 0(x1)
+    let prog = [
+        enc_u(0x8001_0000, 2, 0x37),
+        enc_i(0, 0, 0, 10, 0x13),
+        enc_i(1, 0, 0, 11, 0x13),
+        enc_i(64, 0, 0, 12, 0x13),
+        enc_j(16, 1),                     // +0x10: jal ra, +0x20
+        enc_i(1, 11, 0, 11, 0x13),        // +0x14
+        enc_b(-8, 12, 11, 1),             // +0x18: bne x11, x12, +0x10
+        enc_j(0, 0),                      // +0x1c
+        enc_r(0x10, 10, 11, 4, 13, 0x33), // +0x20: sh2add x13, x11, x10
+        enc_r(0x01, 11, 11, 0, 14, 0x33), // +0x24: mul x14, x11, x11
+        enc_r(0x07, 11, 14, 5, 14, 0x33), // +0x28: czero.eqz x14, x14, x11
+        enc_r(0x00, 14, 13, 0, 10, 0x33), // +0x2c: add x10, x13, x14
+        enc_s(0, 10, 2, 2, 0x23),         // +0x30: sw x10, 0(x2)
+        enc_i(0, 2, 2, 15, 0x03),         // +0x34: lw x15, 0(x2)
+        enc_i(0, 1, 0, 0, 0x67),          // +0x38: jalr x0, 0(ra)
+    ];
+    let (mut cpu, _) = make_cpu(&prog);
+    cpu.set_enable_b(true);
+    cpu.set_enable_zicond(true);
+    cpu.run_steps(1200);
+
+    // Exact expected scalar recurrence for k = 1..=63: acc = (acc + 4*k) + k*k
+    let mut expected = 0u32;
+    for k in 1..64u32 {
+        expected = expected.wrapping_add(4 * k).wrapping_add(k * k);
+    }
+    assert_eq!(cpu.reg(10), expected);
+    assert_eq!(cpu.reg(15), expected);
+    assert_eq!(cpu.bus.read32(0x8001_0000).unwrap(), expected);
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    {
+        assert!(cpu.bus.jit_cache.compiled_blocks > 0);
+        assert!(cpu.bus.jit_cache.jit_execs > 0);
+    }
+
+    // 2. Same Bare code executing under active Sv32 with remapped VA data page (0x2000_0000 -> 0x8001_0000).
+    let sv32_prog = [
+        enc_u(0x2000_0000, 2, 0x37),
+        enc_i(0, 0, 0, 10, 0x13),
+        enc_i(1, 0, 0, 11, 0x13),
+        enc_i(50, 0, 0, 12, 0x13),
+        enc_r(0x00, 11, 10, 0, 10, 0x33), // +0x10: add x10, x10, x11
+        enc_s(0, 10, 2, 2, 0x23),         // +0x14: sw x10, 0(0x2000_0000)
+        enc_i(0, 2, 2, 15, 0x03),         // +0x18: lw x15, 0(0x2000_0000)
+        enc_i(1, 11, 0, 11, 0x13),        // +0x1c: addi x11, x11, 1
+        enc_b(-16, 12, 11, 1),            // +0x20: bne x11, x12, +0x10
+        enc_j(0, 0),                      // +0x24
+    ];
+    let (mut sv_cpu, _) = make_cpu(&sv32_prog);
+    // Root PT at 0x8002_0000:
+    //  VPN1[0x200] (VA 0x8000_0000..0x803F_FFFF) -> 4MiB superpage PA 0x8000_0000 (VRWXAD)
+    //  VPN1[0x080] (VA 0x2000_0000..0x203F_FFFF) -> 4MiB superpage PA 0x8000_0000... wait map via L1 at 0x8002_1000 -> PA 0x8001_0000
+    let pt_root = RAM_BASE + 0x20_000;
+    let pt_l0 = RAM_BASE + 0x21_000;
+    // Superpage leaf flags: V(1)|R(2)|W(4)|X(8)|A(64)|D(128) = 0xCF
+    let pte_code = ((RAM_BASE >> 12) << 10) | 0xCF;
+    sv_cpu.bus.write32(pt_root + (0x200 * 4), pte_code).unwrap();
+    // Non-leaf PDE for VA 0x2000_0000 (vpn1 = 0x080) -> L0 PT at pt_l0
+    let pde_data = ((pt_l0 >> 12) << 10) | 0x01;
+    sv_cpu.bus.write32(pt_root + (0x080 * 4), pde_data).unwrap();
+    // L0 PTE[0] -> 0x8001_0000 (VRWAD = 0xC7)
+    let pte_data = (((RAM_BASE + 0x10_000) >> 12) << 10) | 0xC7;
+    sv_cpu.bus.write32(pt_l0, pte_data).unwrap();
+    sv_cpu.hart.priv_mode = PRIV_SUPERVISOR;
+    sv_cpu.hart.csr.satp = (1u32 << 31) | (pt_root >> 12);
+    sv_cpu.run_steps(900);
+
+    let sv_expected: u32 = (1..50).sum();
+    assert_eq!(sv_cpu.reg(10), sv_expected);
+    assert_eq!(sv_cpu.reg(15), sv_expected);
+    assert_eq!(sv_cpu.bus.read32(RAM_BASE + 0x10_000).unwrap(), sv_expected);
+}

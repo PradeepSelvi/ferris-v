@@ -51,7 +51,7 @@ impl VirtioMmio {
             last_avail_idx: 0,
             status: 0,
             interrupt_status: 0,
-            record_dirty: false,
+            record_dirty: cfg!(feature = "jit"),
             dirty_dma: Vec::new(),
         }
     }
@@ -277,7 +277,7 @@ impl<const N: usize> VirtioMmioMulti<N> {
             queues: [VirtioQueueState::default(); N],
             status: 0,
             interrupt_status: 0,
-            record_dirty: false,
+            record_dirty: cfg!(feature = "jit"),
             dirty_dma: Vec::new(),
         }
     }

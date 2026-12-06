@@ -5,7 +5,7 @@ use crate::cpu::DecodedOp;
 use crate::rvc;
 
 pub const BLOCK_MAX_LEN: usize = 16;
-pub const BLOCK_CACHE_SIZE: usize = 4096;
+pub const BLOCK_CACHE_SIZE: usize = 32768;
 pub const BLOCK_CACHE_MASK: usize = BLOCK_CACHE_SIZE - 1;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
