@@ -167,8 +167,8 @@ impl GoldfishRtc {
     pub fn write8_at(&mut self, offset: u32, val: u8, host_ns: u64) {
         let aligned = offset & !3;
         let shift = (offset & 3) * 8;
-        let updated = (self.read32_at(aligned, host_ns) & !(0xFFu32 << shift))
-            | ((val as u32) << shift);
+        let updated =
+            (self.read32_at(aligned, host_ns) & !(0xFFu32 << shift)) | ((val as u32) << shift);
         self.write32_at(aligned, updated, host_ns);
     }
 
@@ -184,8 +184,8 @@ impl GoldfishRtc {
     pub fn write16_at(&mut self, offset: u32, val: u16, host_ns: u64) {
         let aligned = offset & !3;
         let shift = (offset & 2) * 8;
-        let updated = (self.read32_at(aligned, host_ns) & !(0xFFFFu32 << shift))
-            | ((val as u32) << shift);
+        let updated =
+            (self.read32_at(aligned, host_ns) & !(0xFFFFu32 << shift)) | ((val as u32) << shift);
         self.write32_at(aligned, updated, host_ns);
     }
 }

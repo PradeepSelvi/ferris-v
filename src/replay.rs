@@ -98,10 +98,8 @@ impl ReplayTape {
             ReplayMode::Replay => {
                 let seq = self.cursor.uart_seq;
                 self.cursor.uart_seq = seq.wrapping_add(1);
-                if let Some(NonDetEvent::UartRx {
-                    seq: ev_seq,
-                    byte,
-                }) = self.events.get(self.cursor.event_idx)
+                if let Some(NonDetEvent::UartRx { seq: ev_seq, byte }) =
+                    self.events.get(self.cursor.event_idx)
                 {
                     if *ev_seq == seq {
                         self.cursor.event_idx += 1;
@@ -180,10 +178,8 @@ impl ReplayTape {
             ReplayMode::Replay => {
                 let seq = self.cursor.rng_seq;
                 self.cursor.rng_seq = seq.wrapping_add(1);
-                if let Some(NonDetEvent::VirtioRng {
-                    seq: ev_seq,
-                    bytes,
-                }) = self.events.get(self.cursor.event_idx)
+                if let Some(NonDetEvent::VirtioRng { seq: ev_seq, bytes }) =
+                    self.events.get(self.cursor.event_idx)
                 {
                     if *ev_seq == seq && bytes.len() == len {
                         self.cursor.event_idx += 1;
@@ -223,10 +219,8 @@ impl ReplayTape {
         if self.mode != ReplayMode::Replay {
             return None;
         }
-        if let Some(NonDetEvent::VirtioNetRx {
-            seq: ev_seq,
-            frame,
-        }) = self.events.get(self.cursor.event_idx)
+        if let Some(NonDetEvent::VirtioNetRx { seq: ev_seq, frame }) =
+            self.events.get(self.cursor.event_idx)
         {
             if *ev_seq == seq {
                 self.cursor.event_idx += 1;
@@ -407,8 +401,7 @@ impl TimeTravelEngine {
         // Only capture new checkpoints when at or beyond the latest checkpoint in the ring
         // so forward replay over already-checkpointed history stays consistent.
         let latest = self.timeline.latest().map_or(0, |c| c.instret);
-        if cur >= latest && cur.saturating_sub(self.last_ckpt_instret) >= self.checkpoint_interval
-        {
+        if cur >= latest && cur.saturating_sub(self.last_ckpt_instret) >= self.checkpoint_interval {
             self.timeline.capture(harts, bus);
             self.cursors.push_back((cur, bus.recorder.cursor));
             while self.cursors.len() > self.max_checkpoints {
@@ -427,7 +420,9 @@ impl TimeTravelEngine {
         harts: &mut [Hart],
         bus: &mut Bus,
     ) -> Option<u64> {
-        let restored = self.timeline.rewind_to_at_or_before(target_instret, harts, bus)?;
+        let restored = self
+            .timeline
+            .rewind_to_at_or_before(target_instret, harts, bus)?;
         while self.cursors.back().is_some_and(|(ins, _)| *ins > restored) {
             self.cursors.pop_back();
         }
@@ -471,4 +466,3 @@ impl TimeTravelEngine {
         harts[target_hart_id].instret == target_instret
     }
 }
-

@@ -64,7 +64,9 @@ impl VirtioRng {
     }
 
     pub fn write8(&mut self, offset: u32, val: u8, ram: &mut [u8]) -> bool {
-        self.write8_with(offset, val, ram, |dst, prng, det| fill_entropy(dst, prng, det))
+        self.write8_with(offset, val, ram, |dst, prng, det| {
+            fill_entropy(dst, prng, det)
+        })
     }
 
     pub fn write8_with<F>(&mut self, offset: u32, val: u8, ram: &mut [u8], fill_fn: F) -> bool
@@ -78,7 +80,9 @@ impl VirtioRng {
     }
 
     pub fn write16(&mut self, offset: u32, val: u16, ram: &mut [u8]) -> bool {
-        self.write16_with(offset, val, ram, |dst, prng, det| fill_entropy(dst, prng, det))
+        self.write16_with(offset, val, ram, |dst, prng, det| {
+            fill_entropy(dst, prng, det)
+        })
     }
 
     pub fn write16_with<F>(&mut self, offset: u32, val: u16, ram: &mut [u8], fill_fn: F) -> bool
@@ -97,7 +101,9 @@ impl VirtioRng {
     }
 
     pub fn write32(&mut self, offset: u32, val: u32, ram: &mut [u8]) -> bool {
-        self.write32_with(offset, val, ram, |dst, prng, det| fill_entropy(dst, prng, det))
+        self.write32_with(offset, val, ram, |dst, prng, det| {
+            fill_entropy(dst, prng, det)
+        })
     }
 
     /// Writes a 32-bit `virtio-rng` MMIO register using custom entropy source `fill_fn` (for record/replay).
