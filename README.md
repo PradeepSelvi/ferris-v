@@ -1,16 +1,75 @@
-# ferris-v (`rv32ima-rs`)
+<div align="center">
 
-Zero-dependency **RV32IMAFDC / Zba / Zbb / Zbs / Zicond** (M/S/U privilege modes, `Sv32` MMU + micro-TLB, 16-region `PMP`, `Sstc`, `Sdtrig`, and 1–8 hart SMP) RISC-V full-system emulator written in pure Rust (`rustc 1.75+`). Boots **OpenSBI v1.9 + Linux 6.6 (`Sv32`)** and **Linux 6.1 (`nommu`)** interactively with auto-generated Device Trees, streaming `virtio-blk`, `virtio-rng`, `virtio-9p`, `virtio-net` (pure-Rust SLIRP NAT + loopback), Goldfish RTC, and a multi-thread GDB RSP debug stub.
+# 🦀 `ferris-v` (`rv32ima-rs`)
 
-## Quick Start
+**Zero-dependency, pure-Rust RISC-V full-system emulator (`RV32IMAFDC` + `Zba`/`Zbb`/`Zbs` + `Zicond` · `M`/`S`/`U` · `Sv32` · `PMP` · `1–8 Hart SMP`)**
 
-### 1. Build Release Binary
+Boot **OpenSBI + Linux 6.6** interactively at **83+ MIPS**, prototype **custom ISA instructions**, fuzz with **microsecond CoW dirty-page snapshots**, and debug backward in time with **deterministic replay + GDB `reverse-step` / `reverse-continue`**.
+
+[![CI](https://github.com/PradeepSelvi/ferris-v/actions/workflows/ci.yml/badge.svg)](https://github.com/PradeepSelvi/ferris-v/actions/workflows/ci.yml)
+[![Rust](https://img.shields.io/badge/rust-1.75%2B-orange.svg?logo=rust)](https://www.rust-lang.org/)
+[![Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen.svg)](#highlights)
+[![riscv-tests](https://img.shields.io/badge/riscv--tests-180%2F180%20passing-brightgreen.svg)](#verification--benchmarks)
+[![Linux Sv32](https://img.shields.io/badge/OpenSBI%20%2B%20Linux%206.6-83.21%20MIPS-blue.svg)](#verification--benchmarks)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](Cargo.toml)
+
+[Why `ferris-v`](#-why-ferris-v) ·
+[Quick Start](#-quick-start) ·
+[Time-Travel & Fuzzing](#-developer--security-workflows) ·
+[Rust Library API](#-rust-library-api) ·
+[Architecture](#-architecture--memory-map) ·
+[CLI Reference](#-cli-reference) ·
+[Verification](#-verification--benchmarks)
+
+</div>
+
+---
+
+## ✨ Why `ferris-v`?
+
+Most RISC-V emulators force a tradeoff: toy single-file interpreters cannot boot a real MMU Linux stack or attach GDB, while heavyweight C/JIT hypervisors are difficult to embed, instrument, snapshot per fuzz iteration, or rewind deterministically.
+
+**`ferris-v` fills that gap in pure, zero-dependency Rust (`rustc 1.75+`):**
+
+| Capability | Ultra-Minimal Interpreters | Educational Rust Emulators | Large C/JIT VMs | **`ferris-v` (`rv32ima-rs`)** |
+| :--- | :---: | :---: | :---: | :---: |
+| **Zero external dependencies** | ✓ | Usually | ✗ | **✓** (`Cargo.toml` has 0 crates) |
+| **Full `Sv32` MMU + OpenSBI + Linux 6.6 + SMP** | ✗ | Partial | ✓ | **✓** (`1–8` harts, `Sstc`, `PMP`, `Sdtrig`) |
+| **User-mode TCP/UDP/ICMP/DHCP NAT + 9P2000.L** | ✗ | ✗ | External libs | **✓** Built-in pure-Rust SLIRP + VirtIO |
+| **Cached Basic-Block Execution** | ✗ | ✗ | TCG / JIT | **✓** `DecodedBlock` (**83.21 MIPS** on Linux) |
+| **Pluggable Custom ISA (`custom-0..3`) + Coverage** | Hack core | Hack core | Complex | **✓** Safe `IsaExtension` trait + `64 KiB` edge map |
+| **Microsecond CoW Dirty-Page Snapshots** | ✗ | ✗ | Heavy migration | **✓** `CowSnapshot` + `CowTimeline` |
+| **Deterministic Record/Replay + Time-Travel GDB** | ✗ | ✗ | Separate plugins | **✓** `FVREC01` tape + GDB `bs` / `bc` |
+
+---
+
+## 🎯 Highlights
+
+- **Full-System ISA & Execution (`src/cpu.rs`, `src/block.rs`, `src/fpu.rs`, `src/rvc.rs`)**:
+  - **Base & Extensions**: `RV32I`, `M` (mul/div/rem), `A` (SMP-coherent `LR.W`/`SC.W` + AMOs), `F`/`D` (IEEE-754 hard float, single-rounding FMA, NaN-boxing, `fcsr`/`frm`/`fflags`, `mstatus.FS`), `C` (16-bit compressed including `C.FLW`/`C.FSW`/`C.FLD`/`C.FSD`), plus optional `Zba`/`Zbb`/`Zbs` (`--ext-b`) and `Zicond` (`--ext-zicond`).
+  - **Fast Basic-Block Cache**: 4,096-slot `DecodedBlock` cache grouping up to 16 intra-page instructions (including trailing branch/jump terminators) with O(1) page-generation coherence across RAM stores, `FENCE.I`, and VirtIO DMA.
+- **Privileged Architecture, MMU & Debug (`src/csr.rs`, `src/mmu.rs`, `src/pmp.rs`)**:
+  - Machine (`M`), Supervisor (`S`), and User (`U`) modes with full trap delegation, `Sv32` 4 KiB pages + 4 MiB megapages + `ASID` + `G` bit + 3-slot inline micro-TLB, precomputed 16-entry `PMP` (`TOR`/`NA4`/`NAPOT`/`L`), `Sstc` (`stimecmp`), and `Sdtrig` (`tselect`/`tdata1..3`).
+- **Complete VirtIO & System Peripherals (`src/bus.rs`, `src/slirp.rs`, `src/virtio*.rs`)**:
+  - `8250/16550` UART (with `Condvar` low-CPU `WFI` sleep and `Ctrl+A` monitor shortcuts), multi-hart `CLINT`, 16-context `PLIC`, `SiFive Test`/`SYSCON`, `Goldfish RTC`, streaming file-backed `virtio-blk` (`INDIRECT` + `FLUSH`), `virtio-rng`, `virtio-9p` (`9P2000.L` host folder sharing), and `virtio-net` with built-in pure-Rust **SLIRP NAT** (Ethernet, ARP, DHCP, ICMP, UDP, TCP + `--net user,hostfwd=...`) and `loopback`.
+- **Research, Fuzzing & Time-Travel Tooling (`src/ext.rs`, `src/cow_snap.rs`, `src/replay.rs`, `src/gdb.rs`)**:
+  - Pluggable `IsaExtension` trait (`custom-0..3` & custom CSRs) + `CustomDemoExt`, `64 KiB` edge-coverage bitmap (`CoverageMap`), `FVSNAP01–03` portable binary snapshots, `CowSnapshot` / `CowTimeline` 4 KiB dirty-page resets, `FVREC01` deterministic I/O recording/replay, and multi-hart GDB RSP (`fpu.xml`, `csr.xml`, `Z1–Z4` watchpoints, `bs`/`bc` reverse debugging).
+
+---
+
+## 🚀 Quick Start
+
+### 1. Build Release Binaries
+
 ```sh
+git clone https://github.com/PradeepSelvi/ferris-v.git
+cd ferris-v
 cargo build --release
 # Binaries built at target/release/ferris-v (and target/release/rv32ima-rs)
 ```
 
-### 2. Boot OpenSBI + Linux `Sv32` (Auto-DTB + Streaming Disk + Host Share + Networking + SMP)
+### 2. Boot OpenSBI + Linux `Sv32` (SMP + Streaming Disk + Host Share + NAT Networking)
+
 ```sh
 ferris-v fw_jump.bin --machine virt --ext-c --ext-d \
   --smp 2 \
@@ -20,62 +79,239 @@ ferris-v fw_jump.bin --machine virt --ext-c --ext-d \
   --net user,hostfwd=tcp::2222-:22 \
   --stats
 ```
-Inside Linux (`virt` profile exposes `goldfish-rtc`, `virtio-rng`, `virtio-blk`, `virtio-9p`, and `virtio-net`):
+
+Inside the booted Linux guest:
+
 ```sh
 mount -t 9p -o trans=virtio,version=9p2000.L host /mnt
-udhcpc -i eth0 # obtains 10.0.2.15/24, gateway 10.0.2.2, DNS 10.0.2.3
+udhcpc -i eth0   # acquires 10.0.2.15/24, gateway 10.0.2.2, DNS 10.0.2.3
 ```
 
-### 3. Boot `nommu` Linux (`mini` profile, auto-DTB)
+### 3. Boot `nommu` Linux (`mini` profile, auto-generated DTB)
+
 ```sh
 ferris-v Image --stats
 ```
 
-### 4. Snapshot / Fast Resume (`FVSNAP01` / `FVSNAP02` / `FVSNAP03`) & In-Memory CoW
-```sh
-# Save state when exiting or reaching --max-steps
-ferris-v fw_jump.bin --machine virt --ext-c --kernel Image-sv32 --max-steps 300000000 --save booted.snap
+### 4. Interactive Console Monitor & Telemetry
 
-# Resume from snapshot
-ferris-v --load booted.snap --disk rootfs-sv32.ext2 --disk-rw
-```
+While running interactively, press `Ctrl+A` followed by:
+- `h` / `?` — show monitor help
+- `i` — print live PC, privilege mode, `instret`, `mtime`, `satp`, and `mstatus`
+- `t` — toggle disassembled instruction trace
+- `x` / `q` — exit cleanly
 
-### 5. Attach `riscv32-unknown-elf-gdb` (Including Reverse Debugging)
+Or pass structured stderr logs on startup: `--log trap,irq,mmio,mmu` (or `--log all`).
+
+---
+
+## 🛠️ Developer & Security Workflows
+
+### Time-Travel GDB Reverse Debugging (`bs` / `bc`)
+
 ```sh
 ferris-v kernel.elf --ext-c --ext-d --smp 2 --time-travel --gdb 127.0.0.1:1234
-# In GDB: target remote 127.0.0.1:1234
-# Supports fpu.xml (F/D registers), csr.xml, SMP threads (qfThreadInfo/Hg/Hc/vCont),
-# binary X writes, Z1-Z4 watchpoints, `bs`/`bc` (`reverse-step`/`reverse-continue`),
-# and `monitor regs|csr|pmp|mmu|stats`
 ```
 
-### 6. Custom ISA Prototyping, Coverage & Deterministic Replay
-```sh
-# Run with pluggable custom-0 extension (`mac4`/`crc32c`/`mix` + CSR 0x800) & 64 KiB edge coverage
-ferris-v firmware.elf --ext-custom --coverage cov.raw --stats
+Connect from `riscv32-unknown-elf-gdb`:
 
-# Record non-deterministic host I/O (UART RX, Goldfish RTC, virtio-rng/net) & replay deterministically
+```gdb
+target remote 127.0.0.1:1234
+break panic
+continue
+reverse-continue   # (bc) rewinds via CoW deltas to prior breakpoint/watchpoint/ebreak
+reverse-stepi      # (bs) steps backward 1 exact instruction
+monitor stats      # also: monitor regs | csr | pmp | mmu
+```
+
+### Deterministic Record & Replay (`FVREC01`)
+
+Eliminate host timing, entropy, keyboard, and network non-determinism across runs:
+
+```sh
+# Record UART RX, Goldfish RTC wall-clock reads, virtio-rng entropy, and virtio-net RX frames
 ferris-v fw_jump.bin --machine virt --kernel Image-sv32 --record session.rec
+
+# Replay the exact run identically
 ferris-v fw_jump.bin --machine virt --kernel Image-sv32 --replay session.rec
 ```
 
-## Features & Architecture
+### Custom ISA Prototyping & Edge Coverage
 
-- **CPU & FPU (`src/cpu.rs`, `src/block.rs`, `src/fpu.rs`, `src/rvc.rs`)**: `Hart` + `Machine` (`--smp 1..=8`) with backward-compatible `Cpu` wrapper, RV32I base, M multiply/divide, A atomics (cross-hart coherent `LR.W`/`SC.W`/AMOs), F/D IEEE-754 hard-float (`--ext-f`/`--ext-d`, single-rounding FMA, NaN-boxing, `fcsr`/`frm`/`fflags`, `mstatus.FS`), C compressed (`C.FLW`/`C.FSW`/`C.FLD`/`C.FSD`), optional `Zba`/`Zbb`/`Zbs` (`--ext-b`) and `Zicond` (`--ext-zicond`), shared 32K-slot decode cache, basic-block cache (`DecodedBlock`, page-coherent fast execution), and disassembler (`--trace`).
-- **Custom ISA & Coverage (`src/ext.rs`)**: `IsaExtension` trait (`custom-0..3` opcodes `0x0B/0x2B/0x5B/0x7B` and custom CSR hooks), `CustomDemoExt` (`--ext-custom`), and 64 KiB AFL-style edge-coverage map (`--coverage`).
-- **Privileged, MMU & PMP (`src/csr.rs`, `src/mmu.rs`, `src/pmp.rs`)**: M/S/U traps & delegation, `Sv32` 4 KiB + 4 MiB superpages + `ASID` + `G` bit + inline 3-slot micro-TLB (`fast_fetch`/`fast_load`/`fast_store`), precomputed 16-region PMP (`TOR`/`NA4`/`NAPOT`/`L`), `Sstc` (`stimecmp`/`stimecmph`), and `Sdtrig` (`tselect`/`tdata1..3` triggers).
-- **CoW Snapshots & Time-Travel Replay (`src/cow_snap.rs`, `src/replay.rs`)**: 4 KiB dirty-page tracking (`CowSnapshot` microsecond fuzzing resets + `CowTimeline` incremental undo deltas), `FVREC01` non-deterministic I/O tape (`ReplayTape`), and CoW-backed GDB reverse debugging (`bs` / `bc`).
-- **Peripherals & Networking (`src/bus.rs`, `src/rtc.rs`, `src/virtio*.rs`, `src/slirp.rs`, `src/uart.rs`, `src/plic.rs`, `src/clint.rs`)**: 8250 UART (`Condvar` wakeup on `WFI` + `Ctrl+A` monitor), multi-hart CLINT (8 harts), 16-context PLIC (32 sources), SiFive Test / SYSCON, Goldfish RTC, streaming `File`-backed `virtio-blk` (`INDIRECT` + `FLUSH`), `virtio-rng`, `virtio-9p` (`9P2000.L`), and dual-queue `virtio-net` with pure-Rust user-mode SLIRP (Ethernet/ARP/DHCP/ICMP/UDP/TCP + `hostfwd`) and `loopback`.
-- **Diagnostics & Interactive Controls**:
-  - `--log trap,irq,mmio,mmu` (or `all`) structured telemetry
-  - `Ctrl+A` escape shortcuts in console: `h`/`?` help, `i` CPU state, `t` toggle trace, `x`/`q` exit
+Experiment with `custom-0..3` instructions and gather 64 KiB fuzzing coverage out of the box:
 
-## Verification & Performance
+```sh
+# Enables CustomDemoExt on custom-0 (mac4, crc32c, mix + CSR 0x800) and saves raw edge bitmap
+ferris-v firmware.elf --ext-custom --coverage edges.raw --stats
+```
 
-- `cargo test`: `36` integration tests + `1` doc-test
-- Official `riscv-tests` (`rv32{ui,um,ua,uc,uf,ud,mi,si}-(p|v)-*` with `--ext-c --ext-d`): `180 / 180` passing
-- OpenSBI v1.9 + Linux 6.6.163 `Sv32` boot (`--machine virt --ext-c --stats`): `220,000,000` instructions in `2.644s` (**83.21 MIPS** on Windows release build)
+### Portable Disk Snapshots (`FVSNAP01–03`)
+
+```sh
+# Save full CPU, FPU, CSR, PMP, peripheral, and RAM state
+ferris-v fw_jump.bin --machine virt --ext-c --kernel Image-sv32 --max-steps 220000000 --save booted.snap
+
+# Resume instantly
+ferris-v --load booted.snap --disk rootfs-sv32.ext2 --disk-rw
+```
+
+---
+
+## 📚 Rust Library API
+
+Embed `rv32ima-rs` in fuzzers, hardware co-simulators, or ISA design harnesses directly:
+
+```rust
+use rv32ima_rs::bus::{Bus, RAM_BASE};
+use rv32ima_rs::cow_snap::CowSnapshot;
+use rv32ima_rs::cpu::Cpu;
+use rv32ima_rs::decode;
+use rv32ima_rs::ext::{CoverageMap, HartStateView, IsaExtension, OPCODE_CUSTOM0};
+use rv32ima_rs::trap::Trap;
+use rv32ima_rs::uart::Uart8250;
+
+struct PopcntExt;
+
+impl IsaExtension for PopcntExt {
+    fn name(&self) -> &'static str {
+        "xpopcnt"
+    }
+
+    fn execute(
+        &mut self,
+        ir: u32,
+        _inst_len: u32,
+        hart: &mut HartStateView<'_>,
+        _bus: &mut Bus,
+    ) -> Result<Option<u32>, Trap> {
+        if decode::opcode(ir) != OPCODE_CUSTOM0 {
+            return Err(Trap::IllegalInstruction(ir));
+        }
+        let val = hart.reg(decode::rs1(ir)).count_ones();
+        hart.set_reg(decode::rd(ir), val);
+        Ok(None)
+    }
+}
+
+let mut bus = Bus::with_ram_size(1024 * 1024, Uart8250::new_headless(None, None));
+let mut cpu = Cpu::new(bus);
+cpu.extension = Some(Box::new(PopcntExt));
+cpu.coverage = Some(Box::new(CoverageMap::new()));
+
+// Take one CoW baseline, then reset dirty 4 KiB pages in microseconds per fuzz case
+let baseline = CowSnapshot::capture(&mut cpu);
+for seed in 0..1000u32 {
+    cpu.bus.write32(RAM_BASE + 0x2000, seed).unwrap();
+    cpu.run_steps(500);
+    let _restored_pages = baseline.restore(&mut cpu);
+}
+```
+
+---
+
+## 🏗️ Architecture & Memory Map
+
+```mermaid
+flowchart LR
+    CLI["ferris-v CLI / Library API"] --> CORE["Machine (1..8 Harts)"]
+    CORE --> BLOCK["DecodedBlock Cache (4096 blocks) + 32K I-Cache"]
+    CORE --> MMU["Sv32 MMU + 3-Slot Micro-TLB + 16-Region PMP"]
+    CORE --> EXT["IsaExtension (custom-0..3) + CoverageMap"]
+    CORE --> BUS["System Bus + 4 KiB Dirty-Page Tracker"]
+    BUS --> RAM["Guest RAM (0x8000_0000+)"]
+    BUS --> SYS["CLINT / ACLINT · PLIC (16 ctx) · SYSCON / SiFive Test"]
+    BUS --> IO["8250 UART · Goldfish RTC · VirtIO (blk / rng / 9p / net+SLIRP)"]
+    BUS --> REPLAY["CowSnapshot / CowTimeline + FVREC01 ReplayTape"]
+    REPLAY --> GDB["GDB RSP Stub (s / c / bs / bc / Z0-Z4 / XML)"]
+```
+
+### Physical Address Map (`Mini` & `Virt` Profiles)
+
+| Address Range | Size | Device | Notes |
+| :--- | ---: | :--- | :--- |
+| `0x0010_0000 – 0x0010_0FFF` | 4 KiB | SiFive Test (`virt`) | Clean poweroff / reboot (`0x5555` / `0x7777` / `0x3333`) |
+| `0x0010_1000 – 0x0010_1FFF` | 4 KiB | Goldfish RTC | Nanosecond wall-clock & alarm IRQ (`IRQ 11`) |
+| `0x0200_0000 – 0x0200_FFFF` | 64 KiB | ACLINT / CLINT (`virt`) | `msip`, `mtime`, `mtimecmp` (OpenSBI / QEMU `virt`) |
+| `0x0C00_0000 – 0x0FFF_FFFF` | 64 MiB | PLIC | 32 IRQ sources, up to 16 contexts (SMP M/S) |
+| `0x1000_0000 – 0x1000_00FF` | 256 B | 8250 / 16550 UART | `TTY`, RX `Condvar` wakeup, `IRQ 10` |
+| `0x1000_1000 – 0x1000_1FFF` | 4 KiB | `virtio-blk` | Streaming `File` or RAM disk (`INDIRECT` + `FLUSH`, `IRQ 1`) |
+| `0x1000_2000 – 0x1000_2FFF` | 4 KiB | `virtio-rng` | OS CSPRNG / deterministic PRNG entropy (`IRQ 2`) |
+| `0x1000_3000 – 0x1000_3FFF` | 4 KiB | `virtio-9p` | Host directory mount via `9P2000.L` (`IRQ 3`) |
+| `0x1000_4000 – 0x1000_4FFF` | 4 KiB | `virtio-net` | Pure-Rust SLIRP NAT (`--net user`) or `loopback` (`IRQ 4`) |
+| `0x1100_0000 – 0x1100_FFFF` | 64 KiB | CLINT (`mini`) | `mini-rv32ima` compatible timer/IPI base |
+| `0x1110_0000 – 0x1110_0FFF` | 4 KiB | SYSCON (`mini`) | Legacy shutdown / reboot register |
+| `0x8000_0000+` | 64 MiB default | Guest RAM | Configurable via `--ram-mb <N>` (OpenSBI at `0x8000_0000`, kernel at `--kernel-addr`) |
+
+### Codebase Layout
+
+| Module(s) | Responsibility |
+| :--- | :--- |
+| `src/cpu.rs`, `src/decode.rs`, `src/rvc.rs`, `src/fpu.rs`, `src/disasm.rs` | Hart core, `RV32I/M/A/F/D/C` + `Zba/Zbb/Zbs/Zicond` decoder/executor, IEEE-754 FPU, disassembler |
+| `src/block.rs` | Intra-page `DecodedBlock` basic-block builder & cache (`BLOCK_MAX_LEN = 16`, `4096` slots) |
+| `src/csr.rs`, `src/mmu.rs`, `src/pmp.rs`, `src/trap.rs` | Privileged CSRs, `Sv32` walker & micro-TLB, `PMP`, `Sstc`, `Sdtrig`, trap encoding |
+| `src/ext.rs` | `IsaExtension` trait (`custom-0..3` + custom CSRs), `CustomDemoExt`, `CoverageMap` (`64 KiB`) |
+| `src/cow_snap.rs`, `src/snapshot.rs` | Microsecond `CowSnapshot` / `CowTimeline` dirty-page state & `FVSNAP01–03` serialization |
+| `src/replay.rs`, `src/gdb.rs` | `ReplayTape` (`FVREC01`), `TimeTravelEngine`, TCP GDB RSP stub with `bs`/`bc` reverse debugging |
+| `src/bus.rs`, `src/clint.rs`, `src/plic.rs`, `src/uart.rs`, `src/rtc.rs` | Memory bus routing, multi-hart CLINT, PLIC, 8250 UART, Goldfish RTC |
+| `src/virtq.rs`, `src/virtio*.rs`, `src/slirp.rs` | Split virtqueues + `virtio-blk`, `virtio-rng`, `virtio-9p`, `virtio-net`, and pure-Rust SLIRP NAT |
+| `src/elf.rs`, `src/fdt.rs`, `src/main.rs` | ELF32 loader + `tohost`, automatic DTB generator, CLI runner |
+
+---
+
+## ⚙️ CLI Reference
+
+<details>
+<summary><b>Click to expand all CLI flags (matches <code>ferris-v --help</code>)</b></summary>
+
+| Flag | Description |
+| :--- | :--- |
+| `--machine <mini\|virt>` | Board memory-map profile (`mini` default, or `virt` for OpenSBI / QEMU `virt` layout) |
+| `--smp <N>` | Number of hardware harts (`1..=8`, default `1`) |
+| `--dtb <path>` | Override auto-generated Device Tree Blob with a custom file |
+| `--append <cmdline>` | Kernel bootargs string embedded into the auto-generated DTB |
+| `--initrd <path>` | Load initramfs/initrd near top of RAM for auto-DTB |
+| `--kernel <path>` | Secondary S-mode kernel Image loaded at `--kernel-addr` |
+| `--kernel-addr <hex>` | Physical load address for `--kernel` (default `0x80400000`) |
+| `--disk <path>` / `--disk-rw` | Attach disk image via `virtio-blk` (read-write streaming with `--disk-rw`) |
+| `--share <dir>[:tag]` | Expose host directory via `virtio-9p` (default mount tag `host`) |
+| `--net <spec>` | Attach `virtio-net`: `user[,hostfwd=...]`, `loopback`, or `none` |
+| `--save <path>` / `--load <path>` | Save/restore deterministic full-VM snapshot (`FVSNAP01–03`) |
+| `--ram-mb <N>` | Guest RAM size in MiB (default `64`) |
+| `--tohost` | Enable HTIF `tohost` termination for `riscv-tests` ELFs |
+| `--max-steps <N>` | Stop execution after at most `N` cycles |
+| `--ext-c` / `--ext-f` / `--ext-d` | Enable `RV32C` compressed, `RV32F` float, `RV32D` double-float (`--ext-d` implies `--ext-f`) |
+| `--ext-b` / `--ext-zicond` | Enable `Zba`/`Zbb`/`Zbs` bit-manipulation and `Zicond` conditional instructions |
+| `--ext-custom` | Enable built-in `CustomDemoExt` on `custom-0` (`mac4`/`crc32c`/`mix` + CSR `0x800`) |
+| `--coverage <path>` | Record 64 KiB edge-coverage bitmap (`CoverageMap`) and write raw map on exit |
+| `--strict-align` / `--strict-pmp` | Trap on unaligned RAM accesses / enforce default-deny PMP before software config |
+| `--no-cache` | Disable decoded instruction cache and basic-block cache |
+| `--trace` / `--log <cats>` | Print disassembled instruction trace / category diagnostics (`trap,irq,mmio,mmu`) |
+| `--stats` | Print executed instruction count and throughput (MIPS) on exit |
+| `--gdb <host:port>` | Listen for a GDB RSP client before starting execution |
+| `--time-travel` | Enable CoW reverse debugging (`bs` / `bc`) for `--gdb` sessions |
+| `--record <path>` / `--replay <path>` | Record or deterministically replay non-deterministic host I/O events (`FVREC01`) |
+| `--no-raw` | Keep host terminal in cooked mode instead of raw TTY mode |
+
+</details>
+
+---
+
+## 🧪 Verification & Benchmarks
+
+| Check | Scope | Result |
+| :--- | :--- | :--- |
+| **`cargo test`** (Windows & WSL `rustc 1.75.0`) | Integration suite (`tests/isa_tests.rs`) + library doc-test (`src/lib.rs`) | **36 / 36** passed + **1 / 1** doc-test passed |
+| **`cargo clippy --all-targets -- -D warnings`** | Strict linting on Windows (`rustc 1.99.1`) & Linux (`rustc 1.75.0`) | **0 warnings** |
+| **`cargo fmt --all -- --check`** | Workspace formatting check | **Passed** |
+| **Official `riscv-tests` ISA Suite** | `rv32{ui,um,ua,uc,uf,ud,mi,si}-(p\|v)-*` (`--tohost --ext-c --ext-d`) | **180 / 180** ELFs passed |
+| **OpenSBI v1.9 + Linux 6.6.163 (`Sv32`)** | `--machine virt --ext-c --max-steps 220000000 --stats` | **83.21 MIPS** (`220,000,000` insts in `2.644s`, Windows release) |
+
+Run the full test suite locally:
 
 ```sh
 cargo test
 ```
+
+## 📄 License
+
+MIT — see [Cargo.toml](Cargo.toml).
