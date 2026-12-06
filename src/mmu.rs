@@ -382,6 +382,24 @@ impl Mmu {
         }
         Some(leaf_ppn_base(va, pte, is_superpage) | (va & 0xFFF))
     }
+
+    /// Non-mutating Sv32 page-table walk details `(pa, pte_pa, pte, is_superpage)` for the UI inspector.
+    pub fn peek_walk_details(
+        &self,
+        va: u32,
+        satp: u32,
+        ram: &[u8],
+    ) -> Option<(u32, u32, u32, bool)> {
+        if (satp >> 31) == 0 {
+            return None;
+        }
+        let (pte_pa, pte, is_superpage) = walk_pte(va, satp, ram, None).ok()?;
+        if (pte >> 30) != 0 {
+            return None;
+        }
+        let pa = leaf_ppn_base(va, pte, is_superpage) | (va & 0xFFF);
+        Some((pa, pte_pa, pte, is_superpage))
+    }
 }
 
 #[inline]

@@ -20,7 +20,6 @@
     --amber-dim: rgba(245, 158, 11, 0.18);
     --rose: #f43f5e;
     --rose-dim: rgba(244, 63, 94, 0.18);
-    --purple: #a78bfa;
     --mono: "JetBrains Mono", "Cascadia Code", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     --sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   }
@@ -31,7 +30,6 @@
   }
   .app { display: flex; flex-direction: column; height: 100vh; }
 
-  /* Top Control Header */
   .topbar {
     display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
     padding: 8px 14px; background: var(--panel); border-bottom: 1px solid var(--border);
@@ -50,11 +48,11 @@
   .pill.privS { color: #7dd3fc; border-color: rgba(56,189,248,0.35); }
   .pill.privU { color: #6ee7b7; border-color: rgba(16,185,129,0.35); }
 
-  .controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .controls { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
   button {
     appearance: none; border: 1px solid var(--border); background: var(--panel2); color: var(--text);
-    padding: 5px 10px; border-radius: 6px; font-family: var(--sans); font-size: 12px; font-weight: 600;
-    cursor: pointer; display: inline-flex; align-items: center; gap: 5px; transition: all 0.12s ease;
+    padding: 5px 9px; border-radius: 6px; font-family: var(--sans); font-size: 12px; font-weight: 600;
+    cursor: pointer; display: inline-flex; align-items: center; gap: 4px; transition: all 0.12s ease;
   }
   button:hover { border-color: var(--accent); background: #1a2840; }
   button:active { transform: translateY(1px); }
@@ -62,6 +60,7 @@
   button.warn { background: var(--amber-dim); border-color: rgba(245,158,11,0.45); color: #fcd34d; }
   button.cow { background: rgba(167,139,250,0.15); border-color: rgba(167,139,250,0.45); color: #ddd6fe; }
   button.active { background: var(--accent-dim); border-color: var(--accent); color: var(--accent); }
+  button.mini { padding: 2px 6px; font-size: 10.5px; border-radius: 4px; }
   select, input[type="text"] {
     background: #0b101b; color: var(--text); border: 1px solid var(--border); border-radius: 6px;
     padding: 4px 8px; font-family: var(--mono); font-size: 12px; outline: none;
@@ -74,25 +73,18 @@
   .stat-val { font-weight: 700; color: var(--text); }
   .stat-val.mips { color: var(--accent); }
 
-  /* Time-Travel Scrubber */
   .timeline-bar {
-    display: flex; align-items: center; gap: 10px; padding: 6px 14px;
+    display: flex; align-items: center; gap: 10px; padding: 5px 14px;
     background: #0b111d; border-bottom: 1px solid var(--border); font-family: var(--mono); font-size: 11px;
   }
   .timeline-bar input[type="range"] { flex: 1; accent-color: var(--accent); cursor: pointer; }
 
-  /* Main 3-Column Studio Grid */
   .workspace {
     flex: 1; min-height: 0; display: grid;
-    grid-template-columns: 350px 1fr 430px; gap: 8px; padding: 8px;
+    grid-template-columns: 350px 1fr 440px; gap: 8px; padding: 8px;
   }
-  @media (max-width: 1220px) {
-    .workspace { grid-template-columns: 310px 1fr 350px; }
-  }
-  @media (max-width: 960px) {
-    body { overflow: auto; }
-    .workspace { grid-template-columns: 1fr; height: auto; }
-  }
+  @media (max-width: 1220px) { .workspace { grid-template-columns: 310px 1fr 360px; } }
+  @media (max-width: 960px) { body { overflow: auto; } .workspace { grid-template-columns: 1fr; height: auto; } }
 
   .card {
     background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
@@ -100,8 +92,8 @@
   }
   .card-hdr {
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
-    padding: 7px 10px; background: var(--panel2); border-bottom: 1px solid var(--border);
-    font-weight: 600; font-size: 12px;
+    padding: 6px 10px; background: var(--panel2); border-bottom: 1px solid var(--border);
+    font-weight: 600; font-size: 12px; flex-wrap: wrap;
   }
   .tabs { display: flex; gap: 4px; }
   .tab {
@@ -110,7 +102,6 @@
   .tab.active { color: var(--text); background: var(--panel); border-color: var(--border); }
   .card-body { flex: 1; min-height: 0; overflow: auto; padding: 8px; }
 
-  /* Register Grid */
   .reg-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
   .reg-cell {
     display: flex; align-items: center; justify-content: space-between;
@@ -124,14 +115,13 @@
   .reg-val { color: #e2e8f0; font-weight: 600; }
   .reg-val.zero { color: #475569; }
 
-  /* CSR & PMP tables */
   .kv-list { display: flex; flex-direction: column; gap: 4px; font-family: var(--mono); font-size: 11px; }
   .kv-row {
     display: flex; justify-content: space-between; align-items: center; gap: 8px;
     padding: 4px 6px; border-radius: 4px; background: #0b101b; border: 1px solid #172133;
   }
   .kv-k { color: var(--muted); }
-  .kv-v { color: var(--text); font-weight: 600; text-align: right; }
+  .kv-v { color: var(--text); font-weight: 600; text-align: right; word-break: break-all; }
   .flag-row { display: flex; flex-wrap: wrap; gap: 4px; margin: 6px 0; }
   .flag {
     padding: 2px 6px; border-radius: 4px; font-family: var(--mono); font-size: 10px;
@@ -142,25 +132,29 @@
   .pmp-tbl th, .pmp-tbl td { text-align: left; padding: 3px 5px; border-bottom: 1px solid #182235; }
   .pmp-tbl th { color: var(--muted); font-weight: 600; }
 
-  /* Coverage heat strip */
   .cov-grid { display: grid; grid-template-columns: repeat(16, 1fr); gap: 3px; margin: 8px 0; }
   .cov-cell { height: 12px; border-radius: 2px; background: #0b101b; border: 1px solid #182235; }
 
-  /* Center Column Split: Disasm + Memory */
   .center-col { display: flex; flex-direction: column; gap: 8px; min-height: 0; }
   .disasm-list { font-family: var(--mono); font-size: 11.5px; line-height: 1.45; }
   .dis-row {
-    display: grid; grid-template-columns: 18px 92px 86px 1fr; align-items: center; gap: 8px;
-    padding: 2px 6px; border-radius: 4px; cursor: pointer;
+    display: grid; grid-template-columns: 18px 92px 86px 1fr 56px; align-items: center; gap: 6px;
+    padding: 2px 6px; border-radius: 4px;
   }
   .dis-row:hover { background: #162236; }
   .dis-row.pc { background: rgba(56,189,248,0.16); border-left: 2px solid var(--accent); }
-  .bp-dot { width: 10px; height: 10px; border-radius: 50%; border: 1px solid #334155; display: inline-block; }
+  .bp-dot { width: 10px; height: 10px; border-radius: 50%; border: 1px solid #334155; display: inline-block; cursor: pointer; }
   .bp-dot.on { background: var(--rose); border-color: var(--rose); box-shadow: 0 0 6px var(--rose); }
-  .dis-va { color: var(--accent); }
+  .dis-va { color: var(--accent); cursor: pointer; }
   .dis-raw { color: var(--muted); }
-  .dis-asm { color: #f8fafc; white-space: pre; }
+  .dis-asm { color: #f8fafc; white-space: pre; overflow: hidden; text-overflow: ellipsis; }
+  .runto-btn { opacity: 0.25; }
+  .dis-row:hover .runto-btn { opacity: 1; }
 
+  .sub-toolbar {
+    display: flex; gap: 5px; align-items: center; flex-wrap: wrap;
+    padding: 5px 8px; background: #0b101b; border-bottom: 1px solid var(--border);
+  }
   .hex-dump { font-family: var(--mono); font-size: 11.5px; line-height: 1.5; white-space: pre; }
   .hex-row { display: flex; gap: 12px; padding: 1px 4px; border-radius: 3px; }
   .hex-row:hover { background: #162236; }
@@ -168,13 +162,13 @@
   .hex-bytes { color: #e2e8f0; }
   .hex-ascii { color: #94a3b8; }
 
-  /* Right Column: UART Terminal */
+  /* Incremental ANSI Streaming Terminal */
   .term-wrap {
     background: #06090f; color: #e2e8f0; font-family: var(--mono); font-size: 12px; line-height: 1.42;
-    padding: 10px; flex: 1; min-height: 0; overflow-y: auto; white-space: pre-wrap; word-break: break-word;
-    outline: none;
+    padding: 10px; flex: 1; min-height: 0; overflow-y: auto; outline: none;
   }
   .term-wrap:focus { box-shadow: inset 0 0 0 1px rgba(56,189,248,0.35); }
+  .term-line { white-space: pre-wrap; word-break: break-word; min-height: 1.42em; }
   .term-input-bar {
     display: flex; gap: 6px; padding: 7px 8px; background: var(--panel2); border-top: 1px solid var(--border);
   }
@@ -185,7 +179,6 @@
 </head>
 <body>
 <div class="app">
-  <!-- Top Bar -->
   <div class="topbar">
     <div class="brand">
       <span>🦀 ferris-v</span>
@@ -198,23 +191,23 @@
       <button id="btn-run" class="primary" onclick="sendCmd({cmd: window._running ? 'pause' : 'run'})">▶ Run</button>
       <button onclick="sendCmd({cmd:'step', n:1})" title="Single step (F10)">⏭ Step</button>
       <button onclick="sendCmd({cmd:'step', n:100})">⏭ ×100</button>
-      <button class="warn" onclick="sendCmd({cmd:'bs', n:1})" title="Reverse single step">⏮ Back (bs)</button>
-      <button class="warn" onclick="sendCmd({cmd:'bc'})" title="Reverse continue to breakpoint">⏪ Rev Cont (bc)</button>
+      <button class="warn" onclick="sendCmd({cmd:'bs', n:1})" title="Reverse single step (F9)">⏮ Back</button>
+      <button class="warn" onclick="sendCmd({cmd:'bc'})" title="Reverse continue (Shift+F9)">⏪ Rev Cont</button>
       <button class="cow" onclick="sendCmd({cmd:'cow_capture'})" title="Capture CoW baseline">📸 CoW</button>
       <button class="cow" onclick="sendCmd({cmd:'cow_restore'})" title="Microsecond CoW reset">⚡ Reset</button>
-      <button id="btn-cov" onclick="sendCmd({cmd:'toggle_cov'})">📊 Cov</button>
+      <button id="btn-blk" class="active" onclick="sendCmd({cmd:'toggle_block'})" title="Toggle DecodedBlock cache">⚡ Block</button>
+      <button id="btn-cov" onclick="sendCmd({cmd:'toggle_cov'})" title="Toggle 64 KiB edge coverage">📊 Cov</button>
       <select id="sel-hart" onchange="onSelectHart(this.value)" style="display:none"></select>
     </div>
 
     <div class="stats-strip">
       <div class="stat-item"><span class="stat-lbl">PC</span><span id="st-pc" class="stat-val">0x80000000</span></div>
-      <div class="stat-item"><span class="stat-lbl">Throughput</span><span id="st-mips" class="stat-val mips">0.00 MIPS</span></div>
+      <div class="stat-item"><span class="stat-lbl">Speed</span><span id="st-mips" class="stat-val mips">0.00 MIPS</span></div>
       <div class="stat-item"><span class="stat-lbl">Instret</span><span id="st-instret" class="stat-val">0</span></div>
       <div class="stat-item"><span class="stat-lbl">CLINT mtime</span><span id="st-mtime" class="stat-val">0</span></div>
     </div>
   </div>
 
-  <!-- Time-Travel Scrubber -->
   <div class="timeline-bar">
     <span style="color:var(--accent);font-weight:700">TIME-TRAVEL</span>
     <span id="tt-oldest">0</span>
@@ -224,15 +217,14 @@
     <span id="cow-meta" class="pill">CoW: ready</span>
   </div>
 
-  <!-- Three-Column Studio -->
   <div class="workspace">
-    <!-- Left Column: Registers / CSRs / Coverage -->
+    <!-- Left Column -->
     <div class="card">
       <div class="card-hdr">
         <div class="tabs">
           <div class="tab active" onclick="switchLeftTab('regs', this)">Registers</div>
           <div class="tab" onclick="switchLeftTab('csr', this)">CSR · Sv32 · PMP</div>
-          <div class="tab" onclick="switchLeftTab('cov', this)">Coverage · Events</div>
+          <div class="tab" onclick="switchLeftTab('cov', this)">Cov · Watch · Events</div>
         </div>
       </div>
       <div id="left-regs" class="card-body">
@@ -255,6 +247,19 @@
         </table>
       </div>
       <div id="left-cov" class="card-body" style="display:none">
+        <div class="kbd-hint">Data Watchpoints (Z2/Z3/Z4)</div>
+        <div style="display:flex;gap:4px;margin:4px 0 6px 0">
+          <input id="wp-addr" type="text" placeholder="0x80001000" style="width:110px" />
+          <select id="wp-kind">
+            <option value="1">W</option>
+            <option value="2">R</option>
+            <option value="3">RW</option>
+          </select>
+          <button class="mini" onclick="addWatch()">+Watch</button>
+          <button class="mini" onclick="sendCmd({cmd:'clear_watch'})">Clear</button>
+        </div>
+        <div id="wp-list" class="flag-row"></div>
+        <div class="kbd-hint" style="margin-top:6px">64 KiB Edge Coverage</div>
         <div class="kv-list" id="cov-stats"></div>
         <div class="cov-grid" id="cov-grid"></div>
         <div class="kbd-hint" style="margin-top:8px">VM Events & Traps</div>
@@ -262,11 +267,11 @@
       </div>
     </div>
 
-    <!-- Center Column: Disassembly + Memory Hex -->
+    <!-- Center Column -->
     <div class="center-col">
       <div class="card" style="flex: 1.15">
         <div class="card-hdr">
-          <span>Disassembly <span class="kbd-hint">(click dot to toggle PC breakpoint)</span></span>
+          <span>Disassembly <span class="kbd-hint">(dot = BP · ▶ = Run To)</span></span>
           <div style="display:flex;gap:5px;align-items:center">
             <input id="bp-input" type="text" placeholder="0x80000000" style="width:110px" />
             <button onclick="toggleBpInput()">● BP</button>
@@ -278,32 +283,39 @@
 
       <div class="card" style="flex: 0.95">
         <div class="card-hdr">
-          <span>Memory</span>
-          <div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap">
-            <button onclick="jumpMem('pc')">pc</button>
-            <button onclick="jumpMem('sp')">sp</button>
-            <button onclick="jumpMem('a0')">a0</button>
-            <input id="mem-addr" type="text" value="0x80000000" style="width:110px" onkeydown="if(event.key==='Enter')refreshState()" />
-            <button id="btn-mem-virt" onclick="toggleMemVirt()">PA</button>
+          <span>Memory & Patch</span>
+          <div style="display:flex;gap:4px;align-items:center;flex-wrap:wrap">
+            <button class="mini" onclick="jumpMem('pc')">pc</button>
+            <button class="mini" onclick="jumpMem('sp')">sp</button>
+            <button class="mini" onclick="jumpMem('a0')">a0</button>
+            <input id="mem-addr" type="text" value="0x80000000" style="width:105px" onkeydown="if(event.key==='Enter')refreshState(true)" />
+            <button id="btn-mem-virt" class="mini" onclick="toggleMemVirt()">PA</button>
             <span id="mem-pa-badge" class="pill">PA: 0x80000000</span>
           </div>
+        </div>
+        <div class="sub-toolbar">
+          <span class="kbd-hint">Patch hex bytes @ addr:</span>
+          <input id="patch-hex" type="text" placeholder="deadbeef or 1305a002" style="flex:1;min-width:120px" />
+          <button class="mini warn" onclick="patchMemory()">Patch</button>
+          <span id="mem-pte-badge" class="kbd-hint"></span>
         </div>
         <div id="mem-body" class="card-body hex-dump"></div>
       </div>
     </div>
 
-    <!-- Right Column: Interactive Serial UART Console -->
+    <!-- Right Column: Interactive ANSI Serial Console -->
     <div class="card">
       <div class="card-hdr">
         <span>Serial Console <span class="kbd-hint">(UART0 0x1000_0000)</span></span>
         <div style="display:flex;gap:5px">
-          <button onclick="sendUartText('\x03')" title="Send Ctrl+C">^C</button>
-          <button onclick="clearTerminal()">Clear</button>
+          <button class="mini" onclick="sendUartText('\x03')" title="Send Ctrl+C">^C</button>
+          <button class="mini" onclick="sendUartText('\x0c')" title="Send Ctrl+L">^L</button>
+          <button class="mini" onclick="clearTerminal()">Clear</button>
         </div>
       </div>
       <div id="uart-term" class="term-wrap" tabindex="0" onkeydown="onTermKey(event)"></div>
       <div class="term-input-bar">
-        <input id="uart-line" type="text" placeholder="Type command + Enter (e.g. uname -a, ls /)" onkeydown="if(event.key==='Enter'){sendUartLine();}" />
+        <input id="uart-line" type="text" placeholder="Command + Enter (e.g. uname -a, ls /)" onkeydown="if(event.key==='Enter'){sendUartLine();}" />
         <button onclick="sendUartLine()">Send ↵</button>
       </div>
     </div>
@@ -312,13 +324,23 @@
 
 <script>
 const ABI = ["zero","ra","sp","gp","tp","t0","t1","t2","s0","s1","a0","a1","a2","a3","a4","a5","a6","a7","s2","s3","s4","s5","s6","s7","s8","s9","s10","s11","t3","t4","t5","t6"];
+const ANSI_FG = ["#64748b","#f87171","#34d399","#fbbf24","#60a5fa","#c084fc","#22d3ee","#e2e8f0"];
 window._running = false;
+let clientVer = 0;
 let uartSeq = 0;
 let memVirt = false;
 let lastState = null;
 let termAutoScroll = true;
 
+// Cache DOM keys so paused polls avoid DOM replacement / selection loss.
+let domCache = { regs: "", disasm: "", mem: "", csr: "", pmp: "", cov: "", events: "" };
+
 const termEl = document.getElementById("uart-term");
+let termState = { esc: "", fg: null, bold: false };
+let curLineEl = document.createElement("div");
+curLineEl.className = "term-line";
+termEl.appendChild(curLineEl);
+
 termEl.addEventListener("scroll", () => {
   termAutoScroll = (termEl.scrollTop + termEl.clientHeight + 24 >= termEl.scrollHeight);
 });
@@ -338,7 +360,7 @@ function toggleMemVirt() {
   const b = document.getElementById("btn-mem-virt");
   b.textContent = memVirt ? "Sv32 VA" : "PA";
   b.classList.toggle("active", memVirt);
-  refreshState();
+  refreshState(true);
 }
 
 function jumpMem(which) {
@@ -348,7 +370,7 @@ function jumpMem(which) {
   else if (which === "sp") val = lastState.hart.regs[2] >>> 0;
   else if (which === "a0") val = lastState.hart.regs[10] >>> 0;
   document.getElementById("mem-addr").value = hex32(val);
-  refreshState();
+  refreshState(true);
 }
 
 function onSelectHart(h) { sendCmd({ cmd: "select_hart", hart: parseInt(h, 10) || 0 }); }
@@ -356,6 +378,16 @@ function onSeekTimeline(v) { sendCmd({ cmd: "seek", instret: Number(v) }); }
 function toggleBpInput() {
   const v = document.getElementById("bp-input").value.trim();
   if (v) sendCmd({ cmd: "bp_toggle", addr: v });
+}
+function addWatch() {
+  const addr = document.getElementById("wp-addr").value.trim();
+  const kind = parseInt(document.getElementById("wp-kind").value, 10) || 1;
+  if (addr) sendCmd({ cmd: "add_watch", addr, len: 4, kind });
+}
+function patchMemory() {
+  const addr = document.getElementById("mem-addr").value.trim() || "0x80000000";
+  const hex = document.getElementById("patch-hex").value.trim();
+  if (hex) sendCmd({ cmd: "write_mem", addr, hex, virt: memVirt });
 }
 
 async function sendCmd(obj) {
@@ -365,7 +397,7 @@ async function sendCmd(obj) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(obj)
     });
-    await refreshState();
+    await refreshState(true);
   } catch (_) {}
 }
 
@@ -375,15 +407,17 @@ function sendUartLine() {
   sendUartText(inp.value + "\r");
   inp.value = "";
 }
-function clearTerminal() { termEl.textContent = ""; }
+function clearTerminal() {
+  termEl.innerHTML = "";
+  curLineEl = document.createElement("div");
+  curLineEl.className = "term-line";
+  termEl.appendChild(curLineEl);
+  termState = { esc: "", fg: null, bold: false };
+}
 
 function onTermKey(e) {
-  if (e.ctrlKey && e.key.toLowerCase() === "c") {
-    e.preventDefault(); sendUartText("\x03"); return;
-  }
-  if (e.ctrlKey && e.key.toLowerCase() === "d") {
-    e.preventDefault(); sendUartText("\x04"); return;
-  }
+  if (e.ctrlKey && e.key.toLowerCase() === "c") { e.preventDefault(); sendUartText("\x03"); return; }
+  if (e.ctrlKey && e.key.toLowerCase() === "d") { e.preventDefault(); sendUartText("\x04"); return; }
   if (e.key === "Enter") { e.preventDefault(); sendUartText("\r"); }
   else if (e.key === "Backspace") { e.preventDefault(); sendUartText("\x7f"); }
   else if (e.key === "Tab") { e.preventDefault(); sendUartText("\t"); }
@@ -405,31 +439,75 @@ document.addEventListener("keydown", (e) => {
   else if (e.key === "F9" && e.shiftKey) { e.preventDefault(); sendCmd({ cmd: "bc" }); }
 });
 
+function flushTextRun(txt) {
+  if (!txt) return;
+  const sp = document.createElement("span");
+  if (termState.fg) sp.style.color = termState.fg;
+  if (termState.bold) sp.style.fontWeight = "700";
+  sp.textContent = txt;
+  curLineEl.appendChild(sp);
+}
+
+function applySgr(codes) {
+  for (const raw of codes.split(";")) {
+    const n = parseInt(raw || "0", 10);
+    if (n === 0) { termState.fg = null; termState.bold = false; }
+    else if (n === 1) termState.bold = true;
+    else if (n >= 30 && n <= 37) termState.fg = ANSI_FG[n - 30];
+    else if (n >= 90 && n <= 97) termState.fg = ANSI_FG[n - 90];
+    else if (n === 39) termState.fg = null;
+  }
+}
+
 function appendUart(chunk) {
   if (!chunk) return;
-  // Clean CR/BS/ANSI control codes cleanly for crisp display
-  let buf = termEl.textContent;
-  let i = 0;
-  while (i < chunk.length) {
+  let run = "";
+  for (let i = 0; i < chunk.length; i++) {
     const ch = chunk[i];
-    if (ch === "\x1b" && chunk[i + 1] === "[") {
-      const m = chunk.slice(i).match(/^\x1b\[[0-9;?]*[A-Za-z]/);
-      if (m) {
-        if (m[0] === "\x1b[2J") buf = "";
-        i += m[0].length;
+    if (termState.esc) {
+      termState.esc += ch;
+      if (termState.esc === "\x1b[") continue;
+      if (termState.esc.startsWith("\x1b[")) {
+        if ((ch >= "A" && ch <= "Z") || (ch >= "a" && ch <= "z")) {
+          if (ch === "m") applySgr(termState.esc.slice(2, -1));
+          else if (termState.esc === "\x1b[2J") clearTerminal();
+          termState.esc = "";
+        } else if (termState.esc.length > 24) {
+          termState.esc = "";
+        }
         continue;
       }
+      termState.esc = "";
+      continue;
     }
-    if (ch === "\r") { i++; continue; }
+    if (ch === "\x1b") {
+      flushTextRun(run); run = "";
+      termState.esc = "\x1b";
+      continue;
+    }
+    if (ch === "\r") continue;
+    if (ch === "\n") {
+      flushTextRun(run); run = "";
+      curLineEl = document.createElement("div");
+      curLineEl.className = "term-line";
+      termEl.appendChild(curLineEl);
+      while (termEl.childElementCount > 1500) {
+        termEl.removeChild(termEl.firstElementChild);
+      }
+      continue;
+    }
     if (ch === "\b" || ch === "\x7f") {
-      if (buf.length > 0 && buf[buf.length - 1] !== "\n") buf = buf.slice(0, -1);
-      i++; continue;
+      if (run.length > 0) run = run.slice(0, -1);
+      else if (curLineEl.lastChild) {
+        const t = curLineEl.lastChild.textContent;
+        if (t.length <= 1) curLineEl.removeChild(curLineEl.lastChild);
+        else curLineEl.lastChild.textContent = t.slice(0, -1);
+      }
+      continue;
     }
-    buf += ch;
-    i++;
+    run += ch;
   }
-  if (buf.length > 160000) buf = buf.slice(-120000);
-  termEl.textContent = buf;
+  flushTextRun(run);
   if (termAutoScroll) termEl.scrollTop = termEl.scrollHeight;
 }
 
@@ -440,6 +518,11 @@ function editReg(idx, cur) {
 }
 
 function renderState(s) {
+  if (s.uart && s.uart.text) appendUart(s.uart.text);
+  if (s.uart) uartSeq = s.uart.end;
+  if (s.ver) clientVer = s.ver;
+  if (s.unchanged) return;
+
   lastState = s;
   window._running = s.running;
 
@@ -494,7 +577,6 @@ function renderState(s) {
   document.getElementById("st-instret").textContent = s.instret.toLocaleString();
   document.getElementById("st-mtime").textContent = s.mtime.toLocaleString();
 
-  // Timeline
   const slider = document.getElementById("tt-slider");
   slider.min = s.tt.oldest;
   slider.max = Math.max(s.tt.oldest, s.tt.max);
@@ -506,12 +588,10 @@ function renderState(s) {
     ? ("CoW: ready (" + s.cow.last_restored_pages + "p)")
     : "CoW: off";
 
-  // Coverage button
-  const covBtn = document.getElementById("btn-cov");
-  covBtn.classList.toggle("active", s.cov.enabled);
+  document.getElementById("btn-blk").classList.toggle("active", s.block_cache);
+  document.getElementById("btn-cov").classList.toggle("active", s.cov.enabled);
 
-  // Registers
-  const rg = document.getElementById("reg-grid");
+  // Registers (diff-cached)
   let rHtml = "";
   for (let i = 0; i < 32; i++) {
     const v = s.hart.regs[i] >>> 0;
@@ -520,7 +600,10 @@ function renderState(s) {
       + `<span class="reg-name"><b>${ABI[i]}</b> x${i}</span>`
       + `<span class="reg-val${v === 0 ? " zero" : ""}">${hex32(v)}</span></div>`;
   }
-  rg.innerHTML = rHtml;
+  if (domCache.regs !== rHtml) {
+    domCache.regs = rHtml;
+    document.getElementById("reg-grid").innerHTML = rHtml;
+  }
 
   const fpuSec = document.getElementById("fpu-section");
   if (s.exts.f || s.exts.d) {
@@ -534,7 +617,6 @@ function renderState(s) {
     fpuSec.style.display = "none";
   }
 
-  // mstatus flags
   const ms = s.hart.csrs.mstatus >>> 0;
   const mflags = [
     ["MIE", (ms >> 3) & 1], ["SIE", (ms >> 1) & 1], ["MPIE", (ms >> 7) & 1], ["SPIE", (ms >> 5) & 1],
@@ -561,45 +643,69 @@ function renderState(s) {
     ["scause", `${hex32(c.scause)} (${c.scause_str})`], ["stval", hex32(c.stval)],
     ["stimecmp", c.stimecmp], ["fcsr", hex32(c.fcsr)]
   ];
-  document.getElementById("csr-list").innerHTML = rows.map(
+  const csrHtml = rows.map(
     ([k, v]) => `<div class="kv-row"><span class="kv-k">${k}</span><span class="kv-v">${v}</span></div>`
   ).join("");
+  if (domCache.csr !== csrHtml) {
+    domCache.csr = csrHtml;
+    document.getElementById("csr-list").innerHTML = csrHtml;
+  }
 
-  document.getElementById("pmp-body").innerHTML = s.hart.pmp.map(
+  const pmpHtml = s.hart.pmp.map(
     p => `<tr><td>${p.idx}</td><td>${p.mode}</td><td>${p.perms}</td><td>${p.lo}–${p.hi}</td></tr>`
   ).join("");
+  if (domCache.pmp !== pmpHtml) {
+    domCache.pmp = pmpHtml;
+    document.getElementById("pmp-body").innerHTML = pmpHtml;
+  }
 
-  // Coverage & Events
+  // Watchpoints + Coverage + Events
+  document.getElementById("wp-list").innerHTML = s.watchpoints.length
+    ? s.watchpoints.map(w => `<span class="flag on">${w.kind} @ ${w.addr}</span>`).join("")
+    : `<span class="kbd-hint">(none)</span>`;
+
   document.getElementById("cov-stats").innerHTML =
     `<div class="kv-row"><span class="kv-k">State</span><span class="kv-v">${s.cov.enabled ? "ACTIVE" : "OFF (click 📊 Cov)"}</span></div>`
     + `<div class="kv-row"><span class="kv-k">Unique Edges</span><span class="kv-v">${s.cov.unique.toLocaleString()} / 65,536</span></div>`
-    + `<div class="kv-row"><span class="kv-k">Total Branch Transitions</span><span class="kv-v">${s.cov.total.toLocaleString()}</span></div>`;
-  document.getElementById("cov-grid").innerHTML = s.cov.buckets.map(b => {
+    + `<div class="kv-row"><span class="kv-k">Total Transitions</span><span class="kv-v">${s.cov.total.toLocaleString()}</span></div>`;
+  const covHtml = s.cov.buckets.map(b => {
     const a = b > 0 ? Math.min(1, 0.22 + b / 255) : 0;
     return `<div class="cov-cell" style="${a > 0 ? "background:rgba(16,185,129," + a.toFixed(2) + ")" : ""}"></div>`;
   }).join("");
-  document.getElementById("events-list").innerHTML = s.events.slice().reverse().map(
+  if (domCache.cov !== covHtml) {
+    domCache.cov = covHtml;
+    document.getElementById("cov-grid").innerHTML = covHtml;
+  }
+
+  const evHtml = s.events.slice().reverse().map(
     ev => `<div class="ev-item">${ev.replace(/</g, "&lt;")}</div>`
   ).join("");
+  if (domCache.events !== evHtml) {
+    domCache.events = evHtml;
+    document.getElementById("events-list").innerHTML = evHtml;
+  }
 
-  // Disassembly
-  document.getElementById("disasm-body").innerHTML = s.disasm.map(d =>
-    `<div class="dis-row${d.is_pc ? " pc" : ""}" onclick="sendCmd({cmd:'bp_toggle',addr:'${d.va}'})">`
-    + `<span class="bp-dot${d.bp ? " on" : ""}"></span>`
-    + `<span class="dis-va">${d.va}</span>`
+  const disHtml = s.disasm.map(d =>
+    `<div class="dis-row${d.is_pc ? " pc" : ""}">`
+    + `<span class="bp-dot${d.bp ? " on" : ""}" onclick="sendCmd({cmd:'bp_toggle',addr:'${d.va}'})" title="Toggle breakpoint"></span>`
+    + `<span class="dis-va" onclick="sendCmd({cmd:'bp_toggle',addr:'${d.va}'})">${d.va}</span>`
     + `<span class="dis-raw">${d.raw}</span>`
-    + `<span class="dis-asm">${d.text.replace(/</g, "&lt;")}</span></div>`
+    + `<span class="dis-asm">${d.text.replace(/</g, "&lt;")}</span>`
+    + `<button class="mini runto-btn" onclick="sendCmd({cmd:'run_to',addr:'${d.va}'})" title="Run until ${d.va}">▶ To</button></div>`
   ).join("");
+  if (domCache.disasm !== disHtml) {
+    domCache.disasm = disHtml;
+    document.getElementById("disasm-body").innerHTML = disHtml;
+  }
 
-  // Memory hex view
-  const mb = document.getElementById("mem-body");
-  document.getElementById("mem-pa-badge").textContent = s.mem.ok ? ("PA: " + s.mem.pa) : "UNMAPPED / FAULT";
+  document.getElementById("mem-pa-badge").textContent = s.mem.ok ? ("PA: " + s.mem.pa) : "UNMAPPED";
+  document.getElementById("mem-pte-badge").textContent = s.mem.pte || "";
+  let memHtml = "";
   if (!s.mem.ok) {
-    mb.textContent = "(Address unreadable or unmapped page in current mode)";
+    memHtml = "(Address unreadable or unmapped page in current mode)";
   } else {
     const hex = s.mem.hex;
     const base = s.mem.addr >>> 0;
-    let out = "";
     for (let off = 0; off < hex.length; off += 32) {
       const a = hex32(base + (off >> 1));
       let bStr = "", aStr = "";
@@ -609,29 +715,25 @@ function renderState(s) {
         bStr += byteHex + (j === 7 ? "  " : " ");
         aStr += (val >= 32 && val <= 126) ? String.fromCharCode(val) : ".";
       }
-      out += `<div class="hex-row"><span class="hex-addr">${a}</span>`
+      memHtml += `<div class="hex-row"><span class="hex-addr">${a}</span>`
         + `<span class="hex-bytes">${bStr.padEnd(49, " ")}</span>`
         + `<span class="hex-ascii">|${aStr.replace(/</g, "&lt;")}|</span></div>`;
     }
-    mb.innerHTML = out;
   }
-
-  // Incremental UART output
-  if (s.uart && s.uart.text) {
-    appendUart(s.uart.text);
-  }
-  if (s.uart) {
-    uartSeq = s.uart.end;
+  if (domCache.mem !== memHtml) {
+    domCache.mem = memHtml;
+    document.getElementById("mem-body").innerHTML = memHtml;
   }
 }
 
 let inFlight = false;
-async function refreshState() {
-  if (inFlight) return;
+async function refreshState(force = false) {
+  if (inFlight && !force) return;
   inFlight = true;
   try {
+    const verArg = force ? 0 : clientVer;
     const addr = encodeURIComponent(document.getElementById("mem-addr").value.trim() || "0x80000000");
-    const r = await fetch(`/api/state?uart_from=${uartSeq}&mem_addr=${addr}&mem_len=256&mem_virt=${memVirt ? 1 : 0}`);
+    const r = await fetch(`/api/state?ver=${verArg}&uart_from=${uartSeq}&mem_addr=${addr}&mem_len=256&mem_virt=${memVirt ? 1 : 0}`);
     if (r.ok) {
       const data = await r.json();
       renderState(data);
@@ -640,8 +742,8 @@ async function refreshState() {
   inFlight = false;
 }
 
-refreshState();
-setInterval(refreshState, 90);
+refreshState(true);
+setInterval(() => refreshState(false), 90);
 </script>
 </body>
 </html>

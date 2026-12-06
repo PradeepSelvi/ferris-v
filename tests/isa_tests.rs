@@ -25,7 +25,7 @@ use rv32ima_rs::fpu;
 use rv32ima_rs::gdb;
 use rv32ima_rs::mmu::{AccessType, Mmu};
 use rv32ima_rs::pmp::Pmp;
-use rv32ima_rs::replay::ReplayTape;
+use rv32ima_rs::replay::{ReplayTape, TimeTravelEngine};
 use rv32ima_rs::rvc;
 use rv32ima_rs::slirp::{self, NetMode, GATEWAY_IP, GATEWAY_MAC, GUEST_IP, GUEST_MAC};
 use rv32ima_rs::snapshot;
@@ -3122,22 +3122,62 @@ fn live_web_ui_inspector_and_time_travel() {
     );
     assert!(st4.contains("\"pc\":\"0x80000000\""));
 
-    // 6. Enable live coverage map & quit cleanly
-    let body_cov = "{\"cmd\":\"toggle_cov\"}";
-    let _ = req(
+    // 6. Enable live coverage map, toggle block cache, patch RAM, add watchpoint & verify `ver` cache
+    let post_cmd = |s: &mut TcpStream, body: &str| {
+        let _ = req(
+            s,
+            format!(
+                "POST /api/cmd HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .as_bytes(),
+        );
+    };
+    post_cmd(&mut http, "{\"cmd\":\"toggle_cov\"}");
+    post_cmd(&mut http, "{\"cmd\":\"toggle_block\"}");
+    post_cmd(
+        &mut http,
+        "{\"cmd\":\"add_watch\",\"addr\":\"0x80000100\",\"len\":4,\"kind\":1}",
+    );
+    post_cmd(
+        &mut http,
+        "{\"cmd\":\"write_mem\",\"addr\":\"0x80000100\",\"hex\":\"deadbeef\",\"virt\":false}",
+    );
+
+    let st5 = req(
+        &mut http,
+        b"GET /api/state?uart_from=1&mem_addr=0x80000100&mem_len=16&mem_virt=0 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(st5.contains("\"cov\":{\"enabled\":true"));
+    assert!(st5.contains("\"block_cache\":false"));
+    assert!(st5.contains("\"hex\":\"deadbeef"));
+    assert!(st5.contains("\"kind\":\"W\""));
+
+    // Request with matching `ver` while paused returns compact unchanged frame
+    let ver_pos = st5.find("\"ver\":").unwrap() + 6;
+    let ver_end = st5[ver_pos..].find(',').unwrap() + ver_pos;
+    let ver_num = &st5[ver_pos..ver_end];
+    let st_cached = req(
         &mut http,
         format!(
-            "POST /api/cmd HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
-            body_cov.len(),
-            body_cov
+            "GET /api/state?ver={ver_num}&uart_from=1&mem_addr=0x80000100&mem_len=16&mem_virt=0 HTTP/1.1\r\nHost: localhost\r\n\r\n"
         )
         .as_bytes(),
     );
-    let st5 = req(
+    assert!(st_cached.contains("\"unchanged\":true"));
+
+    // Quote-safe JSON key parser: nested string containing "\"cmd\":\"quit\"" must NOT trigger quit!
+    post_cmd(
         &mut http,
-        b"GET /api/state?uart_from=1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        "{\"data\":\"hello \\\"cmd\\\":\\\"quit\\\"\",\"cmd\":\"uart\"}",
     );
-    assert!(st5.contains("\"cov\":{\"enabled\":true"));
+    let st_after_uart = req(
+        &mut http,
+        b"GET /api/state?ver=0&uart_from=1&mem_addr=0x80000000&mem_len=16&mem_virt=0 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(st_after_uart.contains("\"pc\":\"0x80000000\""));
+    assert!(!st_after_uart.contains("\"hex\":\"deadbeef"));
 
     let body_quit = "{\"cmd\":\"quit\"}";
     let _ = req(
@@ -3152,4 +3192,80 @@ fn live_web_ui_inspector_and_time_travel() {
     drop(http);
     let m = srv.join().unwrap();
     assert_eq!(m.harts[0].pc, RAM_BASE);
+}
+
+#[test]
+fn replay_tape_bounded_pruning_and_time_travel() {
+    // Poll Goldfish RTC repeatedly so events accumulate across multiple checkpoints,
+    // verify TimeTravelEngine with prune_old_events evicts prefix events cleanly while
+    // retaining exact replay consistency within the remaining checkpoint window.
+    let prog = [
+        enc_u(RTC_BASE, 1, 0x37),
+        enc_i(0, 1, 2, 10, 0x03), // lw x10, 0(RTC) -> triggers RtcHostNs event
+        enc_i(1, 11, 0, 11, 0x13), // addi x11, x11, 1
+        enc_j(-8, 0),             // j to lw x10, 0(RTC)
+    ];
+    let (mut cpu, _) = make_cpu(&prog);
+    cpu.bus.recorder = ReplayTape::record();
+    let mut harts = vec![std::mem::take(&mut cpu.hart)];
+    let mut bus = cpu.bus;
+    let mut tt = TimeTravelEngine::new(&harts, &mut bus, 6, 3);
+    tt.prune_old_events = true;
+
+    for _ in 0..36 {
+        harts[0].step_with(&mut bus, true);
+        tt.maybe_checkpoint(&harts, &mut bus);
+    }
+
+    assert!(bus.recorder.event_base_idx > 0);
+    assert!(bus.recorder.events.len() < bus.recorder.total_event_count());
+    let oldest = tt.oldest_instret();
+    assert!(oldest > 0);
+
+    // Capture expected live RTC register at end of forward run, then rewind to `oldest` and re-run
+    let final_ins = harts[0].instret;
+    let expected_x10 = harts[0].reg(10);
+    let expected_x11 = harts[0].reg(11);
+    assert!(tt.seek_exact(oldest, &mut harts, &mut bus));
+    assert!(tt.seek_exact(final_ins, &mut harts, &mut bus));
+    assert_eq!(harts[0].reg(10), expected_x10);
+    assert_eq!(harts[0].reg(11), expected_x11);
+}
+
+#[test]
+fn replay_tape_bounded_pruning_and_time_travel() {
+    // Poll Goldfish RTC repeatedly so events accumulate across multiple checkpoints,
+    // verify TimeTravelEngine with prune_old_events evicts prefix events cleanly while
+    // retaining exact replay consistency within the remaining checkpoint window.
+    let prog = [
+        enc_u(RTC_BASE, 1, 0x37),
+        enc_i(0, 1, 2, 10, 0x03),  // lw x10, 0(RTC) -> triggers RtcHostNs event
+        enc_i(1, 11, 0, 11, 0x13), // addi x11, x11, 1
+        enc_j(-8, 0),              // j to lw x10, 0(RTC)
+    ];
+    let (mut cpu, _) = make_cpu(&prog);
+    cpu.bus.recorder = ReplayTape::record();
+    let mut harts = vec![std::mem::take(&mut cpu.hart)];
+    let mut bus = cpu.bus;
+    let mut tt = TimeTravelEngine::new(&harts, &mut bus, 6, 3);
+    tt.prune_old_events = true;
+
+    for _ in 0..36 {
+        harts[0].step_with(&mut bus, true);
+        tt.maybe_checkpoint(&harts, &mut bus);
+    }
+
+    assert!(bus.recorder.event_base_idx > 0);
+    assert!(bus.recorder.events.len() < bus.recorder.total_event_count());
+    let oldest = tt.oldest_instret();
+    assert!(oldest > 0);
+
+    // Capture expected live RTC register at end of forward run, then rewind to `oldest` and re-run
+    let final_ins = harts[0].instret;
+    let expected_x10 = harts[0].reg(10);
+    let expected_x11 = harts[0].reg(11);
+    assert!(tt.seek_exact(oldest, &mut harts, &mut bus));
+    assert!(tt.seek_exact(final_ins, &mut harts, &mut bus));
+    assert_eq!(harts[0].reg(10), expected_x10);
+    assert_eq!(harts[0].reg(11), expected_x11);
 }
