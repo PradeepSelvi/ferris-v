@@ -2,7 +2,7 @@
 
 # 🦀 `ferris-v` (`rv32ima-rs`)
 
-**Zero-dependency, pure-Rust RISC-V full-system emulator (`RV32IMAFDC` + `Zba`/`Zbb`/`Zbs` + `Zicond` · `M`/`S`/`U` · `Sv32` · `PMP` · `1–8 Hart SMP`)**
+**Zero-dependency, pure-Rust RISC-V full-system emulator (`RV32IMAFDC` + `RV64IMAFDC` + `Zba`/`Zbb`/`Zbs` + `Zicond` · `M`/`S`/`U` · `Sv32`/`Sv39`/`Sv48` · `PMP` · `VirtIO-GPU` · `1–8 Hart SMP`)**
 
 Boot **OpenSBI + Linux 6.6** interactively at **83+ MIPS**, prototype **custom ISA instructions**, fuzz with **microsecond CoW dirty-page snapshots**, and debug backward in time with **deterministic replay + GDB `reverse-step` / `reverse-continue`**.
 
@@ -46,12 +46,12 @@ Most RISC-V emulators force a tradeoff: toy single-file interpreters cannot boot
 ## 🎯 Highlights
 
 - **Full-System ISA & Execution (`src/cpu.rs`, `src/block.rs`, `src/fpu.rs`, `src/rvc.rs`)**:
-  - **Base & Extensions**: `RV32I`, `M` (mul/div/rem), `A` (SMP-coherent `LR.W`/`SC.W` + AMOs), `F`/`D` (IEEE-754 hard float, single-rounding FMA, NaN-boxing, `fcsr`/`frm`/`fflags`, `mstatus.FS`), `C` (16-bit compressed including `C.FLW`/`C.FSW`/`C.FLD`/`C.FSD`), plus optional `Zba`/`Zbb`/`Zbs` (`--ext-b`) and `Zicond` (`--ext-zicond`).
+  - **Base & Extensions (`src/cpu.rs`, `src/cpu64.rs`)**: `RV32I` & `RV64I`, `M` (mul/div/rem + `*W`), `A` (SMP-coherent `LR.{W,D}`/`SC.{W,D}` + AMOs), `F`/`D` (IEEE-754 hard float, single-rounding FMA, NaN-boxing, `fcsr`/`frm`/`fflags`, `mstatus.FS`), `C` (16-bit compressed including `RV64C`), plus optional `Zba`/`Zbb`/`Zbs` (`--ext-b`) and `Zicond` (`--ext-zicond`).
   - **Fast Basic-Block Cache & Opt-In Native JIT (`src/block.rs`, `src/jit.rs`)**: 32,768-slot `DecodedBlock` cache grouping up to 16 intra-page instructions with `code_page_bitmap` O(1) coherence and intra-page chained execution, plus optional `--features jit` (`x86_64` W^X native block JIT with `ra`/`sp`/`a0` register pinning, `div`/`rem`/`Zba`/`Zbb`/`Zbs` codegen, `CoverageMap` edge recording, and cross-page Bare/`Sv32` `fetch_tlb` tail-chaining).
-- **Privileged Architecture, MMU & Debug (`src/csr.rs`, `src/mmu.rs`, `src/pmp.rs`)**:
-  - Machine (`M`), Supervisor (`S`), and User (`U`) modes with full trap delegation, `Sv32` 4 KiB pages + 4 MiB megapages + `ASID` + `G` bit + 3-slot inline micro-TLB, precomputed 16-entry `PMP` (`TOR`/`NA4`/`NAPOT`/`L`), `Sstc` (`stimecmp`), and `Sdtrig` (`tselect`/`tdata1..3`).
-- **Complete VirtIO & System Peripherals (`src/bus.rs`, `src/slirp.rs`, `src/virtio*.rs`)**:
-  - `8250/16550` UART (with `Condvar` low-CPU `WFI` sleep and `Ctrl+A` monitor shortcuts), multi-hart `CLINT`, 16-context `PLIC`, `SiFive Test`/`SYSCON`, `Goldfish RTC`, streaming file-backed `virtio-blk` (`INDIRECT` + `FLUSH`), `virtio-rng`, `virtio-9p` (`9P2000.L` host folder sharing), and `virtio-net` with built-in pure-Rust **SLIRP NAT** (Ethernet, ARP, DHCP, ICMP, UDP, TCP + `--net user,hostfwd=...`) and `loopback`.
+- **Privileged Architecture, MMU & Debug (`src/csr.rs`, `src/csr64.rs`, `src/mmu.rs`, `src/mmu64.rs`, `src/pmp.rs`)**:
+  - Machine (`M`), Supervisor (`S`), and User (`U`) modes with full trap delegation, **`Sv32` / `Sv39` / `Sv48`** page tables (4 KiB pages + superpages + `ASID` + `G` bit + inline micro-TLB), precomputed 16-entry `PMP` (`TOR`/`NA4`/`NAPOT`/`L`), `Sstc` (`stimecmp`), and `Sdtrig` (`tselect`/`tdata1..3`).
+- **Complete VirtIO, Display & System Peripherals (`src/bus.rs`, `src/gpu.rs`, `src/slirp.rs`, `src/virtio*.rs`)**:
+  - `8250/16550` UART (with `Condvar` low-CPU `WFI` sleep and `Ctrl+A` monitor shortcuts), multi-hart `CLINT`, 16-context `PLIC`, `SiFive Test`/`SYSCON`, `Goldfish RTC`, **`SimpleFB`** (`0x5000_0000`) + **`VirtIO-GPU` 2D** + **`VirtIO-Input`** (rendered in the `--ui` HTML5 `<canvas>` Display tab), streaming file-backed `virtio-blk` (`INDIRECT` + `FLUSH`), `virtio-rng`, `virtio-9p` (`9P2000.L` host folder sharing), and `virtio-net` with built-in pure-Rust **SLIRP NAT** (Ethernet, ARP, DHCP, ICMP, UDP, TCP + `--net user,hostfwd=...`) and `loopback`.
 - **Research, Fuzzing & Time-Travel Tooling (`src/ext.rs`, `src/cow_snap.rs`, `src/fuzz.rs`, `src/profile.rs`, `src/replay.rs`, `src/gdb.rs`)**:
   - Pluggable `IsaExtension` trait (`custom-0..3` & custom CSRs) + `CustomDemoExt`, `64 KiB` edge-coverage bitmap (`CoverageMap`), `FVSNAP01–03` portable binary snapshots, `CowSnapshot` / `CowTimeline` 4 KiB dirty-page resets with selective code-page invalidation, built-in coverage-guided **`ferris-v fuzz`** micro-fuzzer (saving `.snap` + `.rec` crash triage bundles), symbol-aware **Flamegraph call-stack profiler** (`--profile` / Web UI), **client-isolated Delta SSE** browser cockpit (`--ui`), `FVREC01` deterministic I/O recording/replay, and multi-hart GDB RSP (`fpu.xml`, `csr.xml`, `Z1–Z4` watchpoints, `bs`/`bc` reverse debugging).
 
@@ -272,6 +272,9 @@ flowchart LR
 | Flag | Description |
 | :--- | :--- |
 | `--machine <mini\|virt>` | Board memory-map profile (`mini` default, or `virt` for OpenSBI / QEMU `virt` layout) |
+| `--arch <rv32\|rv64>` | Select architecture width (auto-detected from ELF32/ELF64 headers) |
+| `--sv48` | Advertise `Sv48` MMU in auto-generated RV64 DTB (`Sv39` default) |
+| `--gpu` / `--fb <WxH>` | Enable `SimpleFB` + `VirtIO-GPU` + `VirtIO-Input` rendered onto the Web UI `<canvas>` |
 | `--smp <N>` | Number of hardware harts (`1..=8`, default `1`) |
 | `--dtb <path>` | Override auto-generated Device Tree Blob with a custom file |
 | `--append <cmdline>` | Kernel bootargs string embedded into the auto-generated DTB |
@@ -312,7 +315,7 @@ flowchart LR
 
 | Check | Scope | Result |
 | :--- | :--- | :--- |
-| **`cargo test`** (default & `--features jit`, Windows & WSL `rustc 1.75.0`) | Integration suite (`tests/isa_tests.rs`) + library doc-test (`src/lib.rs`) | **52 / 52** passed + **1 / 1** doc-test passed |
+| **`cargo test`** (default & `--features jit`, Windows & WSL `rustc 1.75.0`) | Integration suite (`tests/isa_tests.rs`) + library doc-test (`src/lib.rs`) | **55 / 55** passed + **1 / 1** doc-test passed |
 | **`cargo clippy --all-targets -- -D warnings`** | Strict linting (`default` & `--features jit`, Windows `1.99.1` & Linux `1.75.0`) | **0 warnings** |
 | **`cargo fmt --all -- --check`** | Workspace formatting check | **Passed** |
 | **Official `riscv-tests` ISA Suite** | `rv32{ui,um,ua,uc,uf,ud,mi,si}-(p\|v)-*` (`--tohost --ext-c --ext-d`) | **180 / 180** ELFs passed |

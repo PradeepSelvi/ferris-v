@@ -67,6 +67,15 @@ fn csr_name(csr: u32) -> Option<&'static str> {
 
 /// Disassembles a 32-bit RV32IMA instruction at `pc` into assembly text.
 pub fn disassemble(ir: u32, pc: u32) -> String {
+    disassemble_inner(ir, pc as u64, false)
+}
+
+/// Disassembles a 32-bit RV64IMAFDC instruction at `pc` into assembly text.
+pub fn disassemble64(ir: u32, pc: u64) -> String {
+    disassemble_inner(ir, pc, true)
+}
+
+fn disassemble_inner(ir: u32, pc: u64, rv64: bool) -> String {
     let op = decode::opcode(ir);
     let rd = decode::rd(ir);
     let f3 = decode::funct3(ir);
@@ -78,7 +87,7 @@ pub fn disassemble(ir: u32, pc: u32) -> String {
         0x37 => format!("lui {}, {:#x}", reg_name(rd), decode::imm_u(ir) >> 12),
         0x17 => format!("auipc {}, {:#x}", reg_name(rd), decode::imm_u(ir) >> 12),
         0x6F => {
-            let target = pc.wrapping_add(decode::imm_j(ir));
+            let target = pc.wrapping_add(decode::imm_j(ir) as i32 as i64 as u64);
             format!("jal {}, {target:#010x}", reg_name(rd))
         }
         0x67 if f3 == 0 => {
@@ -95,7 +104,7 @@ pub fn disassemble(ir: u32, pc: u32) -> String {
                 0x7 => "bgeu",
                 _ => return format!(".word {ir:#010x}"),
             };
-            let target = pc.wrapping_add(decode::imm_b(ir));
+            let target = pc.wrapping_add(decode::imm_b(ir) as i32 as i64 as u64);
             format!(
                 "{mnem} {}, {}, {target:#010x}",
                 reg_name(rs1),
@@ -107,8 +116,10 @@ pub fn disassemble(ir: u32, pc: u32) -> String {
                 0x0 => "lb",
                 0x1 => "lh",
                 0x2 => "lw",
+                0x3 if rv64 => "ld",
                 0x4 => "lbu",
                 0x5 => "lhu",
+                0x6 if rv64 => "lwu",
                 _ => return format!(".word {ir:#010x}"),
             };
             let imm = decode::imm_i(ir) as i32;
@@ -119,10 +130,68 @@ pub fn disassemble(ir: u32, pc: u32) -> String {
                 0x0 => "sb",
                 0x1 => "sh",
                 0x2 => "sw",
+                0x3 if rv64 => "sd",
                 _ => return format!(".word {ir:#010x}"),
             };
             let imm = decode::imm_s(ir) as i32;
             format!("{mnem} {}, {}({})", reg_name(rs2), imm, reg_name(rs1))
+        }
+        0x1B if rv64 => {
+            let imm = decode::imm_i(ir) as i32;
+            let shamt = (ir >> 20) & 0x1F;
+            let f6 = ir >> 26;
+            match f3 {
+                0x0 => format!("addiw {}, {}, {}", reg_name(rd), reg_name(rs1), imm),
+                0x1 if f6 == 0x00 => format!("slliw {}, {}, {shamt}", reg_name(rd), reg_name(rs1)),
+                0x1 if (ir >> 20) == 0x600 => format!("clzw {}, {}", reg_name(rd), reg_name(rs1)),
+                0x1 if (ir >> 20) == 0x601 => format!("ctzw {}, {}", reg_name(rd), reg_name(rs1)),
+                0x1 if (ir >> 20) == 0x602 => format!("cpopw {}, {}", reg_name(rd), reg_name(rs1)),
+                0x1 if f6 == 0x02 => {
+                    format!(
+                        "slli.uw {}, {}, {}",
+                        reg_name(rd),
+                        reg_name(rs1),
+                        (ir >> 20) & 0x3F
+                    )
+                }
+                0x5 if f6 == 0x00 => format!("srliw {}, {}, {shamt}", reg_name(rd), reg_name(rs1)),
+                0x5 if f6 == 0x10 => format!("sraiw {}, {}, {shamt}", reg_name(rd), reg_name(rs1)),
+                0x5 if f6 == 0x18 => format!("roriw {}, {}, {shamt}", reg_name(rd), reg_name(rs1)),
+                _ => format!(".word {ir:#010x}"),
+            }
+        }
+        0x3B if rv64 => {
+            if f7 == 0x04 && f3 == 0x0 && rs2 == 0 {
+                return format!("add.uw {}, {}, zero", reg_name(rd), reg_name(rs1));
+            }
+            if f7 == 0x04 && f3 == 0x4 && rs2 == 0 {
+                return format!("zext.h {}, {}", reg_name(rd), reg_name(rs1));
+            }
+            let mnem = match (f7, f3) {
+                (0x00, 0x0) => "addw",
+                (0x20, 0x0) => "subw",
+                (0x00, 0x1) => "sllw",
+                (0x00, 0x5) => "srlw",
+                (0x20, 0x5) => "sraw",
+                (0x01, 0x0) => "mulw",
+                (0x01, 0x4) => "divw",
+                (0x01, 0x5) => "divuw",
+                (0x01, 0x6) => "remw",
+                (0x01, 0x7) => "remuw",
+                (0x04, 0x0) => "add.uw",
+                (0x10, 0x2) => "sh1add.uw",
+                (0x10, 0x4) => "sh2add.uw",
+                (0x10, 0x6) => "sh3add.uw",
+                (0x30, 0x1) => "rolw",
+                (0x30, 0x5) => "rorw",
+                _ => return format!(".word {ir:#010x}"),
+            };
+            format!(
+                "{mnem} {}, {}, {}",
+                reg_name(rd),
+                reg_name(rs1),
+                reg_name(rs2)
+            )
         }
         0x13 => {
             let imm = decode::imm_i(ir) as i32;
@@ -281,8 +350,14 @@ pub fn disassemble(ir: u32, pc: u32) -> String {
                 0x1C if f3 == 0 && fmt == 0 && rs2 == 0 => {
                     format!("fmv.x.w {}, f{rs1}", reg_name(rd))
                 }
+                0x1C if f3 == 0 && fmt == 1 && rs2 == 0 => {
+                    format!("fmv.x.d {}, f{rs1}", reg_name(rd))
+                }
                 0x1E if f3 == 0 && fmt == 0 && rs2 == 0 => {
                     format!("fmv.w.x f{rd}, {}", reg_name(rs1))
+                }
+                0x1E if f3 == 0 && fmt == 1 && rs2 == 0 => {
+                    format!("fmv.d.x f{rd}, {}", reg_name(rs1))
                 }
                 _ => format!("fp.{suffix} (0x{f7:02x}) f{rd}, f{rs1}, f{rs2}"),
             }
@@ -313,26 +388,27 @@ pub fn disassemble(ir: u32, pc: u32) -> String {
             0x1 => "fence.i".to_string(),
             _ => format!(".word {ir:#010x}"),
         },
-        0x2F if f3 == 0x2 => {
+        0x2F if f3 == 0x2 || (rv64 && f3 == 0x3) => {
             let f5 = decode::funct5(ir);
+            let w = if f3 == 0x3 { "d" } else { "w" };
             if f5 == 0x02 && rs2 == 0 {
-                return format!("lr.w {}, ({})", reg_name(rd), reg_name(rs1));
+                return format!("lr.{w} {}, ({})", reg_name(rd), reg_name(rs1));
             }
-            let mnem = match f5 {
-                0x03 => "sc.w",
-                0x01 => "amoswap.w",
-                0x00 => "amoadd.w",
-                0x04 => "amoxor.w",
-                0x0C => "amoand.w",
-                0x08 => "amoor.w",
-                0x10 => "amomin.w",
-                0x14 => "amomax.w",
-                0x18 => "amominu.w",
-                0x1C => "amomaxu.w",
+            let base = match f5 {
+                0x03 => "sc",
+                0x01 => "amoswap",
+                0x00 => "amoadd",
+                0x04 => "amoxor",
+                0x0C => "amoand",
+                0x08 => "amoor",
+                0x10 => "amomin",
+                0x14 => "amomax",
+                0x18 => "amominu",
+                0x1C => "amomaxu",
                 _ => return format!(".word {ir:#010x}"),
             };
             format!(
-                "{mnem} {}, {}, ({})",
+                "{base}.{w} {}, {}, ({})",
                 reg_name(rd),
                 reg_name(rs2),
                 reg_name(rs1)

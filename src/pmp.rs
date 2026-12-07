@@ -19,6 +19,7 @@ const PMP_L: u8 = 1 << 7;
 pub struct Pmp {
     pub cfg: [u8; NUM_PMP],
     pub addr: [u32; NUM_PMP],
+    pub addr64: [u64; NUM_PMP],
     pub strict_unconfigured: bool,
     configured: bool,
     ranges: [(u64, u64); NUM_PMP],
@@ -36,6 +37,7 @@ impl Pmp {
         Self {
             cfg: [0; NUM_PMP],
             addr: [0; NUM_PMP],
+            addr64: [0; NUM_PMP],
             strict_unconfigured: false,
             configured: false,
             ranges: [(0, 0); NUM_PMP],
@@ -97,6 +99,53 @@ impl Pmp {
             return;
         }
         self.addr[idx] = val;
+        self.addr64[idx] = val as u64;
+        self.refresh_configured();
+    }
+
+    /// Reads 64-bit `pmpcfg[reg]` (`reg` in `[0, 2]` on RV64).
+    pub fn read_cfg64(&self, reg: usize) -> u64 {
+        let base = if reg == 0 { 0 } else { 8 };
+        let mut out = 0u64;
+        for i in 0..8 {
+            out |= (self.cfg[base + i] as u64) << (i * 8);
+        }
+        out
+    }
+
+    /// Writes 64-bit `pmpcfg[reg]` (`reg` in `[0, 2]` on RV64).
+    pub fn write_cfg64(&mut self, reg: usize, val: u64) {
+        let base = if reg == 0 { 0 } else { 8 };
+        for i in 0..8 {
+            let idx = base + i;
+            if (self.cfg[idx] & PMP_L) != 0 {
+                continue;
+            }
+            let mut byte = ((val >> (i * 8)) & 0x9F) as u8;
+            if (byte & (PMP_R | PMP_W)) == PMP_W {
+                byte &= !(PMP_R | PMP_W | PMP_X);
+            }
+            self.cfg[idx] = byte;
+        }
+        self.refresh_configured();
+    }
+
+    /// Reads RV64 `pmpaddr[idx]` (`idx` in `0..16`).
+    pub fn read_addr64(&self, idx: usize) -> u64 {
+        self.addr64[idx]
+    }
+
+    /// Writes RV64 `pmpaddr[idx]` (`idx` in `0..16`).
+    pub fn write_addr64(&mut self, idx: usize, val: u64) {
+        if (self.cfg[idx] & PMP_L) != 0 {
+            return;
+        }
+        if idx + 1 < NUM_PMP && (self.cfg[idx + 1] & (PMP_L | PMP_A_MASK)) == (PMP_L | PMP_A_TOR) {
+            return;
+        }
+        let masked = val & ((1u64 << 54) - 1);
+        self.addr64[idx] = masked;
+        self.addr[idx] = masked as u32;
         self.refresh_configured();
     }
 
@@ -115,19 +164,27 @@ impl Pmp {
         out
     }
 
-    /// Checks whether a physical access `[pa, pa + size)` is permitted in `priv_mode`.
+    /// Checks whether a 32-bit physical access `[pa, pa + size)` is permitted in `priv_mode`.
     #[inline(always)]
     pub fn check(&self, pa: u32, size: u32, access: AccessType, priv_mode: u8) -> bool {
         if !self.is_active() {
             return true;
         }
-        self.check_slow(pa, size, access, priv_mode)
+        self.check_slow_u64(pa as u64, size as u64, access, priv_mode)
+    }
+
+    /// Checks whether a 64-bit physical access `[pa, pa + size)` is permitted in `priv_mode`.
+    #[inline(always)]
+    pub fn check_u64(&self, pa: u64, size: u64, access: AccessType, priv_mode: u8) -> bool {
+        if !self.is_active() {
+            return true;
+        }
+        self.check_slow_u64(pa, size, access, priv_mode)
     }
 
     #[inline]
-    fn check_slow(&self, pa: u32, size: u32, access: AccessType, priv_mode: u8) -> bool {
-        let start = pa as u64;
-        let end = start + (size.max(1) as u64);
+    fn check_slow_u64(&self, start: u64, size: u64, access: AccessType, priv_mode: u8) -> bool {
+        let end = start.saturating_add(size.max(1));
 
         for i in 0..NUM_PMP {
             let c = self.cfg[i];
@@ -168,22 +225,25 @@ impl Pmp {
                 let lo = if idx == 0 {
                     0
                 } else {
-                    (self.addr[idx - 1] as u64) << 2
+                    self.addr64[idx - 1] << 2
                 };
-                let hi = (self.addr[idx] as u64) << 2;
+                let hi = self.addr64[idx] << 2;
                 (lo, hi)
             }
             PMP_A_NA4 => {
-                let lo = (self.addr[idx] as u64) << 2;
+                let lo = self.addr64[idx] << 2;
                 (lo, lo + 4)
             }
             PMP_A_NAPOT => {
-                let a = self.addr[idx] as u64;
-                if a == u32::MAX as u64 {
+                let a = self.addr64[idx];
+                if a == u32::MAX as u64 && self.addr[idx] as u64 == a {
+                    return (0, u64::MAX);
+                }
+                if a >= ((1u64 << 54) - 1) {
                     return (0, u64::MAX);
                 }
                 let k = (!a).trailing_zeros();
-                let grain = 1u64 << (k + 3);
+                let grain = 1u64.checked_shl(k + 3).unwrap_or(u64::MAX);
                 let mask = !((1u64 << (k + 1)) - 1);
                 let lo = (a & mask) << 2;
                 (lo, lo.saturating_add(grain))

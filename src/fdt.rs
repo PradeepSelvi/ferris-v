@@ -1,10 +1,11 @@
 //! Zero-dependency Flattened Device Tree (DTB v17) generator for `mini` and `virt` boards.
 
 use crate::bus::{
-    MachineKind, CLINT_BASE, PLIC_BASE, RAM_BASE, RTC_BASE, SIFIVE_TEST_BASE, SYSCON_BASE,
-    SYSCON_POWEROFF, SYSCON_REBOOT, UART_BASE, VIRTIO_9P_BASE, VIRTIO_BASE, VIRTIO_NET_BASE,
-    VIRTIO_RNG_BASE, VIRT_CLINT_BASE,
+    MachineKind, CLINT_BASE, PLIC_BASE, RAM_BASE, RTC_BASE, SIFIVE_TEST_BASE, SIMPLEFB_BASE,
+    SYSCON_BASE, SYSCON_POWEROFF, SYSCON_REBOOT, UART_BASE, VIRTIO_9P_BASE, VIRTIO_BASE,
+    VIRTIO_GPU_BASE, VIRTIO_INPUT_BASE, VIRTIO_NET_BASE, VIRTIO_RNG_BASE, VIRT_CLINT_BASE,
 };
+use crate::gpu::{DEFAULT_FB_HEIGHT, DEFAULT_FB_WIDTH};
 
 const FDT_MAGIC: u32 = 0xD00D_FEED;
 const FDT_VERSION: u32 = 17;
@@ -26,12 +27,43 @@ pub struct FdtConfig<'a> {
     pub enable_d: bool,
     pub enable_b: bool,
     pub enable_zicond: bool,
+    pub is_rv64: bool,
+    pub mmu_sv48: bool,
     pub has_disk: bool,
     pub has_rng: bool,
     pub has_9p: bool,
     pub has_net: bool,
+    pub has_gpu: bool,
+    pub fb_width: u32,
+    pub fb_height: u32,
     pub bootargs: Option<&'a str>,
     pub initrd: Option<(u32, u32)>,
+}
+
+impl Default for FdtConfig<'_> {
+    fn default() -> Self {
+        Self {
+            machine: MachineKind::Virt,
+            ram_size: crate::bus::RAM_SIZE as u32,
+            smp_cpus: 1,
+            enable_c: false,
+            enable_f: false,
+            enable_d: false,
+            enable_b: false,
+            enable_zicond: false,
+            is_rv64: false,
+            mmu_sv48: false,
+            has_disk: false,
+            has_rng: false,
+            has_9p: false,
+            has_net: false,
+            has_gpu: false,
+            fb_width: DEFAULT_FB_WIDTH,
+            fb_height: DEFAULT_FB_HEIGHT,
+            bootargs: None,
+            initrd: None,
+        }
+    }
 }
 
 struct FdtBuilder {
@@ -211,7 +243,7 @@ pub fn generate_dtb(cfg: &FdtConfig<'_>) -> Vec<u8> {
         "timebase-frequency",
         if is_virt { 10_000_000 } else { 1_000_000 },
     );
-    let mut isa = String::from("rv32ima");
+    let mut isa = String::from(if cfg.is_rv64 { "rv64ima" } else { "rv32ima" });
     let mut exts = vec!["i", "m", "a"];
     if cfg.enable_f || cfg.enable_d {
         isa.push('f');
@@ -240,6 +272,18 @@ pub fn generate_dtb(cfg: &FdtConfig<'_>) -> Vec<u8> {
         exts.push("zicond");
     }
 
+    let mmu_str = if !is_virt {
+        "riscv,none"
+    } else if cfg.is_rv64 {
+        if cfg.mmu_sv48 {
+            "riscv,sv48"
+        } else {
+            "riscv,sv39"
+        }
+    } else {
+        "riscv,sv32"
+    };
+
     for hart in 0..smp {
         b.begin_node(&format!("cpu@{hart}"));
         b.prop_str("device_type", "cpu");
@@ -248,10 +292,7 @@ pub fn generate_dtb(cfg: &FdtConfig<'_>) -> Vec<u8> {
         b.prop_str("compatible", "riscv");
         b.prop_str("riscv,isa", &isa);
         b.prop_str_list("riscv,isa-extensions", &exts);
-        b.prop_str(
-            "mmu-type",
-            if is_virt { "riscv,sv32" } else { "riscv,none" },
-        );
+        b.prop_str("mmu-type", mmu_str);
         b.begin_node("interrupt-controller");
         b.prop_u32("#interrupt-cells", 1);
         b.prop_empty("interrupt-controller");
@@ -339,6 +380,37 @@ pub fn generate_dtb(cfg: &FdtConfig<'_>) -> Vec<u8> {
         b.prop_u32("interrupt-parent", PHANDLE_PLIC);
         b.prop_cells("reg", &[0, VIRTIO_NET_BASE, 0, 0x1000]);
         b.prop_str("compatible", "virtio,mmio");
+        b.end_node();
+    }
+
+    if cfg.has_gpu {
+        if is_virt {
+            b.begin_node(&format!("virtio_mmio@{VIRTIO_GPU_BASE:x}"));
+            b.prop_u32("interrupts", 5);
+            b.prop_u32("interrupt-parent", PHANDLE_PLIC);
+            b.prop_cells("reg", &[0, VIRTIO_GPU_BASE, 0, 0x1000]);
+            b.prop_str("compatible", "virtio,mmio");
+            b.end_node();
+
+            b.begin_node(&format!("virtio_mmio@{VIRTIO_INPUT_BASE:x}"));
+            b.prop_u32("interrupts", 6);
+            b.prop_u32("interrupt-parent", PHANDLE_PLIC);
+            b.prop_cells("reg", &[0, VIRTIO_INPUT_BASE, 0, 0x1000]);
+            b.prop_str("compatible", "virtio,mmio");
+            b.end_node();
+        }
+
+        let w = cfg.fb_width.max(64);
+        let h = cfg.fb_height.max(64);
+        let stride = w * 4;
+        let size = stride * h;
+        b.begin_node(&format!("framebuffer@{SIMPLEFB_BASE:x}"));
+        b.prop_str("compatible", "simple-framebuffer");
+        b.prop_cells("reg", &[0, SIMPLEFB_BASE, 0, size]);
+        b.prop_u32("width", w);
+        b.prop_u32("height", h);
+        b.prop_u32("stride", stride);
+        b.prop_str("format", "a8r8g8b8");
         b.end_node();
     }
 

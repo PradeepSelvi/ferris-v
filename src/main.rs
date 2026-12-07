@@ -10,12 +10,15 @@ use std::time::{Duration, Instant};
 use rv32ima_rs::bus::{Bus, MachineKind, RAM_BASE, RAM_SIZE};
 use rv32ima_rs::clint::MAX_HARTS;
 use rv32ima_rs::cpu::{Machine, LOG_IRQ, LOG_MMIO, LOG_MMU, LOG_TRAP};
+use rv32ima_rs::cpu64::Machine64;
 use rv32ima_rs::csr::MENVCFGH_STCE;
+use rv32ima_rs::csr64::MENVCFG_STCE;
 use rv32ima_rs::elf;
 use rv32ima_rs::ext::{CoverageMap, CustomDemoExt};
 use rv32ima_rs::fdt::{self, FdtConfig};
 use rv32ima_rs::fuzz::{FuzzConfig, FuzzerEngine};
 use rv32ima_rs::gdb;
+use rv32ima_rs::gpu::{DEFAULT_FB_HEIGHT, DEFAULT_FB_WIDTH};
 use rv32ima_rs::profile::CallProfiler;
 use rv32ima_rs::replay::ReplayTape;
 use rv32ima_rs::slirp::{self, NetMode};
@@ -29,7 +32,18 @@ use rv32ima_rs::virtio_rng::VirtioRng;
 
 const DEFAULT_VIRT_KERNEL_ADDR: u32 = 0x8040_0000;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArchMode {
+    Auto,
+    Rv32,
+    Rv64,
+}
+
 struct Config {
+    arch: ArchMode,
+    mmu_sv48: bool,
+    enable_gpu: bool,
+    fb_size: (u32, u32),
     image_path: Option<String>,
     dtb_path: Option<String>,
     kernel_path: Option<String>,
@@ -84,6 +98,10 @@ fn print_usage(bin: &str) {
          \n\
          Options:\n\
          \x20 --machine <kind>      Board profile: mini (default) or virt (OpenSBI/QEMU map)\n\
+         \x20 --arch <rv32|rv64>    Select architecture width (auto-detected for ELFs)\n\
+         \x20 --sv48                Advertise Sv48 MMU in auto-generated RV64 DTB\n\
+         \x20 --gpu                 Enable SimpleFB + VirtIO-GPU + VirtIO-Input (640x480)\n\
+         \x20 --fb <WxH>            Enable display with custom WxH pixel dimensions\n\
          \x20 --smp <N>             Number of hardware harts (1..=8, default: 1)\n\
          \x20 --dtb <path>          Override auto-generated Device Tree Blob with file path\n\
          \x20 --append <cmdline>    Kernel bootargs string for auto-generated DTB\n\
@@ -247,6 +265,10 @@ fn parse_args() -> Result<Config, i32> {
     let mut initrd_path: Option<String> = None;
     let mut bootargs: Option<String> = None;
     let mut disk_path: Option<String> = None;
+    let mut arch = ArchMode::Auto;
+    let mut mmu_sv48 = false;
+    let mut enable_gpu = false;
+    let mut fb_size = (DEFAULT_FB_WIDTH, DEFAULT_FB_HEIGHT);
     let mut disk_rw = false;
     let mut share_spec: Option<(String, String)> = None;
     let mut net_mode = NetMode::None;
@@ -314,6 +336,42 @@ fn parse_args() -> Result<Config, i32> {
                         return Err(1);
                     }
                 };
+            }
+            "--arch" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    eprintln!("Error: --arch requires 'rv32' or 'rv64'");
+                    1
+                })?;
+                arch = match val.as_str() {
+                    "rv32" => ArchMode::Rv32,
+                    "rv64" => ArchMode::Rv64,
+                    other => {
+                        eprintln!("Error: unknown arch '{other}' (expected 'rv32' or 'rv64')");
+                        return Err(1);
+                    }
+                };
+            }
+            "--sv48" => {
+                mmu_sv48 = true;
+            }
+            "--gpu" => {
+                enable_gpu = true;
+            }
+            "--fb" => {
+                i += 1;
+                let spec = args.get(i).ok_or_else(|| {
+                    eprintln!("Error: --fb requires WxH (e.g. 640x480)");
+                    1
+                })?;
+                let Some((ws, hs)) = spec.split_once('x').or_else(|| spec.split_once('X')) else {
+                    eprintln!("Error: invalid --fb format '{spec}' (expected WxH)");
+                    return Err(1);
+                };
+                let w: u32 = ws.parse().map_err(|_| 1i32)?;
+                let h: u32 = hs.parse().map_err(|_| 1i32)?;
+                enable_gpu = true;
+                fb_size = (w.clamp(64, 1920), h.clamp(64, 1080));
             }
             "--smp" => {
                 i += 1;
@@ -742,6 +800,10 @@ fn parse_args() -> Result<Config, i32> {
     }
 
     Ok(Config {
+        arch,
+        mmu_sv48,
+        enable_gpu,
+        fb_size,
         image_path,
         dtb_path,
         kernel_path,
@@ -789,14 +851,7 @@ fn parse_args() -> Result<Config, i32> {
     })
 }
 
-fn load_machine(
-    cfg: &Config,
-    image_bytes: Option<&[u8]>,
-    kernel_bytes: Option<&[u8]>,
-    initrd_bytes: Option<&[u8]>,
-    dtb_bytes: Option<&[u8]>,
-    disk_bytes: Option<&[u8]>,
-) -> Result<Machine, String> {
+fn build_configured_bus(cfg: &Config, disk_bytes: Option<&[u8]>) -> Result<Bus, String> {
     let mut bus = Bus::with_ram_size(cfg.ram_size, Uart8250::new());
     bus.uart.ui_quiet = cfg.ui_quiet;
     bus.machine = cfg.machine;
@@ -804,6 +859,9 @@ fn load_machine(
 
     if cfg.machine == MachineKind::Virt {
         bus.virtio_rng = VirtioRng::new();
+    }
+    if cfg.enable_gpu {
+        bus.enable_gpu(cfg.fb_size.0, cfg.fb_size.1);
     }
 
     if let Some((dir, tag)) = &cfg.share_spec {
@@ -816,7 +874,6 @@ fn load_machine(
             .map_err(|e| format!("failed to attach --net: {e}"))?;
     }
 
-    let has_disk = cfg.disk_path.is_some();
     if cfg.disk_rw {
         if let Some(path) = &cfg.disk_path {
             bus.virtio = VirtioBlk::open_rw(path)
@@ -832,6 +889,19 @@ fn load_machine(
     } else if cfg.record_path.is_some() || cfg.time_travel {
         bus.recorder = ReplayTape::record();
     }
+    Ok(bus)
+}
+
+fn load_machine(
+    cfg: &Config,
+    image_bytes: Option<&[u8]>,
+    kernel_bytes: Option<&[u8]>,
+    initrd_bytes: Option<&[u8]>,
+    dtb_bytes: Option<&[u8]>,
+    disk_bytes: Option<&[u8]>,
+) -> Result<Machine, String> {
+    let bus = build_configured_bus(cfg, disk_bytes)?;
+    let has_disk = cfg.disk_path.is_some();
 
     let mut machine = Machine::new(bus, cfg.smp_cpus);
     machine.set_enable_c(cfg.enable_c);
@@ -948,8 +1018,12 @@ fn load_machine(
                 has_rng: cfg.machine == MachineKind::Virt,
                 has_9p: cfg.share_spec.is_some(),
                 has_net: !matches!(cfg.net_mode, NetMode::None),
+                has_gpu: cfg.enable_gpu,
+                fb_width: cfg.fb_size.0,
+                fb_height: cfg.fb_size.1,
                 bootargs: cfg.bootargs.as_deref(),
                 initrd: initrd_bytes.map(|_| (0, 0)),
+                ..Default::default()
             });
             let dtb_off = cfg
                 .ram_size
@@ -978,8 +1052,12 @@ fn load_machine(
                 has_rng: cfg.machine == MachineKind::Virt,
                 has_9p: cfg.share_spec.is_some(),
                 has_net: !matches!(cfg.net_mode, NetMode::None),
+                has_gpu: cfg.enable_gpu,
+                fb_width: cfg.fb_size.0,
+                fb_height: cfg.fb_size.1,
                 bootargs: cfg.bootargs.as_deref(),
                 initrd: initrd_pos.map(|(_, s)| (s, s + initrd_bytes.unwrap().len() as u32)),
+                ..Default::default()
             });
             (Some(dtb_owned.as_slice()), initrd_pos)
         } else {
@@ -1193,6 +1271,27 @@ pub fn main() -> ExitCode {
     );
     let run_start = Instant::now();
 
+    let use_rv64 = match cfg.arch {
+        ArchMode::Rv64 => true,
+        ArchMode::Rv32 => false,
+        ArchMode::Auto => {
+            image_bytes.as_deref().is_some_and(elf::is_elf64)
+                || kernel_bytes.as_deref().is_some_and(elf::is_elf64)
+        }
+    };
+
+    if use_rv64 {
+        return run_rv64(
+            &cfg,
+            image_bytes.as_deref(),
+            kernel_bytes.as_deref(),
+            initrd_bytes.as_deref(),
+            dtb_bytes.as_deref(),
+            disk_bytes.as_deref(),
+            run_start,
+        );
+    }
+
     loop {
         let mut machine = match load_machine(
             &cfg,
@@ -1287,6 +1386,27 @@ pub fn main() -> ExitCode {
         } else {
             1
         };
+        let use_rv64 = match cfg.arch {
+            ArchMode::Rv64 => true,
+            ArchMode::Rv32 => false,
+            ArchMode::Auto => {
+                image_bytes.as_deref().is_some_and(elf::is_elf64)
+                    || kernel_bytes.as_deref().is_some_and(elf::is_elf64)
+            }
+        };
+
+        if use_rv64 {
+            return run_rv64(
+                &cfg,
+                image_bytes.as_deref(),
+                kernel_bytes.as_deref(),
+                initrd_bytes.as_deref(),
+                dtb_bytes.as_deref(),
+                disk_bytes.as_deref(),
+                run_start,
+            );
+        }
+
         loop {
             match machine.bus.uart.take_monitor_request() {
                 MONITOR_HELP => {
@@ -1524,4 +1644,324 @@ fn load_fuzz_seeds(dir: &Path) -> Vec<Vec<u8>> {
         }
     }
     seeds
+}
+
+fn load_machine64(
+    cfg: &Config,
+    image_bytes: Option<&[u8]>,
+    kernel_bytes: Option<&[u8]>,
+    initrd_bytes: Option<&[u8]>,
+    dtb_bytes: Option<&[u8]>,
+    disk_bytes: Option<&[u8]>,
+) -> Result<Machine64, String> {
+    let bus = build_configured_bus(cfg, disk_bytes)?;
+    let has_disk = cfg.disk_path.is_some();
+
+    let mut machine = Machine64::new(bus, cfg.smp_cpus);
+    machine.set_enable_c(cfg.enable_c);
+    machine.set_enable_f(cfg.enable_f);
+    machine.set_enable_d(cfg.enable_d);
+    machine.set_enable_b(cfg.enable_b);
+    machine.set_enable_zicond(cfg.enable_zicond);
+    for hart in &mut machine.harts {
+        hart.no_cache = cfg.no_cache;
+        hart.trace = cfg.trace;
+        hart.log_flags = cfg.log_flags;
+        hart.csr.pmp.strict_unconfigured = cfg.strict_pmp;
+        if cfg.coverage_path.is_some() {
+            hart.coverage = Some(CoverageMap::new());
+        }
+        if cfg.profile_path.is_some() {
+            hart.profiler = Some(CallProfiler::new(cfg.profile_stride));
+        }
+    }
+
+    if let Some(ref sym_file) = cfg.syms_path {
+        let sym_txt = fs::read_to_string(sym_file)
+            .map_err(|e| format!("failed to read symbol map '{sym_file}': {e}"))?;
+        machine.bus.symbols = elf::parse_symbol_map(&sym_txt);
+    }
+
+    let image_bytes = image_bytes.ok_or_else(|| "missing image file".to_string())?;
+    let mut low_used = 0usize;
+    if elf::is_elf64(image_bytes) {
+        let info = elf::load_elf64(&mut machine.bus, image_bytes)?;
+        for hart in &mut machine.harts {
+            hart.pc = info.entry;
+        }
+        if cfg.use_tohost {
+            machine.bus.tohost_addr64 = info.tohost_addr;
+        }
+    } else if elf::is_elf(image_bytes) {
+        return Err("ELF32 binary passed with --arch rv64".to_string());
+    } else {
+        machine.bus.load_bytes_u64(RAM_BASE as u64, image_bytes)?;
+        for hart in &mut machine.harts {
+            hart.pc = RAM_BASE as u64;
+        }
+        low_used = image_bytes.len();
+    }
+
+    if let Some(kernel) = kernel_bytes {
+        if elf::is_elf64(kernel) {
+            elf::load_elf64(&mut machine.bus, kernel)?;
+        } else {
+            machine.bus.load_bytes_u64(cfg.kernel_addr as u64, kernel)?;
+            if let Some(koff) = cfg.kernel_addr.checked_sub(RAM_BASE) {
+                low_used = low_used.max(koff as usize + kernel.len());
+            }
+        }
+    }
+
+    let need_auto_dtb = dtb_bytes.is_none()
+        && (!elf::is_elf(image_bytes)
+            || kernel_bytes.is_some()
+            || initrd_bytes.is_some()
+            || cfg.bootargs.is_some());
+
+    let dtb_owned;
+    let (final_dtb, initrd_placement): (Option<&[u8]>, Option<(usize, u32)>) =
+        if let Some(explicit) = dtb_bytes {
+            let dtb_off = cfg
+                .ram_size
+                .checked_sub(explicit.len())
+                .ok_or_else(|| "DTB exceeds RAM size".to_string())?
+                & !0x7;
+            let initrd_pos = if let Some(initrd) = initrd_bytes {
+                let off = dtb_off
+                    .checked_sub(initrd.len())
+                    .ok_or_else(|| "initrd + DTB exceed RAM size".to_string())?
+                    & !0xFFF;
+                Some((off, RAM_BASE + off as u32))
+            } else {
+                None
+            };
+            (Some(explicit), initrd_pos)
+        } else if need_auto_dtb {
+            let probe = fdt::generate_dtb(&FdtConfig {
+                machine: cfg.machine,
+                ram_size: cfg.ram_size as u32,
+                smp_cpus: cfg.smp_cpus,
+                enable_c: cfg.enable_c,
+                enable_f: cfg.enable_f,
+                enable_d: cfg.enable_d,
+                enable_b: cfg.enable_b,
+                enable_zicond: cfg.enable_zicond,
+                is_rv64: true,
+                mmu_sv48: cfg.mmu_sv48,
+                has_disk,
+                has_rng: cfg.machine == MachineKind::Virt,
+                has_9p: cfg.share_spec.is_some(),
+                has_net: !matches!(cfg.net_mode, NetMode::None),
+                has_gpu: cfg.enable_gpu,
+                fb_width: cfg.fb_size.0,
+                fb_height: cfg.fb_size.1,
+                bootargs: cfg.bootargs.as_deref(),
+                initrd: initrd_bytes.map(|_| (0, 0)),
+            });
+            let dtb_off = cfg
+                .ram_size
+                .checked_sub(probe.len())
+                .ok_or_else(|| "auto-DTB exceeds RAM size".to_string())?
+                & !0x7;
+            let initrd_pos = if let Some(initrd) = initrd_bytes {
+                let off = dtb_off
+                    .checked_sub(initrd.len())
+                    .ok_or_else(|| "initrd + auto-DTB exceed RAM size".to_string())?
+                    & !0xFFF;
+                Some((off, RAM_BASE + off as u32))
+            } else {
+                None
+            };
+            dtb_owned = fdt::generate_dtb(&FdtConfig {
+                machine: cfg.machine,
+                ram_size: cfg.ram_size as u32,
+                smp_cpus: cfg.smp_cpus,
+                enable_c: cfg.enable_c,
+                enable_f: cfg.enable_f,
+                enable_d: cfg.enable_d,
+                enable_b: cfg.enable_b,
+                enable_zicond: cfg.enable_zicond,
+                is_rv64: true,
+                mmu_sv48: cfg.mmu_sv48,
+                has_disk,
+                has_rng: cfg.machine == MachineKind::Virt,
+                has_9p: cfg.share_spec.is_some(),
+                has_net: !matches!(cfg.net_mode, NetMode::None),
+                has_gpu: cfg.enable_gpu,
+                fb_width: cfg.fb_size.0,
+                fb_height: cfg.fb_size.1,
+                bootargs: cfg.bootargs.as_deref(),
+                initrd: initrd_pos.map(|(_, s)| (s, s + initrd_bytes.unwrap().len() as u32)),
+            });
+            (Some(dtb_owned.as_slice()), initrd_pos)
+        } else {
+            (None, None)
+        };
+
+    if let (Some(initrd), Some((off, addr))) = (initrd_bytes, initrd_placement) {
+        if off < low_used {
+            return Err("initrd placement overlaps image/kernel in RAM".to_string());
+        }
+        machine.bus.load_bytes_u64(addr as u64, initrd)?;
+    }
+    if let Some(dtb) = final_dtb {
+        let dtb_off = cfg
+            .ram_size
+            .checked_sub(dtb.len())
+            .ok_or_else(|| "DTB exceeds RAM size".to_string())?
+            & !0x7;
+        let dtb_addr = RAM_BASE as u64 + dtb_off as u64;
+        if dtb_off < low_used {
+            return Err("DTB placement overlaps image/kernel in RAM".to_string());
+        }
+        machine.bus.load_bytes_u64(dtb_addr, dtb)?;
+        for hart in &mut machine.harts {
+            hart.regs[10] = hart.hart_id as u64;
+            hart.regs[11] = dtb_addr;
+        }
+    }
+
+    Ok(machine)
+}
+
+fn run_rv64(
+    cfg: &Config,
+    image_bytes: Option<&[u8]>,
+    kernel_bytes: Option<&[u8]>,
+    initrd_bytes: Option<&[u8]>,
+    dtb_bytes: Option<&[u8]>,
+    disk_bytes: Option<&[u8]>,
+    run_start: Instant,
+) -> ExitCode {
+    loop {
+        let mut machine = match load_machine64(
+            cfg,
+            image_bytes,
+            kernel_bytes,
+            initrd_bytes,
+            dtb_bytes,
+            disk_bytes,
+        ) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("Initialization error: {e}");
+                return ExitCode::from(1);
+            }
+        };
+
+        if let Some(addr) = &cfg.ui_addr {
+            if let Err(e) = ui::serve_machine64_ui(&mut machine, addr, cfg.ui_paused) {
+                eprintln!("Web UI server error: {e}");
+                return ExitCode::from(1);
+            }
+            break;
+        }
+
+        if let Some(addr) = &cfg.gdb_addr {
+            if let Err(e) = gdb::serve_machine64(&mut machine, addr) {
+                eprintln!("GDB server error: {e}");
+                return ExitCode::from(1);
+            }
+            break;
+        }
+
+        let mut total_steps = 0u64;
+        let smp = machine.harts.len();
+        let ticks_per_us = if machine.bus.machine == MachineKind::Virt {
+            10
+        } else {
+            1
+        };
+        let should_stop = |m: &Machine64| {
+            m.harts.iter().all(|h| h.halted)
+                || m.bus.tohost_value64.is_some()
+                || m.bus.syscon_action.is_some()
+        };
+
+        loop {
+            if should_stop(&machine) || machine.bus.uart.host_exit_requested() {
+                break;
+            }
+            if let Some(limit) = cfg.max_steps {
+                if total_steps >= limit {
+                    break;
+                }
+            }
+            if machine.harts.iter().all(|h| h.wfi || h.halted) {
+                let before = Instant::now();
+                let mut next_dl = machine.bus.clint.next_deadline(smp);
+                for h in &machine.harts {
+                    if (h.csr.menvcfg & MENVCFG_STCE) != 0 {
+                        next_dl = next_dl.min(h.csr.stimecmp);
+                    }
+                }
+                let ticks_left = next_dl.saturating_sub(machine.bus.clint.mtime);
+                let cap_us = ticks_left.div_ceil(ticks_per_us).clamp(50, 1000);
+                machine
+                    .bus
+                    .uart
+                    .wait_rx_timeout(Duration::from_micros(cap_us));
+                let elapsed_us = before.elapsed().as_micros().max(1) as u64;
+                machine
+                    .bus
+                    .clint
+                    .tick(elapsed_us.saturating_mul(ticks_per_us));
+                machine.bus.sync_irqs(true);
+                let before_i: u64 = machine.harts.iter().map(|h| h.csr.minstret).sum();
+                machine.run_round(1);
+                let after_i: u64 = machine.harts.iter().map(|h| h.csr.minstret).sum();
+                total_steps += after_i.saturating_sub(before_i).max(1);
+                continue;
+            }
+            let rem = cfg
+                .max_steps
+                .map(|limit| limit.saturating_sub(total_steps))
+                .unwrap_or(2048);
+            let batch = if smp == 1 {
+                (rem as usize).min(2048)
+            } else {
+                (rem as usize).min(64)
+            };
+            let before_i: u64 = machine.harts.iter().map(|h| h.csr.minstret).sum();
+            machine.run_round(batch.max(1));
+            let after_i: u64 = machine.harts.iter().map(|h| h.csr.minstret).sum();
+            total_steps += after_i.saturating_sub(before_i).max(1);
+        }
+
+        if cfg.stats {
+            let total_instret: u64 = machine.harts.iter().map(|h| h.csr.minstret).sum();
+            let secs = run_start.elapsed().as_secs_f64().max(1e-9);
+            eprintln!(
+                "Stats (rv64): {} instructions in {:.3}s ({:.2} MIPS)",
+                total_instret,
+                secs,
+                (total_instret as f64 / 1e6) / secs
+            );
+        }
+
+        if let Some(tohost) = machine.bus.tohost_value64 {
+            if tohost == 1 {
+                return ExitCode::SUCCESS;
+            }
+            eprintln!(
+                "Test failed with tohost = {tohost:#018x} (code {})",
+                tohost >> 1
+            );
+            return ExitCode::from(1);
+        }
+
+        if cfg.disk_rw && machine.bus.virtio.dirty {
+            let _ = machine.bus.virtio.sync();
+        }
+        if matches!(
+            machine.bus.syscon_action,
+            Some(rv32ima_rs::bus::SysconAction::Reboot)
+        ) {
+            continue;
+        }
+        break;
+    }
+
+    ExitCode::SUCCESS
 }

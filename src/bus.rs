@@ -4,11 +4,12 @@ use crate::block::{DecodedBlock, BLOCK_CACHE_SIZE};
 use crate::clint::{Clint, MAX_HARTS};
 use crate::cpu::DecodedOp;
 use crate::elf::ElfSymbol;
+use crate::gpu::{DisplayState, VirtioGpu, VirtioInput};
 use crate::jit::JitCache;
 use crate::plic::Plic;
 use crate::replay::ReplayTape;
 use crate::rtc::GoldfishRtc;
-use crate::trap::Trap;
+use crate::trap::{Trap, Trap64};
 use crate::uart::Uart8250;
 use crate::virtio::VirtioBlk;
 use crate::virtio_9p::Virtio9p;
@@ -44,6 +45,15 @@ pub const VIRTIO_9P_END: u32 = 0x1000_3FFF;
 
 pub const VIRTIO_NET_BASE: u32 = 0x1000_4000;
 pub const VIRTIO_NET_END: u32 = 0x1000_4FFF;
+
+pub const VIRTIO_GPU_BASE: u32 = 0x1000_5000;
+pub const VIRTIO_GPU_END: u32 = 0x1000_5FFF;
+
+pub const VIRTIO_INPUT_BASE: u32 = 0x1000_6000;
+pub const VIRTIO_INPUT_END: u32 = 0x1000_6FFF;
+
+pub const SIMPLEFB_BASE: u32 = 0x5000_0000;
+pub const SIMPLEFB_END: u32 = 0x50FF_FFFF;
 
 pub const CLINT_BASE: u32 = 0x1100_0000;
 pub const CLINT_END: u32 = 0x1100_FFFF;
@@ -92,15 +102,22 @@ pub struct Bus {
     pub virtio_rng: VirtioRng,
     pub virtio_9p: Virtio9p,
     pub virtio_net: VirtioNet,
+    pub virtio_gpu: VirtioGpu,
+    pub virtio_input: VirtioInput,
+    pub display: DisplayState,
     pub machine: MachineKind,
     pub syscon_action: Option<SysconAction>,
     pub tohost_addr: Option<u32>,
     pub tohost_value: Option<u32>,
+    pub tohost_addr64: Option<u64>,
+    pub tohost_value64: Option<u64>,
     pub strict_align: bool,
     pub dma_touched: bool,
     pub active_hart: usize,
     pub smp_reservations: [Option<u32>; MAX_HARTS],
     pub smp_res_mask: u8,
+    pub smp_reservations64: [Option<u64>; MAX_HARTS],
+    pub smp_res64_mask: u8,
     pub icache_tags: Vec<u32>,
     pub decode_cache: Vec<CachedInst>,
     pub block_cache: Vec<DecodedBlock>,
@@ -138,15 +155,22 @@ impl Bus {
             virtio_rng: VirtioRng::empty(),
             virtio_9p: Virtio9p::empty(),
             virtio_net: VirtioNet::empty(),
+            virtio_gpu: VirtioGpu::empty(),
+            virtio_input: VirtioInput::empty(),
+            display: DisplayState::default(),
             machine: MachineKind::Mini,
             syscon_action: None,
             tohost_addr: None,
             tohost_value: None,
+            tohost_addr64: None,
+            tohost_value64: None,
             strict_align: false,
             dma_touched: false,
             active_hart: 0,
             smp_reservations: [None; MAX_HARTS],
             smp_res_mask: 0,
+            smp_reservations64: [None; MAX_HARTS],
+            smp_res64_mask: 0,
             icache_tags: vec![u32::MAX; ICACHE_SIZE],
             decode_cache: vec![
                 CachedInst {
@@ -168,6 +192,17 @@ impl Bus {
         }
     }
 
+    /// Enables `SimpleFB`, `VirtIO-GPU`, and `VirtIO-Input` with the given resolution.
+    pub fn enable_gpu(&mut self, width: u32, height: u32) {
+        self.display.enable(width, height);
+        self.virtio_gpu = VirtioGpu::attached();
+        self.virtio_input = VirtioInput::attached();
+        if self.dirty_tracking {
+            self.virtio_gpu.mmio.record_dirty = true;
+            self.virtio_input.mmio.record_dirty = true;
+        }
+    }
+
     /// Enables page-granular dirty-page tracking for microsecond CoW snapshots and time-travel.
     pub fn enable_dirty_tracking(&mut self) {
         let needed = self.ram.len().div_ceil(4096).div_ceil(64);
@@ -181,6 +216,8 @@ impl Bus {
         self.virtio_rng.mmio.record_dirty = true;
         self.virtio_9p.mmio.record_dirty = true;
         self.virtio_net.mmio.record_dirty = true;
+        self.virtio_gpu.mmio.record_dirty = true;
+        self.virtio_input.mmio.record_dirty = true;
     }
 
     #[inline(always)]
@@ -222,8 +259,17 @@ impl Bus {
             let d1 = std::mem::take(&mut self.virtio_rng.mmio.dirty_dma);
             let d2 = std::mem::take(&mut self.virtio_9p.mmio.dirty_dma);
             let d3 = std::mem::take(&mut self.virtio_net.mmio.dirty_dma);
+            let d4 = std::mem::take(&mut self.virtio_gpu.mmio.dirty_dma);
+            let d5 = std::mem::take(&mut self.virtio_input.mmio.dirty_dma);
             let mark_dirty = self.dirty_tracking;
-            for (pa, len) in d0.into_iter().chain(d1).chain(d2).chain(d3) {
+            for (pa, len) in d0
+                .into_iter()
+                .chain(d1)
+                .chain(d2)
+                .chain(d3)
+                .chain(d4)
+                .chain(d5)
+            {
                 if mark_dirty {
                     self.mark_dirty_pa(pa, len);
                 }
@@ -246,7 +292,16 @@ impl Bus {
         let d1 = std::mem::take(&mut self.virtio_rng.mmio.dirty_dma);
         let d2 = std::mem::take(&mut self.virtio_9p.mmio.dirty_dma);
         let d3 = std::mem::take(&mut self.virtio_net.mmio.dirty_dma);
-        for (pa, len) in d0.into_iter().chain(d1).chain(d2).chain(d3) {
+        let d4 = std::mem::take(&mut self.virtio_gpu.mmio.dirty_dma);
+        let d5 = std::mem::take(&mut self.virtio_input.mmio.dirty_dma);
+        for (pa, len) in d0
+            .into_iter()
+            .chain(d1)
+            .chain(d2)
+            .chain(d3)
+            .chain(d4)
+            .chain(d5)
+        {
             self.mark_dirty_pa(pa, len);
         }
     }
@@ -342,6 +397,16 @@ impl Bus {
                 self.dma_touched = true;
                 self.smp_reservations = [None; MAX_HARTS];
                 self.smp_res_mask = 0;
+                self.smp_reservations64 = [None; MAX_HARTS];
+                self.smp_res64_mask = 0;
+                self.finish_dma_buffers();
+            }
+            if self.virtio_input.service(&mut self.ram) {
+                self.dma_touched = true;
+                self.smp_reservations = [None; MAX_HARTS];
+                self.smp_res_mask = 0;
+                self.smp_reservations64 = [None; MAX_HARTS];
+                self.smp_res64_mask = 0;
                 self.finish_dma_buffers();
             }
         }
@@ -349,6 +414,8 @@ impl Bus {
         self.plic.set_source(2, self.virtio_rng.irq_pending());
         self.plic.set_source(3, self.virtio_9p.irq_pending());
         self.plic.set_source(4, self.virtio_net.irq_pending());
+        self.plic.set_source(5, self.virtio_gpu.irq_pending());
+        self.plic.set_source(6, self.virtio_input.irq_pending());
         self.plic.set_source(10, self.uart.irq_pending());
         if self.rtc.alarm_armed {
             let ns = self.recorder.on_rtc_host_ns(GoldfishRtc::host_ns);
@@ -585,6 +652,13 @@ impl Bus {
             VIRTIO_RNG_BASE..=VIRTIO_RNG_END => Ok(self.virtio_rng.read8(addr - VIRTIO_RNG_BASE)),
             VIRTIO_9P_BASE..=VIRTIO_9P_END => Ok(self.virtio_9p.read8(addr - VIRTIO_9P_BASE)),
             VIRTIO_NET_BASE..=VIRTIO_NET_END => Ok(self.virtio_net.read8(addr - VIRTIO_NET_BASE)),
+            VIRTIO_GPU_BASE..=VIRTIO_GPU_END => Ok(self.virtio_gpu.read8(addr - VIRTIO_GPU_BASE)),
+            VIRTIO_INPUT_BASE..=VIRTIO_INPUT_END => {
+                Ok(self.virtio_input.read8(addr - VIRTIO_INPUT_BASE))
+            }
+            SIMPLEFB_BASE..=SIMPLEFB_END if self.display.enabled => {
+                Ok(self.display.simplefb_read8(addr - SIMPLEFB_BASE))
+            }
             _ => Err(Trap::LoadAccessFault(addr)),
         }
     }
@@ -630,6 +704,13 @@ impl Bus {
             VIRTIO_RNG_BASE..=VIRTIO_RNG_END => Ok(self.virtio_rng.read16(addr - VIRTIO_RNG_BASE)),
             VIRTIO_9P_BASE..=VIRTIO_9P_END => Ok(self.virtio_9p.read16(addr - VIRTIO_9P_BASE)),
             VIRTIO_NET_BASE..=VIRTIO_NET_END => Ok(self.virtio_net.read16(addr - VIRTIO_NET_BASE)),
+            VIRTIO_GPU_BASE..=VIRTIO_GPU_END => Ok(self.virtio_gpu.read16(addr - VIRTIO_GPU_BASE)),
+            VIRTIO_INPUT_BASE..=VIRTIO_INPUT_END => {
+                Ok(self.virtio_input.read16(addr - VIRTIO_INPUT_BASE))
+            }
+            SIMPLEFB_BASE..=SIMPLEFB_END if self.display.enabled => {
+                Ok(self.display.simplefb_read16(addr - SIMPLEFB_BASE))
+            }
             _ => Err(Trap::LoadAccessFault(addr)),
         }
     }
@@ -680,6 +761,13 @@ impl Bus {
             VIRTIO_RNG_BASE..=VIRTIO_RNG_END => Ok(self.virtio_rng.read32(addr - VIRTIO_RNG_BASE)),
             VIRTIO_9P_BASE..=VIRTIO_9P_END => Ok(self.virtio_9p.read32(addr - VIRTIO_9P_BASE)),
             VIRTIO_NET_BASE..=VIRTIO_NET_END => Ok(self.virtio_net.read32(addr - VIRTIO_NET_BASE)),
+            VIRTIO_GPU_BASE..=VIRTIO_GPU_END => Ok(self.virtio_gpu.read32(addr - VIRTIO_GPU_BASE)),
+            VIRTIO_INPUT_BASE..=VIRTIO_INPUT_END => {
+                Ok(self.virtio_input.read32(addr - VIRTIO_INPUT_BASE))
+            }
+            SIMPLEFB_BASE..=SIMPLEFB_END if self.display.enabled => {
+                Ok(self.display.simplefb_read32(addr - SIMPLEFB_BASE))
+            }
             _ => Err(Trap::LoadAccessFault(addr)),
         }
     }
@@ -691,6 +779,7 @@ impl Bus {
             self.mark_dirty_off(off, 1);
             self.invalidate_icache_addr(addr, 1);
             self.invalidate_competing_reservations(addr);
+            self.invalidate_competing_reservations64(addr as u64);
             return Ok(());
         }
         if let Some(off) = self.clint_offset(addr) {
@@ -742,6 +831,27 @@ impl Bus {
                 self.finish_virtio_write(dma);
                 Ok(())
             }
+            VIRTIO_GPU_BASE..=VIRTIO_GPU_END => {
+                self.virtio_gpu.write8(
+                    addr - VIRTIO_GPU_BASE,
+                    val,
+                    &mut self.ram,
+                    &mut self.display,
+                );
+                self.finish_virtio_write(false);
+                Ok(())
+            }
+            VIRTIO_INPUT_BASE..=VIRTIO_INPUT_END => {
+                let dma = self
+                    .virtio_input
+                    .write8(addr - VIRTIO_INPUT_BASE, val, &mut self.ram);
+                self.finish_virtio_write(dma);
+                Ok(())
+            }
+            SIMPLEFB_BASE..=SIMPLEFB_END if self.display.enabled => {
+                self.display.simplefb_write8(addr - SIMPLEFB_BASE, val);
+                Ok(())
+            }
             _ => Err(Trap::StoreAccessFault(addr)),
         }
     }
@@ -756,6 +866,7 @@ impl Bus {
             self.mark_dirty_off(off, 2);
             self.invalidate_icache_addr(addr, 2);
             self.invalidate_competing_reservations(addr);
+            self.invalidate_competing_reservations64(addr as u64);
             return Ok(());
         }
         if addr & 0x1 != 0 {
@@ -812,6 +923,27 @@ impl Bus {
                 self.finish_virtio_write(dma);
                 Ok(())
             }
+            VIRTIO_GPU_BASE..=VIRTIO_GPU_END => {
+                self.virtio_gpu.write16(
+                    addr - VIRTIO_GPU_BASE,
+                    val,
+                    &mut self.ram,
+                    &mut self.display,
+                );
+                self.finish_virtio_write(false);
+                Ok(())
+            }
+            VIRTIO_INPUT_BASE..=VIRTIO_INPUT_END => {
+                let dma = self
+                    .virtio_input
+                    .write16(addr - VIRTIO_INPUT_BASE, val, &mut self.ram);
+                self.finish_virtio_write(dma);
+                Ok(())
+            }
+            SIMPLEFB_BASE..=SIMPLEFB_END if self.display.enabled => {
+                self.display.simplefb_write16(addr - SIMPLEFB_BASE, val);
+                Ok(())
+            }
             _ => Err(Trap::StoreAccessFault(addr)),
         }
     }
@@ -827,6 +959,7 @@ impl Bus {
             self.mark_dirty_off(off, 4);
             self.invalidate_icache_addr(addr, 4);
             self.invalidate_competing_reservations(addr);
+            self.invalidate_competing_reservations64(addr as u64);
             if self.tohost_addr == Some(addr) && val != 0 {
                 self.tohost_value = Some(val);
             }
@@ -895,6 +1028,27 @@ impl Bus {
                 self.finish_virtio_write(dma);
                 Ok(())
             }
+            VIRTIO_GPU_BASE..=VIRTIO_GPU_END => {
+                self.virtio_gpu.write32(
+                    addr - VIRTIO_GPU_BASE,
+                    val,
+                    &mut self.ram,
+                    &mut self.display,
+                );
+                self.finish_virtio_write(false);
+                Ok(())
+            }
+            VIRTIO_INPUT_BASE..=VIRTIO_INPUT_END => {
+                let dma = self
+                    .virtio_input
+                    .write32(addr - VIRTIO_INPUT_BASE, val, &mut self.ram);
+                self.finish_virtio_write(dma);
+                Ok(())
+            }
+            SIMPLEFB_BASE..=SIMPLEFB_END if self.display.enabled => {
+                self.display.simplefb_write32(addr - SIMPLEFB_BASE, val);
+                Ok(())
+            }
             _ => Err(Trap::StoreAccessFault(addr)),
         }
     }
@@ -921,5 +1075,285 @@ impl Bus {
                 _ => {}
             }
         }
+    }
+
+    #[inline(always)]
+    pub fn ram_offset_u64(&self, addr: u64, size: usize) -> Option<usize> {
+        let base = RAM_BASE as u64;
+        if addr < base {
+            return None;
+        }
+        let off = (addr - base) as usize;
+        if (addr - base) > (self.ram.len() as u64) {
+            return None;
+        }
+        let end = off.checked_add(size)?;
+        if end <= self.ram.len() {
+            Some(off)
+        } else {
+            None
+        }
+    }
+
+    pub fn load_bytes_u64(&mut self, addr: u64, data: &[u8]) -> Result<(), String> {
+        let start = addr
+            .checked_sub(RAM_BASE as u64)
+            .ok_or_else(|| format!("load address {addr:#018x} is below RAM_BASE"))?;
+        let end = start
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| "load size overflow".to_string())?;
+        if end > self.ram.len() as u64 {
+            return Err(format!(
+                "image ({} bytes at {addr:#018x}) exceeds RAM size ({} bytes)",
+                data.len(),
+                self.ram.len()
+            ));
+        }
+        let start = start as usize;
+        self.ram[start..start + data.len()].copy_from_slice(data);
+        self.mark_dirty_off(start, data.len());
+        self.invalidate_icache_all();
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub fn set_hart_reservation64(&mut self, hart_id: usize, pa: u64) {
+        if hart_id < MAX_HARTS {
+            self.smp_reservations64[hart_id] = Some(pa);
+            self.smp_res64_mask |= 1u8 << hart_id;
+        }
+    }
+
+    #[inline(always)]
+    pub fn clear_hart_reservation64(&mut self, hart_id: usize) {
+        if hart_id < MAX_HARTS {
+            self.smp_reservations64[hart_id] = None;
+            self.smp_res64_mask &= !(1u8 << hart_id);
+        }
+    }
+
+    #[inline(always)]
+    pub fn invalidate_competing_reservations64(&mut self, addr: u64) {
+        if self.smp_res64_mask == 0 {
+            return;
+        }
+        let gran = addr & !7;
+        let active = self.active_hart;
+        for h in 0..MAX_HARTS {
+            if h != active {
+                if let Some(res) = self.smp_reservations64[h] {
+                    if (res & !7) == gran {
+                        self.smp_reservations64[h] = None;
+                        self.smp_res64_mask &= !(1u8 << h);
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn fetch16_u64(&self, addr: u64) -> Result<u16, Trap64> {
+        if (addr & 1) != 0 {
+            return Err(Trap64::InstructionAddressMisaligned(addr));
+        }
+        if let Some(off) = self.ram_offset_u64(addr, 2) {
+            return Ok(u16::from_le_bytes(
+                self.ram[off..off + 2].try_into().unwrap(),
+            ));
+        }
+        Err(Trap64::InstructionAccessFault(addr))
+    }
+
+    #[inline(always)]
+    pub fn fetch32_u64(&self, addr: u64) -> Result<u32, Trap64> {
+        if (addr & 3) != 0 {
+            return Err(Trap64::InstructionAddressMisaligned(addr));
+        }
+        if let Some(off) = self.ram_offset_u64(addr, 4) {
+            return Ok(u32::from_le_bytes(
+                self.ram[off..off + 4].try_into().unwrap(),
+            ));
+        }
+        Err(Trap64::InstructionAccessFault(addr))
+    }
+
+    #[inline(always)]
+    pub fn read8_u64(&mut self, addr: u64) -> Result<u8, Trap64> {
+        if let Some(off) = self.ram_offset_u64(addr, 1) {
+            return Ok(self.ram[off]);
+        }
+        if addr > u32::MAX as u64 {
+            return Err(Trap64::LoadAccessFault(addr));
+        }
+        self.read8(addr as u32)
+            .map_err(|t| Trap64::from_trap(t, addr))
+    }
+
+    #[inline(always)]
+    pub fn read16_u64(&mut self, addr: u64) -> Result<u16, Trap64> {
+        if self.strict_align && (addr & 1) != 0 {
+            return Err(Trap64::LoadAddressMisaligned(addr));
+        }
+        if let Some(off) = self.ram_offset_u64(addr, 2) {
+            return Ok(u16::from_le_bytes(
+                self.ram[off..off + 2].try_into().unwrap(),
+            ));
+        }
+        if addr > u32::MAX as u64 {
+            return Err(Trap64::LoadAccessFault(addr));
+        }
+        self.read16(addr as u32)
+            .map_err(|t| Trap64::from_trap(t, addr))
+    }
+
+    #[inline(always)]
+    pub fn read32_u64(&mut self, addr: u64) -> Result<u32, Trap64> {
+        if self.strict_align && (addr & 3) != 0 {
+            return Err(Trap64::LoadAddressMisaligned(addr));
+        }
+        if let Some(off) = self.ram_offset_u64(addr, 4) {
+            return Ok(u32::from_le_bytes(
+                self.ram[off..off + 4].try_into().unwrap(),
+            ));
+        }
+        if addr > u32::MAX as u64 {
+            return Err(Trap64::LoadAccessFault(addr));
+        }
+        self.read32(addr as u32)
+            .map_err(|t| Trap64::from_trap(t, addr))
+    }
+
+    #[inline(always)]
+    pub fn read64(&mut self, addr: u64) -> Result<u64, Trap64> {
+        if self.strict_align && (addr & 7) != 0 {
+            return Err(Trap64::LoadAddressMisaligned(addr));
+        }
+        if let Some(off) = self.ram_offset_u64(addr, 8) {
+            return Ok(u64::from_le_bytes(
+                self.ram[off..off + 8].try_into().unwrap(),
+            ));
+        }
+        if addr > u32::MAX as u64 || (addr & 7) != 0 {
+            return Err(if (addr & 7) != 0 {
+                Trap64::LoadAddressMisaligned(addr)
+            } else {
+                Trap64::LoadAccessFault(addr)
+            });
+        }
+        let a32 = addr as u32;
+        if self.display.enabled && (SIMPLEFB_BASE..=SIMPLEFB_END).contains(&a32) {
+            return Ok(self.display.simplefb_read64(a32 - SIMPLEFB_BASE));
+        }
+        let lo = self.read32(a32).map_err(|t| Trap64::from_trap(t, addr))? as u64;
+        let hi = self
+            .read32(a32.wrapping_add(4))
+            .map_err(|t| Trap64::from_trap(t, addr))? as u64;
+        Ok(lo | (hi << 32))
+    }
+
+    #[inline(always)]
+    pub fn write8_u64(&mut self, addr: u64, val: u8) -> Result<(), Trap64> {
+        if let Some(off) = self.ram_offset_u64(addr, 1) {
+            self.ram[off] = val;
+            self.mark_dirty_off(off, 1);
+            if addr <= u32::MAX as u64 {
+                self.invalidate_icache_addr(addr as u32, 1);
+                self.invalidate_competing_reservations(addr as u32);
+            }
+            self.invalidate_competing_reservations64(addr);
+            return Ok(());
+        }
+        if addr > u32::MAX as u64 {
+            return Err(Trap64::StoreAccessFault(addr));
+        }
+        self.write8(addr as u32, val)
+            .map_err(|t| Trap64::from_trap(t, addr))
+    }
+
+    #[inline(always)]
+    pub fn write16_u64(&mut self, addr: u64, val: u16) -> Result<(), Trap64> {
+        if self.strict_align && (addr & 1) != 0 {
+            return Err(Trap64::StoreAddressMisaligned(addr));
+        }
+        if let Some(off) = self.ram_offset_u64(addr, 2) {
+            self.ram[off..off + 2].copy_from_slice(&val.to_le_bytes());
+            self.mark_dirty_off(off, 2);
+            if addr <= u32::MAX as u64 {
+                self.invalidate_icache_addr(addr as u32, 2);
+                self.invalidate_competing_reservations(addr as u32);
+            }
+            self.invalidate_competing_reservations64(addr);
+            return Ok(());
+        }
+        if addr > u32::MAX as u64 {
+            return Err(Trap64::StoreAccessFault(addr));
+        }
+        self.write16(addr as u32, val)
+            .map_err(|t| Trap64::from_trap(t, addr))
+    }
+
+    #[inline(always)]
+    pub fn write32_u64(&mut self, addr: u64, val: u32) -> Result<(), Trap64> {
+        if self.strict_align && (addr & 3) != 0 {
+            return Err(Trap64::StoreAddressMisaligned(addr));
+        }
+        if let Some(off) = self.ram_offset_u64(addr, 4) {
+            self.ram[off..off + 4].copy_from_slice(&val.to_le_bytes());
+            self.mark_dirty_off(off, 4);
+            if addr <= u32::MAX as u64 {
+                self.invalidate_icache_addr(addr as u32, 4);
+                self.invalidate_competing_reservations(addr as u32);
+                if self.tohost_addr == Some(addr as u32) && val != 0 {
+                    self.tohost_value = Some(val);
+                }
+            }
+            self.invalidate_competing_reservations64(addr);
+            if self.tohost_addr64 == Some(addr) && val != 0 {
+                self.tohost_value64 = Some(val as u64);
+            }
+            return Ok(());
+        }
+        if addr > u32::MAX as u64 {
+            return Err(Trap64::StoreAccessFault(addr));
+        }
+        self.write32(addr as u32, val)
+            .map_err(|t| Trap64::from_trap(t, addr))
+    }
+
+    #[inline(always)]
+    pub fn write64(&mut self, addr: u64, val: u64) -> Result<(), Trap64> {
+        if self.strict_align && (addr & 7) != 0 {
+            return Err(Trap64::StoreAddressMisaligned(addr));
+        }
+        if let Some(off) = self.ram_offset_u64(addr, 8) {
+            self.ram[off..off + 8].copy_from_slice(&val.to_le_bytes());
+            self.mark_dirty_off(off, 8);
+            if addr <= u32::MAX as u64 {
+                self.invalidate_icache_addr(addr as u32, 8);
+                self.invalidate_competing_reservations(addr as u32);
+                self.invalidate_competing_reservations((addr as u32).wrapping_add(4));
+            }
+            self.invalidate_competing_reservations64(addr);
+            if self.tohost_addr64 == Some(addr) && val != 0 {
+                self.tohost_value64 = Some(val);
+            }
+            return Ok(());
+        }
+        if addr > u32::MAX as u64 || (addr & 7) != 0 {
+            return Err(if (addr & 7) != 0 {
+                Trap64::StoreAddressMisaligned(addr)
+            } else {
+                Trap64::StoreAccessFault(addr)
+            });
+        }
+        let a32 = addr as u32;
+        if self.display.enabled && (SIMPLEFB_BASE..=SIMPLEFB_END).contains(&a32) {
+            self.display.simplefb_write64(a32 - SIMPLEFB_BASE, val);
+            return Ok(());
+        }
+        self.write32(a32, val as u32)
+            .map_err(|t| Trap64::from_trap(t, addr))?;
+        self.write32(a32.wrapping_add(4), (val >> 32) as u32)
+            .map_err(|t| Trap64::from_trap(t, addr))
     }
 }

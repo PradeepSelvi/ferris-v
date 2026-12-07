@@ -97,3 +97,124 @@ impl Trap {
         )
     }
 }
+
+/// Hardware exceptions and asynchronous interrupts for RV64IMAFDC (`XLEN = 64`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trap64 {
+    InstructionAddressMisaligned(u64),
+    InstructionAccessFault(u64),
+    IllegalInstruction(u64),
+    Breakpoint(u64),
+    LoadAddressMisaligned(u64),
+    LoadAccessFault(u64),
+    StoreAddressMisaligned(u64),
+    StoreAccessFault(u64),
+    EnvironmentCallFromUMode,
+    EnvironmentCallFromSMode,
+    EnvironmentCallFromMMode,
+    InstructionPageFault(u64),
+    LoadPageFault(u64),
+    StorePageFault(u64),
+    SupervisorSoftwareInterrupt,
+    MachineSoftwareInterrupt,
+    SupervisorTimerInterrupt,
+    MachineTimerInterrupt,
+    SupervisorExternalInterrupt,
+    MachineExternalInterrupt,
+}
+
+impl Trap64 {
+    #[inline]
+    pub fn from_trap(t: Trap, override_addr: u64) -> Self {
+        match t {
+            Trap::InstructionAddressMisaligned(_) => {
+                Trap64::InstructionAddressMisaligned(override_addr)
+            }
+            Trap::InstructionAccessFault(_) => Trap64::InstructionAccessFault(override_addr),
+            Trap::IllegalInstruction(v) => Trap64::IllegalInstruction(v as u64),
+            Trap::Breakpoint(_) => Trap64::Breakpoint(override_addr),
+            Trap::LoadAddressMisaligned(_) => Trap64::LoadAddressMisaligned(override_addr),
+            Trap::LoadAccessFault(_) => Trap64::LoadAccessFault(override_addr),
+            Trap::StoreAddressMisaligned(_) => Trap64::StoreAddressMisaligned(override_addr),
+            Trap::StoreAccessFault(_) => Trap64::StoreAccessFault(override_addr),
+            Trap::EnvironmentCallFromUMode => Trap64::EnvironmentCallFromUMode,
+            Trap::EnvironmentCallFromSMode => Trap64::EnvironmentCallFromSMode,
+            Trap::EnvironmentCallFromMMode => Trap64::EnvironmentCallFromMMode,
+            Trap::InstructionPageFault(_) => Trap64::InstructionPageFault(override_addr),
+            Trap::LoadPageFault(_) => Trap64::LoadPageFault(override_addr),
+            Trap::StorePageFault(_) => Trap64::StorePageFault(override_addr),
+            Trap::SupervisorSoftwareInterrupt => Trap64::SupervisorSoftwareInterrupt,
+            Trap::MachineSoftwareInterrupt => Trap64::MachineSoftwareInterrupt,
+            Trap::SupervisorTimerInterrupt => Trap64::SupervisorTimerInterrupt,
+            Trap::MachineTimerInterrupt => Trap64::MachineTimerInterrupt,
+            Trap::SupervisorExternalInterrupt => Trap64::SupervisorExternalInterrupt,
+            Trap::MachineExternalInterrupt => Trap64::MachineExternalInterrupt,
+        }
+    }
+
+    #[inline]
+    pub fn mcause(self) -> u64 {
+        const INT_BIT: u64 = 1u64 << 63;
+        match self {
+            Trap64::InstructionAddressMisaligned(_) => 0,
+            Trap64::InstructionAccessFault(_) => 1,
+            Trap64::IllegalInstruction(_) => 2,
+            Trap64::Breakpoint(_) => 3,
+            Trap64::LoadAddressMisaligned(_) => 4,
+            Trap64::LoadAccessFault(_) => 5,
+            Trap64::StoreAddressMisaligned(_) => 6,
+            Trap64::StoreAccessFault(_) => 7,
+            Trap64::EnvironmentCallFromUMode => 8,
+            Trap64::EnvironmentCallFromSMode => 9,
+            Trap64::EnvironmentCallFromMMode => 11,
+            Trap64::InstructionPageFault(_) => 12,
+            Trap64::LoadPageFault(_) => 13,
+            Trap64::StorePageFault(_) => 15,
+            Trap64::SupervisorSoftwareInterrupt => INT_BIT | 1,
+            Trap64::MachineSoftwareInterrupt => INT_BIT | 3,
+            Trap64::SupervisorTimerInterrupt => INT_BIT | 5,
+            Trap64::MachineTimerInterrupt => INT_BIT | 7,
+            Trap64::SupervisorExternalInterrupt => INT_BIT | 9,
+            Trap64::MachineExternalInterrupt => INT_BIT | 11,
+        }
+    }
+
+    #[inline]
+    pub fn mtval(self) -> u64 {
+        match self {
+            Trap64::InstructionAddressMisaligned(v)
+            | Trap64::InstructionAccessFault(v)
+            | Trap64::IllegalInstruction(v)
+            | Trap64::Breakpoint(v)
+            | Trap64::LoadAddressMisaligned(v)
+            | Trap64::LoadAccessFault(v)
+            | Trap64::StoreAddressMisaligned(v)
+            | Trap64::StoreAccessFault(v)
+            | Trap64::InstructionPageFault(v)
+            | Trap64::LoadPageFault(v)
+            | Trap64::StorePageFault(v) => v,
+            Trap64::EnvironmentCallFromUMode
+            | Trap64::EnvironmentCallFromSMode
+            | Trap64::EnvironmentCallFromMMode
+            | Trap64::SupervisorSoftwareInterrupt
+            | Trap64::MachineSoftwareInterrupt
+            | Trap64::SupervisorTimerInterrupt
+            | Trap64::MachineTimerInterrupt
+            | Trap64::SupervisorExternalInterrupt
+            | Trap64::MachineExternalInterrupt => 0,
+        }
+    }
+
+    #[inline]
+    pub fn is_interrupt(self) -> bool {
+        matches!(
+            self,
+            Trap64::SupervisorSoftwareInterrupt
+                | Trap64::MachineSoftwareInterrupt
+                | Trap64::SupervisorTimerInterrupt
+                | Trap64::MachineTimerInterrupt
+                | Trap64::SupervisorExternalInterrupt
+                | Trap64::MachineExternalInterrupt
+        )
+    }
+}
