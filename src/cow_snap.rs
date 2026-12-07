@@ -217,12 +217,12 @@ impl CowSnapshot {
 
         let ram_len = bus.ram.len().min(self.base_ram.len());
         let mut restored_pages = 0usize;
-        for (word_idx, word) in bus.dirty_bitmap.iter_mut().enumerate() {
-            let mut w = *word;
+        for word_idx in 0..bus.dirty_bitmap.len() {
+            let mut w = bus.dirty_bitmap[word_idx];
             if w == 0 {
                 continue;
             }
-            *word = 0;
+            bus.dirty_bitmap[word_idx] = 0;
             while w != 0 {
                 let bit = w.trailing_zeros() as usize;
                 w &= w - 1;
@@ -231,12 +231,10 @@ impl CowSnapshot {
                 if start < ram_len {
                     let end = (start + PAGE_SIZE).min(ram_len);
                     bus.ram[start..end].copy_from_slice(&self.base_ram[start..end]);
+                    bus.invalidate_code_page(page_idx);
                     restored_pages += 1;
                 }
             }
-        }
-        if restored_pages > 0 {
-            bus.invalidate_icache_all();
         }
         bus.enable_dirty_tracking();
         restored_pages
@@ -374,13 +372,12 @@ impl CowTimeline {
 
         // 1. Discard any RAM modifications made after `self.checkpoints.back()` (which `shadow_ram` mirrors).
         let ram_len = bus.ram.len().min(self.shadow_ram.len());
-        let mut dirty_any = false;
-        for (word_idx, word) in bus.dirty_bitmap.iter_mut().enumerate() {
-            let mut w = *word;
+        for word_idx in 0..bus.dirty_bitmap.len() {
+            let mut w = bus.dirty_bitmap[word_idx];
             if w == 0 {
                 continue;
             }
-            *word = 0;
+            bus.dirty_bitmap[word_idx] = 0;
             while w != 0 {
                 let bit = w.trailing_zeros() as usize;
                 w &= w - 1;
@@ -389,7 +386,7 @@ impl CowTimeline {
                 if start < ram_len {
                     let end = (start + PAGE_SIZE).min(ram_len);
                     bus.ram[start..end].copy_from_slice(&self.shadow_ram[start..end]);
-                    dirty_any = true;
+                    bus.invalidate_code_page(page_idx);
                 }
             }
         }
@@ -404,7 +401,7 @@ impl CowTimeline {
                         let slice = &old_page[..(end - start)];
                         self.shadow_ram[start..end].copy_from_slice(slice);
                         bus.ram[start..end].copy_from_slice(slice);
-                        dirty_any = true;
+                        bus.invalidate_code_page(page_idx);
                     }
                 }
             }
@@ -415,9 +412,6 @@ impl CowTimeline {
             snap.restore(hart);
         }
         ckpt.devices.restore(bus);
-        if dirty_any {
-            bus.invalidate_icache_all();
-        }
         bus.enable_dirty_tracking();
         Some(ckpt.instret)
     }

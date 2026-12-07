@@ -4121,3 +4121,243 @@ fn phase_h_ui_delta_sse_flamegraph_and_crash_load() {
     srv.join().unwrap();
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn phase_i_cow_selective_code_invalidation_and_jit_cov_parity() {
+    // Program writes only to data page 0x8001_0000 while looping 40 times across conditional branches.
+    // +0x00: lui  sp, 0x80011       (0x8001_1000)
+    // +0x04: li   a0, 0
+    // +0x08: li   a1, 1
+    // +0x0c: li   a2, 45
+    // +0x10: andi t0, a1, 1
+    // +0x14: bne  t0, x0, +8 (+0x1c)
+    // +0x18: add  a0, a0, a1
+    // +0x1c: addi a0, a0, 3
+    // +0x20: sw   a0, -4(sp)
+    // +0x24: addi a1, a1, 1
+    // +0x28: bne  a1, a2, -24 (+0x10)
+    // +0x2c: j    0
+    let prog = [
+        enc_u(0x8001_1000, 2, 0x37),
+        enc_i(0, 0, 0, 10, 0x13),
+        enc_i(1, 0, 0, 11, 0x13),
+        enc_i(45, 0, 0, 12, 0x13),
+        enc_i(1, 11, 7, 5, 0x13),
+        enc_b(8, 0, 5, 1),
+        enc_r(0x00, 11, 10, 0, 10, 0x33),
+        enc_i(3, 10, 0, 10, 0x13),
+        enc_s(-4, 10, 2, 2, 0x23),
+        enc_i(1, 11, 0, 11, 0x13),
+        enc_b(-24, 12, 11, 1),
+        enc_j(0, 0),
+    ];
+
+    // 1. Reference interpreter run with block_cache off + CoverageMap enabled.
+    let (mut ref_cpu, _) = make_cpu(&prog);
+    ref_cpu.hart.cache_enabled = false;
+    ref_cpu.hart.block_cache_enabled = false;
+    ref_cpu.hart.coverage = Some(Box::new(CoverageMap::new()));
+    ref_cpu.run_steps(800);
+
+    // 2. Accelerated run (with JIT if enabled + CoverageMap active) + CoW snapshot baseline.
+    let (mut fast_cpu, _) = make_cpu(&prog);
+    fast_cpu.hart.coverage = Some(Box::new(CoverageMap::new()));
+    let cow = CowSnapshot::capture(&mut fast_cpu);
+    fast_cpu.run_steps(800);
+
+    assert_eq!(fast_cpu.regs, ref_cpu.regs);
+    assert_eq!(
+        fast_cpu.hart.coverage.as_ref().unwrap().unique_edges,
+        ref_cpu.hart.coverage.as_ref().unwrap().unique_edges
+    );
+    assert_eq!(
+        fast_cpu.hart.coverage.as_ref().unwrap().bitmap,
+        ref_cpu.hart.coverage.as_ref().unwrap().bitmap
+    );
+    assert_eq!(
+        fast_cpu.hart.coverage.as_ref().unwrap().total_edges,
+        ref_cpu.hart.coverage.as_ref().unwrap().total_edges
+    );
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    assert!(
+        fast_cpu.bus.jit_cache.jit_execs > 0,
+        "JIT should execute even when CoverageMap is enabled"
+    );
+
+    // 3. CoW restore after data-page mutation must NOT wipe code-page generation or global epoch!
+    let code_gen_before = fast_cpu.bus.block_page_gen[0];
+    let global_gen_before = fast_cpu.bus.block_global_gen;
+    let restored = cow.restore(&mut fast_cpu);
+    assert!(restored >= 1, "expected dirty data page restored");
+    assert_eq!(fast_cpu.bus.block_page_gen[0], code_gen_before);
+    assert_eq!(fast_cpu.bus.block_global_gen, global_gen_before);
+
+    // 4. Dirtying actual code page 0 and restoring MUST selectively invalidate page 0!
+    fast_cpu
+        .bus
+        .write32(RAM_BASE + 4, enc_i(7, 0, 0, 10, 0x13))
+        .unwrap();
+    let restored_code = cow.restore(&mut fast_cpu);
+    assert!(restored_code >= 1);
+    assert_ne!(fast_cpu.bus.block_page_gen[0], code_gen_before);
+}
+
+#[test]
+fn phase_i_jit_cross_page_chaining_div_rem_and_bitmanip_parity() {
+    // Page 0 (0x8000_0000): loop calls helper on Page 1 (0x8000_1000) across 4 KiB page boundary!
+    // Exercises pinned ra(x1), sp(x2), a0(x10), div/divu/rem/remu corner cases, Zbb/Zbs ops.
+    let mut page0 = [0u32; 1024];
+    page0[0] = enc_u(0x8001_1000, 2, 0x37); // +0x00: sp = 0x8001_1000
+    page0[1] = enc_i(0, 0, 0, 10, 0x13); // +0x04: a0 = 0
+    page0[2] = enc_i(1, 0, 0, 11, 0x13); // +0x08: a1 = 1
+    page0[3] = enc_i(40, 0, 0, 12, 0x13); // +0x0c: a2 = 40
+    page0[4] = enc_j(0x1000 - 0x10, 1); // +0x10: jal ra, 0x8000_1000 (cross-page call!)
+    page0[5] = enc_i(1, 11, 0, 11, 0x13); // +0x14: a1 += 1
+    page0[6] = enc_b(-8, 12, 11, 1); // +0x18: bne a1, a2, +0x10
+    page0[7] = enc_j(0, 0); // +0x1c: halt loop
+
+    let helper = [
+        // Compute with Zba/M-div/rem/Zbb/Zbs on (a1, a0, sp, ra):
+        enc_i(-4, 11, 0, 5, 0x13),        // t0 = a1 - 4 (hits 0 at a1=4!)
+        enc_r(0x01, 5, 11, 4, 6, 0x33),   // div t1, a1, t0 (includes /0 -> -1)
+        enc_r(0x01, 5, 11, 6, 7, 0x33),   // rem t2, a1, t0 (includes %0 -> a1)
+        enc_r(0x01, 5, 11, 5, 13, 0x33),  // divu a3, a1, t0
+        enc_r(0x01, 5, 11, 7, 14, 0x33),  // remu a4, a1, t0
+        enc_u(0x8000_0000, 15, 0x37),     // a5 = 0x8000_0000
+        enc_i(-1, 0, 0, 16, 0x13),        // a6 = -1
+        enc_r(0x01, 16, 15, 4, 15, 0x33), // div a5, MIN, -1 -> MIN
+        enc_i(0x600, 11, 1, 17, 0x13),    // clz a7, a1
+        enc_i(0x601, 11, 1, 18, 0x13),    // ctz s2, a1
+        enc_i(0x698, 6, 5, 19, 0x13),     // rev8 s3, t1
+        enc_i(0x603, 19, 5, 20, 0x13),    // rori s4, s3, 3  (f7=0x30 << 5 | 3)
+        enc_i(0x285, 20, 1, 21, 0x13),    // bseti s5, s4, 5 (f7=0x14 << 5 | 5)
+        enc_i(0x485, 21, 1, 22, 0x13),    // bclri s6, s5, 5 (f7=0x24 << 5 | 5)
+        enc_i(0x682, 22, 1, 23, 0x13),    // binvi s7, s6, 2 (f7=0x34 << 5 | 2)
+        enc_i(0x482, 23, 5, 24, 0x13),    // bexti s8, s7, 2 (f7=0x24 << 5 | 2)
+        enc_r(0x14, 11, 23, 1, 25, 0x33), // bset s9, s7, a1
+        enc_r(0x24, 11, 25, 1, 25, 0x33), // bclr s9, s9, a1
+        enc_r(0x34, 11, 25, 1, 25, 0x33), // binv s9, s9, a1
+        enc_r(0x24, 11, 25, 5, 26, 0x33), // bext s10, s9, a1
+        enc_r(0x00, 6, 10, 0, 10, 0x33),  // add a0, a0, t1
+        enc_r(0x00, 7, 10, 0, 10, 0x33),  // add a0, a0, t2
+        enc_r(0x00, 13, 10, 0, 10, 0x33), // add a0, a0, a3
+        enc_r(0x00, 14, 10, 0, 10, 0x33), // add a0, a0, a4
+        enc_r(0x00, 15, 10, 0, 10, 0x33), // add a0, a0, a5
+        enc_r(0x00, 17, 10, 0, 10, 0x33), // add a0, a0, a7
+        enc_r(0x00, 18, 10, 0, 10, 0x33), // add a0, a0, s2
+        enc_r(0x00, 24, 10, 0, 10, 0x33), // add a0, a0, s8
+        enc_r(0x00, 26, 10, 0, 10, 0x33), // add a0, a0, s10
+        enc_s(-4, 10, 2, 2, 0x23),        // sw a0, -4(sp)
+        enc_i(0, 1, 0, 0, 0x67),          // jalr x0, 0(ra) (cross-page return!)
+    ];
+
+    let setup = |use_cache: bool| {
+        let mut bus = Bus::new();
+        for (idx, &w) in page0.iter().enumerate() {
+            bus.write32(RAM_BASE + (idx as u32) * 4, w).unwrap();
+        }
+        for (idx, &w) in helper.iter().enumerate() {
+            bus.write32(RAM_BASE + 0x1000 + (idx as u32) * 4, w)
+                .unwrap();
+        }
+        let mut cpu = Cpu::new(bus);
+        cpu.set_enable_b(true);
+        cpu.hart.cache_enabled = use_cache;
+        cpu.hart.block_cache_enabled = use_cache;
+        cpu
+    };
+
+    let mut ref_cpu = setup(false);
+    ref_cpu.run_steps(2500);
+
+    let mut jit_cpu = setup(true);
+    jit_cpu.run_steps(2500);
+
+    assert_eq!(jit_cpu.regs, ref_cpu.regs);
+    assert_eq!(jit_cpu.hart.pc, RAM_BASE + 0x1c);
+    assert_eq!(jit_cpu.hart.csr.mcause, 0);
+    assert_eq!(
+        jit_cpu.bus.read32(0x8001_0FFC).unwrap(),
+        ref_cpu.bus.read32(0x8001_0FFC).unwrap()
+    );
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    {
+        assert!(jit_cpu.bus.jit_cache.jit_execs > 0);
+        assert_eq!(
+            jit_cpu.bus.jit_cache.jit_bailouts, 0,
+            "cross-page div/rem/Zbb/Zbs/jal/jalr loop should finish with zero bailouts"
+        );
+    }
+
+    // Same cross-page execution under active Sv32 (testing fetch_tlb cross-page chaining!)
+    let mut sv_cpu = setup(true);
+    let pt_root = RAM_BASE + 0x20_000;
+    let pte_super = ((RAM_BASE >> 12) << 10) | 0xCF;
+    sv_cpu
+        .bus
+        .write32(pt_root + (0x200 * 4), pte_super)
+        .unwrap();
+    sv_cpu.hart.priv_mode = PRIV_SUPERVISOR;
+    sv_cpu.hart.csr.satp = (1u32 << 31) | (pt_root >> 12);
+    sv_cpu.run_steps(2500);
+
+    assert_eq!(sv_cpu.regs, ref_cpu.regs);
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    {
+        assert!(sv_cpu.bus.jit_cache.jit_execs > 0);
+        assert_eq!(
+            sv_cpu.bus.jit_cache.jit_bailouts, 0,
+            "Sv32 cross-page fetch_tlb chaining should execute with zero bailouts"
+        );
+    }
+}
+
+#[test]
+fn phase_i_ui_cid_isolated_delta_and_fuzz_outputs() {
+    let prog = [enc_i(1, 10, 0, 10, 0x13), enc_j(-4, 0)];
+    let (cpu, _) = make_cpu(&prog);
+    let mut machine = Machine {
+        harts: vec![cpu.hart],
+        bus: cpu.bus,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+        ui::serve_machine_ui_listener(listener, &mut machine, true).unwrap();
+    });
+
+    let http_get = |path_q: &str| -> String {
+        let mut s = TcpStream::connect(addr).unwrap();
+        let req = format!("GET {path_q} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        resp
+    };
+    let http_post = |body: &str| {
+        let mut s = TcpStream::connect(addr).unwrap();
+        let req = format!(
+            "POST /api/cmd HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+    };
+
+    // Client 101 establishes delta baseline, steps, and gets delta omission:
+    let _ = http_get("/api/state?ver=0&cid=101&delta=1");
+    http_post("{\"cmd\":\"step\",\"n\":1}");
+    let c1_delta = http_get("/api/state?ver=1&cid=101&delta=1");
+    assert!(c1_delta.contains("\"delta\":true"));
+    assert!(!c1_delta.contains("\"pmp\":["));
+
+    // Client 202 has NOT established a baseline yet -> must receive full JSON even with `ver=1&delta=1`!
+    let c2_first = http_get("/api/state?ver=1&cid=202&delta=1");
+    assert!(c2_first.contains("\"delta\":false"));
+    assert!(c2_first.contains("\"pmp\":["));
+
+    http_post("{\"cmd\":\"quit\"}");
+    srv.join().unwrap();
+}

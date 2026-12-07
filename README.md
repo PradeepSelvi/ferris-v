@@ -47,13 +47,13 @@ Most RISC-V emulators force a tradeoff: toy single-file interpreters cannot boot
 
 - **Full-System ISA & Execution (`src/cpu.rs`, `src/block.rs`, `src/fpu.rs`, `src/rvc.rs`)**:
   - **Base & Extensions**: `RV32I`, `M` (mul/div/rem), `A` (SMP-coherent `LR.W`/`SC.W` + AMOs), `F`/`D` (IEEE-754 hard float, single-rounding FMA, NaN-boxing, `fcsr`/`frm`/`fflags`, `mstatus.FS`), `C` (16-bit compressed including `C.FLW`/`C.FSW`/`C.FLD`/`C.FSD`), plus optional `Zba`/`Zbb`/`Zbs` (`--ext-b`) and `Zicond` (`--ext-zicond`).
-  - **Fast Basic-Block Cache & Opt-In Native JIT (`src/block.rs`, `src/jit.rs`)**: 32,768-slot `DecodedBlock` cache grouping up to 16 intra-page instructions with `code_page_bitmap` O(1) coherence, plus optional `--features jit` (`x86_64` W^X tail-chained native block JIT with Sv32 fast-TLB).
+  - **Fast Basic-Block Cache & Opt-In Native JIT (`src/block.rs`, `src/jit.rs`)**: 32,768-slot `DecodedBlock` cache grouping up to 16 intra-page instructions with `code_page_bitmap` O(1) coherence and intra-page chained execution, plus optional `--features jit` (`x86_64` W^X native block JIT with `ra`/`sp`/`a0` register pinning, `div`/`rem`/`Zba`/`Zbb`/`Zbs` codegen, `CoverageMap` edge recording, and cross-page Bare/`Sv32` `fetch_tlb` tail-chaining).
 - **Privileged Architecture, MMU & Debug (`src/csr.rs`, `src/mmu.rs`, `src/pmp.rs`)**:
   - Machine (`M`), Supervisor (`S`), and User (`U`) modes with full trap delegation, `Sv32` 4 KiB pages + 4 MiB megapages + `ASID` + `G` bit + 3-slot inline micro-TLB, precomputed 16-entry `PMP` (`TOR`/`NA4`/`NAPOT`/`L`), `Sstc` (`stimecmp`), and `Sdtrig` (`tselect`/`tdata1..3`).
 - **Complete VirtIO & System Peripherals (`src/bus.rs`, `src/slirp.rs`, `src/virtio*.rs`)**:
   - `8250/16550` UART (with `Condvar` low-CPU `WFI` sleep and `Ctrl+A` monitor shortcuts), multi-hart `CLINT`, 16-context `PLIC`, `SiFive Test`/`SYSCON`, `Goldfish RTC`, streaming file-backed `virtio-blk` (`INDIRECT` + `FLUSH`), `virtio-rng`, `virtio-9p` (`9P2000.L` host folder sharing), and `virtio-net` with built-in pure-Rust **SLIRP NAT** (Ethernet, ARP, DHCP, ICMP, UDP, TCP + `--net user,hostfwd=...`) and `loopback`.
 - **Research, Fuzzing & Time-Travel Tooling (`src/ext.rs`, `src/cow_snap.rs`, `src/fuzz.rs`, `src/profile.rs`, `src/replay.rs`, `src/gdb.rs`)**:
-  - Pluggable `IsaExtension` trait (`custom-0..3` & custom CSRs) + `CustomDemoExt`, `64 KiB` edge-coverage bitmap (`CoverageMap`), `FVSNAP01–03` portable binary snapshots, `CowSnapshot` / `CowTimeline` 4 KiB dirty-page resets, built-in coverage-guided **`ferris-v fuzz`** micro-fuzzer (saving `.snap` + `.rec` crash triage bundles), symbol-aware **Flamegraph call-stack profiler** (`--profile` / Web UI), **Delta SSE** browser cockpit (`--ui`), `FVREC01` deterministic I/O recording/replay, and multi-hart GDB RSP (`fpu.xml`, `csr.xml`, `Z1–Z4` watchpoints, `bs`/`bc` reverse debugging).
+  - Pluggable `IsaExtension` trait (`custom-0..3` & custom CSRs) + `CustomDemoExt`, `64 KiB` edge-coverage bitmap (`CoverageMap`), `FVSNAP01–03` portable binary snapshots, `CowSnapshot` / `CowTimeline` 4 KiB dirty-page resets with selective code-page invalidation, built-in coverage-guided **`ferris-v fuzz`** micro-fuzzer (saving `.snap` + `.rec` crash triage bundles), symbol-aware **Flamegraph call-stack profiler** (`--profile` / Web UI), **client-isolated Delta SSE** browser cockpit (`--ui`), `FVREC01` deterministic I/O recording/replay, and multi-hart GDB RSP (`fpu.xml`, `csr.xml`, `Z1–Z4` watchpoints, `bs`/`bc` reverse debugging).
 
 ---
 
@@ -312,7 +312,7 @@ flowchart LR
 
 | Check | Scope | Result |
 | :--- | :--- | :--- |
-| **`cargo test`** (default & `--features jit`, Windows & WSL `rustc 1.75.0`) | Integration suite (`tests/isa_tests.rs`) + library doc-test (`src/lib.rs`) | **49 / 49** passed + **1 / 1** doc-test passed |
+| **`cargo test`** (default & `--features jit`, Windows & WSL `rustc 1.75.0`) | Integration suite (`tests/isa_tests.rs`) + library doc-test (`src/lib.rs`) | **52 / 52** passed + **1 / 1** doc-test passed |
 | **`cargo clippy --all-targets -- -D warnings`** | Strict linting (`default` & `--features jit`, Windows `1.99.1` & Linux `1.75.0`) | **0 warnings** |
 | **`cargo fmt --all -- --check`** | Workspace formatting check | **Passed** |
 | **Official `riscv-tests` ISA Suite** | `rv32{ui,um,ua,uc,uf,ud,mi,si}-(p\|v)-*` (`--tohost --ext-c --ext-d`) | **180 / 180** ELFs passed |
