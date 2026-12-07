@@ -806,8 +806,7 @@ mod imp {
         let mut ended_with_terminator = false;
         let mut unconditional_bail = false;
 
-        for idx in 0..len {
-            let inst = blk.insts[idx];
+        for (idx, &inst) in blk.insts[..len].iter().enumerate() {
             let inst_len = inst.len as u32;
             let idx_u32 = idx as u32;
 
