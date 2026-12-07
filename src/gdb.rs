@@ -1273,8 +1273,8 @@ pub fn serve_machine64_stream(machine: &mut Machine64, mut stream: TcpStream) ->
         } else if packet == "g" {
             let hart = &harts[g_hart];
             let mut out = String::with_capacity(33 * 16);
-            for i in 0..32 {
-                out.push_str(&encode_hex(&hart.regs[i].to_le_bytes()));
+            for &r in &hart.regs {
+                out.push_str(&encode_hex(&r.to_le_bytes()));
             }
             out.push_str(&encode_hex(&hart.pc.to_le_bytes()));
             send_packet(&mut stream, &out)?;
