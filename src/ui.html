@@ -331,7 +331,7 @@
             <button class="mini" onclick="jumpMem('pc')">pc</button>
             <button class="mini" onclick="jumpMem('sp')">sp</button>
             <button class="mini" onclick="jumpMem('a0')">a0</button>
-            <input id="mem-addr" type="text" value="0x80000000" style="width:105px" onkeydown="if(event.key==='Enter')refreshState(true)" />
+            <input id="mem-addr" type="text" value="0x80000000" style="width:105px" onkeydown="if(event.key==='Enter'){reconnectStream();refreshState(true);}" />
             <button id="btn-mem-virt" class="mini" onclick="toggleMemVirt()">PA</button>
             <span id="mem-pa-badge" class="pill">PA: 0x80000000</span>
           </div>
@@ -432,12 +432,14 @@ function followDisasmPc() {
   disasmVirt = true;
   document.getElementById("disasm-addr").value = "";
   updateDisasmControls();
+  reconnectStream();
   refreshState(true);
 }
 function browseDisasm() {
   const v = document.getElementById("disasm-addr").value.trim();
   disasmFollow = (v === "");
   updateDisasmControls();
+  reconnectStream();
   refreshState(true);
 }
 function toggleDisasmVirt() {
@@ -447,6 +449,7 @@ function toggleDisasmVirt() {
     disasmFollow = false;
   }
   updateDisasmControls();
+  reconnectStream();
   refreshState(true);
 }
 function jumpDisasm(which) {
@@ -458,6 +461,7 @@ function jumpDisasm(which) {
   disasmFollow = (which === "pc" && disasmVirt);
   document.getElementById("disasm-addr").value = disasmFollow ? "" : hex32(val);
   updateDisasmControls();
+  reconnectStream();
   refreshState(true);
 }
 function stepDisasm(delta) {
@@ -471,6 +475,7 @@ function stepDisasm(delta) {
   disasmFollow = false;
   inp.value = hex32((base + delta) >>> 0);
   updateDisasmControls();
+  reconnectStream();
   refreshState(true);
 }
 async function downloadSnapshot() {
@@ -494,6 +499,7 @@ function toggleMemVirt() {
   const b = document.getElementById("btn-mem-virt");
   b.textContent = memVirt ? "Sv32 VA" : "PA";
   b.classList.toggle("active", memVirt);
+  reconnectStream();
   refreshState(true);
 }
 
@@ -504,6 +510,7 @@ function jumpMem(which) {
   else if (which === "sp") val = lastState.hart.regs[2] >>> 0;
   else if (which === "a0") val = lastState.hart.regs[10] >>> 0;
   document.getElementById("mem-addr").value = hex32(val);
+  reconnectStream();
   refreshState(true);
 }
 
@@ -957,12 +964,13 @@ let pollDelayMs = 90;
 let pollTimer = null;
 let sse = null;
 
+const uiClientId = Math.floor(100000 + Math.random() * 899999);
 function buildQuery(force) {
   const verArg = force ? 0 : clientVer;
   const deltaArg = force ? 0 : 1;
   const addr = encodeURIComponent(document.getElementById("mem-addr").value.trim() || "0x80000000");
   const disAddr = disasmFollow ? "" : encodeURIComponent(document.getElementById("disasm-addr").value.trim());
-  return `ver=${verArg}&delta=${deltaArg}&uart_from=${uartSeq}&mem_addr=${addr}&mem_len=256&mem_virt=${memVirt ? 1 : 0}&disasm_addr=${disAddr}&disasm_virt=${disasmVirt ? 1 : 0}`;
+  return `ver=${verArg}&delta=${deltaArg}&cid=${uiClientId}&uart_from=${uartSeq}&mem_addr=${addr}&mem_len=256&mem_virt=${memVirt ? 1 : 0}&disasm_addr=${disAddr}&disasm_virt=${disasmVirt ? 1 : 0}`;
 }
 
 async function refreshState(force = false) {

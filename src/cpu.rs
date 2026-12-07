@@ -671,221 +671,316 @@ impl Hart {
                 page_pa = np_pa;
                 page_idx = np_idx;
             }
-            let fetch_pa = page_pa | (self.pc & 0xFFF);
-            let slot = ((fetch_pa >> 1) as usize) & BLOCK_CACHE_MASK;
-            let page_gen = bus.block_page_gen[page_idx];
-            let global_gen = bus.block_global_gen;
+            let mut page_gen = bus.block_page_gen[page_idx];
+            let mut global_gen = bus.block_global_gen;
+            let mut fetch_pa = page_pa | (self.pc & 0xFFF);
+            let mut slot = ((fetch_pa >> 1) as usize) & BLOCK_CACHE_MASK;
 
-            let hit = {
-                let c = &bus.block_cache[slot];
-                c.tag_pa == fetch_pa
-                    && c.page_gen == page_gen
-                    && c.epoch == global_gen
-                    && c.isa_flags == isa_flags
-            };
-            if !hit {
-                let built = crate::block::build_block(
-                    &bus.ram,
-                    fetch_pa,
-                    page_gen,
-                    global_gen,
-                    isa_flags,
-                    self.enable_c,
-                    self.enable_f,
-                    self.enable_d,
-                    decode_op,
-                );
-                if built.len == 0 {
-                    break;
-                }
-                bus.block_cache[slot] = built;
-                bus.mark_code_page(fetch_pa);
-            }
-
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-            if !check_wp
-                && self.coverage.is_none()
-                && !check_prof
-                && (budget - executed) >= (bus.block_cache[slot].len as usize)
-            {
-                let compiled = bus.jit_cache.get_or_compile(slot, &bus.block_cache[slot]);
-                if let Some(func) = compiled {
-                    let (mmu_load_active, load_tag_prefix, load_tlb) = self.mmu.jit_tlb_meta(
-                        AccessType::Load,
-                        self.priv_mode,
-                        self.csr.mstatus,
-                        self.csr.satp,
-                    );
-                    let (mmu_store_active, store_tag_prefix, store_tlb) = self.mmu.jit_tlb_meta(
-                        AccessType::Store,
-                        self.priv_mode,
-                        self.csr.mstatus,
-                        self.csr.satp,
-                    );
-                    let mut jctx = crate::jit::JitCtx {
-                        regs: self.regs.as_mut_ptr(),
-                        ram_base: bus.ram.as_mut_ptr(),
-                        code_bitmap: bus.code_page_bitmap.as_ptr(),
-                        dirty_bitmap: bus.dirty_bitmap.as_mut_ptr(),
-                        load_tlb,
-                        store_tlb,
-                        entries: bus.jit_cache.entries.as_ptr(),
-                        page_gen_ptr: &bus.block_page_gen[page_idx] as *const u32,
-                        load_tag_prefix,
-                        store_tag_prefix,
-                        ram_limit_u32: bus.ram.len().min(u32::MAX as usize) as u32,
-                        pc: self.pc,
-                        executed: 0,
-                        budget: (budget - executed) as u32,
-                        page_va,
-                        page_pa,
-                        expected_page_gen: page_gen,
-                        expected_epoch: global_gen,
-                        mmu_load_active: mmu_load_active as u8,
-                        mmu_store_active: mmu_store_active as u8,
-                        strict_align: bus.strict_align as u8,
-                        dirty_tracking: bus.dirty_tracking as u8,
-                        slow_store: (bus.tohost_addr.is_some() || bus.smp_res_mask != 0) as u8,
-                        pmp_bare_active: self.csr.pmp.is_active() as u8,
+            'same_page_chain: loop {
+                let hit = {
+                    let c = &bus.block_cache[slot];
+                    c.tag_pa == fetch_pa
+                        && c.page_gen == page_gen
+                        && c.epoch == global_gen
+                        && c.isa_flags == isa_flags
+                };
+                if !hit {
+                    let built = crate::block::build_block(
+                        &bus.ram,
+                        fetch_pa,
+                        page_gen,
+                        global_gen,
                         isa_flags,
-                        enable_b: self.enable_b as u8,
-                        enable_zicond: self.enable_zicond as u8,
-                        _pad: [0; 7],
-                    };
-                    // SAFETY: `func` was emitted into W^X RX memory for `DecodedBlock` and honours `JitCtx` layout,
-                    // RAM bounds, code-page SMC detection, and Sv32 fast-TLB tag verification.
-                    let exit_idx = unsafe { func(&mut jctx) };
-                    self.pc = jctx.pc;
-                    executed += jctx.executed as usize;
-                    bus.jit_cache.jit_execs += jctx.executed as u64;
-                    if exit_idx != u32::MAX {
-                        bus.jit_cache.jit_bailouts += 1;
-                        let bail_pa = page_pa | (self.pc & 0xFFF);
-                        let ic_slot = ((bail_pa >> 1) as usize) & ICACHE_MASK;
-                        let (ir, inst_len, op) = if bus.icache_tags[ic_slot] == bail_pa {
-                            let e = bus.decode_cache[ic_slot];
-                            (e.ir, e.len, e.op)
-                        } else {
-                            match self.fetch_and_decode(bus, self.pc, bail_pa) {
-                                Ok(d) => {
-                                    if !(self.enable_c && d.1 == 4 && (self.pc & 0xFFF) == 0xFFE) {
-                                        bus.decode_cache[ic_slot] = CachedInst {
-                                            ir: d.0,
-                                            len: d.1,
-                                            op: d.2,
-                                        };
-                                        bus.icache_tags[ic_slot] = bail_pa;
-                                        bus.mark_code_page(bail_pa);
+                        self.enable_c,
+                        self.enable_f,
+                        self.enable_d,
+                        decode_op,
+                    );
+                    if built.len == 0 {
+                        return commit_block_batch(
+                            self,
+                            bus,
+                            executed,
+                            inhibit_instret,
+                            tick_clint,
+                        );
+                    }
+                    bus.block_cache[slot] = built;
+                    bus.mark_code_page(fetch_pa);
+                }
+
+                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                if !check_wp
+                    && !check_prof
+                    && (budget - executed) >= (bus.block_cache[slot].len as usize)
+                {
+                    let compiled = bus.jit_cache.get_or_compile(slot, &bus.block_cache[slot]);
+                    if let Some(func) = compiled {
+                        let (mmu_load_active, load_tag_prefix, load_tlb) = self.mmu.jit_tlb_meta(
+                            AccessType::Load,
+                            self.priv_mode,
+                            self.csr.mstatus,
+                            self.csr.satp,
+                        );
+                        let (mmu_store_active, store_tag_prefix, store_tlb) =
+                            self.mmu.jit_tlb_meta(
+                                AccessType::Store,
+                                self.priv_mode,
+                                self.csr.mstatus,
+                                self.csr.satp,
+                            );
+                        let (mmu_fetch_active, fetch_tag_prefix, fetch_tlb) =
+                            self.mmu.jit_tlb_meta(
+                                AccessType::Fetch,
+                                self.priv_mode,
+                                self.csr.mstatus,
+                                self.csr.satp,
+                            );
+                        let (cov_bitmap, cov_prev_loc, cov_unique_edges, cov_total_edges) =
+                            if let Some(cov) = &mut self.coverage {
+                                (
+                                    cov.bitmap.as_mut_ptr(),
+                                    &mut cov.prev_loc as *mut u32,
+                                    &mut cov.unique_edges as *mut usize as *mut u64,
+                                    &mut cov.total_edges as *mut u64,
+                                )
+                            } else {
+                                (
+                                    core::ptr::null_mut(),
+                                    core::ptr::null_mut(),
+                                    core::ptr::null_mut(),
+                                    core::ptr::null_mut(),
+                                )
+                            };
+                        let mut jctx = crate::jit::JitCtx {
+                            regs: self.regs.as_mut_ptr(),
+                            ram_base: bus.ram.as_mut_ptr(),
+                            code_bitmap: bus.code_page_bitmap.as_ptr(),
+                            dirty_bitmap: bus.dirty_bitmap.as_mut_ptr(),
+                            load_tlb,
+                            store_tlb,
+                            fetch_tlb,
+                            entries: bus.jit_cache.entries.as_ptr(),
+                            page_gen_ptr: &bus.block_page_gen[page_idx] as *const u32,
+                            page_gen_base: bus.block_page_gen.as_ptr(),
+                            cov_bitmap,
+                            cov_prev_loc,
+                            cov_unique_edges,
+                            cov_total_edges,
+                            load_tag_prefix,
+                            store_tag_prefix,
+                            fetch_tag_prefix,
+                            ram_limit_u32: bus.ram.len().min(u32::MAX as usize) as u32,
+                            pc: self.pc,
+                            executed: 0,
+                            budget: (budget - executed) as u32,
+                            page_va,
+                            page_pa,
+                            expected_page_gen: page_gen,
+                            expected_epoch: global_gen,
+                            mmu_load_active: mmu_load_active as u8,
+                            mmu_store_active: mmu_store_active as u8,
+                            mmu_fetch_active: mmu_fetch_active as u8,
+                            strict_align: bus.strict_align as u8,
+                            dirty_tracking: bus.dirty_tracking as u8,
+                            slow_store: (bus.tohost_addr.is_some() || bus.smp_res_mask != 0) as u8,
+                            pmp_bare_active: self.csr.pmp.is_active() as u8,
+                            isa_flags,
+                            enable_b: self.enable_b as u8,
+                            enable_zicond: self.enable_zicond as u8,
+                            _pad: [0; 6],
+                        };
+                        // SAFETY: `func` was emitted into W^X RX memory for `DecodedBlock` and honours `JitCtx` layout,
+                        // RAM bounds, code-page SMC detection, CoverageMap bounds, and Sv32 fast-TLB tag verification.
+                        let exit_idx = unsafe { func(&mut jctx) };
+                        self.pc = jctx.pc;
+                        page_va = jctx.page_va;
+                        page_pa = jctx.page_pa;
+                        page_idx = (page_pa.wrapping_sub(RAM_BASE) >> 12) as usize;
+                        page_gen = jctx.expected_page_gen;
+                        executed += jctx.executed as usize;
+                        bus.jit_cache.jit_execs += jctx.executed as u64;
+                        if exit_idx != u32::MAX {
+                            bus.jit_cache.jit_bailouts += 1;
+                            let bail_pa = page_pa | (self.pc & 0xFFF);
+                            let ic_slot = ((bail_pa >> 1) as usize) & ICACHE_MASK;
+                            let (ir, inst_len, op) = if bus.icache_tags[ic_slot] == bail_pa {
+                                let e = bus.decode_cache[ic_slot];
+                                (e.ir, e.len, e.op)
+                            } else {
+                                match self.fetch_and_decode(bus, self.pc, bail_pa) {
+                                    Ok(d) => {
+                                        if !(self.enable_c
+                                            && d.1 == 4
+                                            && (self.pc & 0xFFF) == 0xFFE)
+                                        {
+                                            bus.decode_cache[ic_slot] = CachedInst {
+                                                ir: d.0,
+                                                len: d.1,
+                                                op: d.2,
+                                            };
+                                            bus.icache_tags[ic_slot] = bail_pa;
+                                            bus.mark_code_page(bail_pa);
+                                        }
+                                        d
                                     }
-                                    d
+                                    Err(trap) => {
+                                        self.take_trap(trap, self.pc);
+                                        bus.clear_hart_reservation(self.hart_id);
+                                        executed += 1;
+                                        return commit_block_batch(
+                                            self,
+                                            bus,
+                                            executed,
+                                            inhibit_instret,
+                                            tick_clint,
+                                        );
+                                    }
+                                }
+                            };
+                            let bail_is_store =
+                                matches!(op, DecodedOp::Store { .. } | DecodedOp::StoreFp { .. });
+                            match self.execute_op(bus, op, ir, inst_len as u32) {
+                                Ok(next_pc) => {
+                                    self.pc = next_pc;
+                                    executed += 1;
                                 }
                                 Err(trap) => {
                                     self.take_trap(trap, self.pc);
                                     bus.clear_hart_reservation(self.hart_id);
                                     executed += 1;
-                                    break;
+                                    return commit_block_batch(
+                                        self,
+                                        bus,
+                                        executed,
+                                        inhibit_instret,
+                                        tick_clint,
+                                    );
                                 }
                             }
-                        };
-                        let bail_is_store =
-                            matches!(op, DecodedOp::Store { .. } | DecodedOp::StoreFp { .. });
-                        match self.execute_op(bus, op, ir, inst_len as u32) {
-                            Ok(next_pc) => {
-                                self.pc = next_pc;
-                                executed += 1;
-                            }
-                            Err(trap) => {
-                                self.take_trap(trap, self.pc);
-                                bus.clear_hart_reservation(self.hart_id);
-                                executed += 1;
-                                break;
+                            if (bail_is_store
+                                && (bus.block_page_gen[page_idx] != page_gen
+                                    || bus.block_global_gen != global_gen
+                                    || bus.syscon_action.is_some()
+                                    || bus.tohost_value.is_some()))
+                                || self.halted
+                                || self.wfi
+                            {
+                                if let Some(action) = bus.syscon_action {
+                                    self.handle_syscon_action(action);
+                                }
+                                return commit_block_batch(
+                                    self,
+                                    bus,
+                                    executed,
+                                    inhibit_instret,
+                                    tick_clint,
+                                );
                             }
                         }
-                        if (bail_is_store
-                            && (bus.block_page_gen[page_idx] != page_gen
-                                || bus.block_global_gen != global_gen
-                                || bus.syscon_action.is_some()
-                                || bus.tohost_value.is_some()))
-                            || self.halted
-                            || self.wfi
-                        {
-                            if let Some(action) = bus.syscon_action {
-                                self.handle_syscon_action(action);
+                        break 'same_page_chain;
+                    }
+                }
+
+                let count = (bus.block_cache[slot].len as usize).min(budget - executed);
+                let has_store = bus.block_cache[slot].has_store;
+                let mut trap_or_halt = false;
+                for i in 0..count {
+                    let inst = bus.block_cache[slot].insts[i];
+                    let cur_pc = self.pc;
+                    match self.execute_op(bus, inst.op, inst.ir, inst.len as u32) {
+                        Ok(next_pc) => {
+                            if check_prof {
+                                if let Some(prof) = &mut self.profiler {
+                                    prof.record(cur_pc, prof_flow_for_op(inst.op, next_pc));
+                                }
                             }
+                            self.pc = next_pc;
+                            executed += 1;
+                        }
+                        Err(trap) => {
+                            if check_prof {
+                                if let Some(prof) = &mut self.profiler {
+                                    prof.record(cur_pc, ProfFlow::Step);
+                                }
+                            }
+                            self.take_trap(trap, self.pc);
+                            bus.clear_hart_reservation(self.hart_id);
+                            executed += 1;
+                            trap_or_halt = true;
                             break;
                         }
                     }
-                    continue;
-                }
-            }
-
-            let count = (bus.block_cache[slot].len as usize).min(budget - executed);
-            let has_store = bus.block_cache[slot].has_store;
-            let mut trap_or_halt = false;
-            for i in 0..count {
-                let inst = bus.block_cache[slot].insts[i];
-                let cur_pc = self.pc;
-                match self.execute_op(bus, inst.op, inst.ir, inst.len as u32) {
-                    Ok(next_pc) => {
-                        if check_prof {
-                            if let Some(prof) = &mut self.profiler {
-                                prof.record(cur_pc, prof_flow_for_op(inst.op, next_pc));
-                            }
+                    if (has_store
+                        && (bus.block_page_gen[page_idx] != page_gen
+                            || bus.block_global_gen != global_gen
+                            || bus.syscon_action.is_some()
+                            || bus.tohost_value.is_some()))
+                        || (check_wp && self.hit_watchpoint.is_some())
+                    {
+                        if let Some(action) = bus.syscon_action {
+                            self.handle_syscon_action(action);
                         }
-                        self.pc = next_pc;
-                        executed += 1;
-                    }
-                    Err(trap) => {
-                        if check_prof {
-                            if let Some(prof) = &mut self.profiler {
-                                prof.record(cur_pc, ProfFlow::Step);
-                            }
-                        }
-                        self.take_trap(trap, self.pc);
-                        bus.clear_hart_reservation(self.hart_id);
-                        executed += 1;
                         trap_or_halt = true;
                         break;
                     }
                 }
-                if (has_store
-                    && (bus.block_page_gen[page_idx] != page_gen
-                        || bus.block_global_gen != global_gen
-                        || bus.syscon_action.is_some()
-                        || bus.tohost_value.is_some()))
-                    || (check_wp && self.hit_watchpoint.is_some())
-                {
-                    if let Some(action) = bus.syscon_action {
-                        self.handle_syscon_action(action);
+                if trap_or_halt || self.halted || self.wfi || executed >= budget {
+                    if trap_or_halt || self.halted || self.wfi {
+                        return commit_block_batch(
+                            self,
+                            bus,
+                            executed,
+                            inhibit_instret,
+                            tick_clint,
+                        );
                     }
-                    trap_or_halt = true;
-                    break;
+                    break 'same_page_chain;
                 }
-            }
-            if trap_or_halt || self.halted || self.wfi {
-                break;
+                if (self.pc & !0xFFF) != page_va || (self.pc & !self.csr.ialign_mask) != 0 {
+                    break 'same_page_chain;
+                }
+                if has_store {
+                    page_gen = bus.block_page_gen[page_idx];
+                    global_gen = bus.block_global_gen;
+                }
+                fetch_pa = page_pa | (self.pc & 0xFFF);
+                slot = ((fetch_pa >> 1) as usize) & BLOCK_CACHE_MASK;
             }
         }
 
-        if executed > 0 {
-            self.poll_tick = self.poll_tick.wrapping_add(executed as u8);
-            if !inhibit_instret {
-                self.instret = self.instret.wrapping_add(executed as u64);
-            }
-            if bus.dma_touched {
-                self.reservation = None;
-                bus.dma_touched = false;
-            }
-            if tick_clint {
-                bus.clint.tick(executed as u64);
-            }
-            if let Some(action) = bus.syscon_action {
-                self.handle_syscon_action(action);
-            }
-        }
-        executed
+        commit_block_batch(self, bus, executed, inhibit_instret, tick_clint)
     }
+}
 
+#[inline(always)]
+fn commit_block_batch(
+    hart: &mut Hart,
+    bus: &mut Bus,
+    executed: usize,
+    inhibit_instret: bool,
+    tick_clint: bool,
+) -> usize {
+    if executed > 0 {
+        hart.poll_tick = hart.poll_tick.wrapping_add(executed as u8);
+        if !inhibit_instret {
+            hart.instret = hart.instret.wrapping_add(executed as u64);
+        }
+        if bus.dma_touched {
+            hart.reservation = None;
+            bus.dma_touched = false;
+        }
+        if tick_clint {
+            bus.clint.tick(executed as u64);
+        }
+        if let Some(action) = bus.syscon_action {
+            hart.handle_syscon_action(action);
+        }
+    }
+    executed
+}
+
+impl Hart {
     #[inline(always)]
     pub fn step_with(&mut self, bus: &mut Bus, tick_clint: bool) {
         if self.halted {

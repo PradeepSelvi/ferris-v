@@ -1256,6 +1256,10 @@ pub fn main() -> ExitCode {
                     c.id, c.dir_name, c.cause, c.pc, c.tval, c.iter
                 );
             }
+            if let Err(e) = save_runtime_outputs(&machine, &cfg) {
+                eprintln!("{e}");
+                return ExitCode::from(1);
+            }
             break;
         }
 

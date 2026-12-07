@@ -81,6 +81,8 @@ pub struct Mmu {
     fast_store: FastTlbEntry,
     pub last_ad_write_pa: u32,
     #[cfg(feature = "jit")]
+    jit_fetch_tlb: Vec<JitTlbSlot>,
+    #[cfg(feature = "jit")]
     jit_load_tlb: Vec<JitTlbSlot>,
     #[cfg(feature = "jit")]
     jit_store_tlb: Vec<JitTlbSlot>,
@@ -113,6 +115,8 @@ impl Mmu {
             fast_store: FastTlbEntry::empty(),
             last_ad_write_pa: 0,
             #[cfg(feature = "jit")]
+            jit_fetch_tlb: vec![JitTlbSlot::default(); JIT_TLB_SIZE],
+            #[cfg(feature = "jit")]
             jit_load_tlb: vec![JitTlbSlot::default(); JIT_TLB_SIZE],
             #[cfg(feature = "jit")]
             jit_store_tlb: vec![JitTlbSlot::default(); JIT_TLB_SIZE],
@@ -127,6 +131,7 @@ impl Mmu {
         self.jit_epoch = self.jit_epoch.wrapping_add(1);
         if self.jit_epoch == 0 {
             self.jit_epoch = 1;
+            self.jit_fetch_tlb.fill(JitTlbSlot::default());
             self.jit_load_tlb.fill(JitTlbSlot::default());
             self.jit_store_tlb.fill(JitTlbSlot::default());
         }
@@ -142,8 +147,9 @@ impl Mmu {
         satp: u32,
     ) -> (bool, u64, *const u8) {
         let ptr = match access {
+            AccessType::Fetch => self.jit_fetch_tlb.as_ptr() as *const u8,
             AccessType::Store => self.jit_store_tlb.as_ptr() as *const u8,
-            _ => self.jit_load_tlb.as_ptr() as *const u8,
+            AccessType::Load => self.jit_load_tlb.as_ptr() as *const u8,
         };
         if (satp >> 31) == 0 {
             return (false, 0, ptr);
@@ -201,9 +207,9 @@ impl Mmu {
             _pad: 0,
         };
         match access {
+            AccessType::Fetch => self.jit_fetch_tlb[slot] = entry,
             AccessType::Load => self.jit_load_tlb[slot] = entry,
             AccessType::Store => self.jit_store_tlb[slot] = entry,
-            AccessType::Fetch => {}
         }
     }
 

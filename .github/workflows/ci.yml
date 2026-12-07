@@ -19,6 +19,9 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --features jit --all-targets -- -D warnings
       - run: cargo test
+      - run: cargo test --features jit
       - run: cargo test --doc
       - run: cargo build --release
+      - run: cargo build --release --features jit

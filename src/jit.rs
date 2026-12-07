@@ -17,6 +17,7 @@ mod imp {
     const RCX: u8 = 1;
     const RDX: u8 = 2;
     const RSI: u8 = 6;
+    const RDI: u8 = 7;
     const R8: u8 = 8;
     const R9: u8 = 9;
 
@@ -38,55 +39,71 @@ mod imp {
         pub dirty_bitmap: *mut u64,        // +24
         pub load_tlb: *const u8,           // +32
         pub store_tlb: *const u8,          // +40
-        pub entries: *const CompiledEntry, // +48
-        pub page_gen_ptr: *const u32,      // +56
-        pub load_tag_prefix: u64,          // +64
-        pub store_tag_prefix: u64,         // +72
-        pub ram_limit_u32: u32,            // +80
-        pub pc: u32,                       // +84
-        pub executed: u32,                 // +88
-        pub budget: u32,                   // +92
-        pub page_va: u32,                  // +96
-        pub page_pa: u32,                  // +100
-        pub expected_page_gen: u32,        // +104
-        pub expected_epoch: u32,           // +108
-        pub mmu_load_active: u8,           // +112
-        pub mmu_store_active: u8,          // +113
-        pub strict_align: u8,              // +114
-        pub dirty_tracking: u8,            // +115
-        pub slow_store: u8,                // +116
-        pub pmp_bare_active: u8,           // +117
-        pub isa_flags: u8,                 // +118
-        pub enable_b: u8,                  // +119
-        pub enable_zicond: u8,             // +120
-        pub _pad: [u8; 7],                 // +121..128
+        pub fetch_tlb: *const u8,          // +48
+        pub entries: *const CompiledEntry, // +56
+        pub page_gen_ptr: *const u32,      // +64
+        pub page_gen_base: *const u32,     // +72
+        pub cov_bitmap: *mut u8,           // +80
+        pub cov_prev_loc: *mut u32,        // +88
+        pub cov_unique_edges: *mut u64,    // +96
+        pub cov_total_edges: *mut u64,     // +104
+        pub load_tag_prefix: u64,          // +112
+        pub store_tag_prefix: u64,         // +120
+        pub fetch_tag_prefix: u64,         // +128
+        pub ram_limit_u32: u32,            // +136
+        pub pc: u32,                       // +140
+        pub executed: u32,                 // +144
+        pub budget: u32,                   // +148
+        pub page_va: u32,                  // +152
+        pub page_pa: u32,                  // +156
+        pub expected_page_gen: u32,        // +160
+        pub expected_epoch: u32,           // +164
+        pub mmu_load_active: u8,           // +168
+        pub mmu_store_active: u8,          // +169
+        pub mmu_fetch_active: u8,          // +170
+        pub strict_align: u8,              // +171
+        pub dirty_tracking: u8,            // +172
+        pub slow_store: u8,                // +173
+        pub pmp_bare_active: u8,           // +174
+        pub isa_flags: u8,                 // +175
+        pub enable_b: u8,                  // +176
+        pub enable_zicond: u8,             // +177
+        pub _pad: [u8; 6],                 // +178..184
     }
 
-    const CTX_CODE_BITMAP: u8 = 16;
-    const CTX_DIRTY_BITMAP: u8 = 24;
-    const CTX_LOAD_TLB: u8 = 32;
-    const CTX_STORE_TLB: u8 = 40;
-    const CTX_ENTRIES: u8 = 48;
-    const CTX_PAGE_GEN_PTR: u8 = 56;
-    const CTX_LOAD_PREFIX: u8 = 64;
-    const CTX_STORE_PREFIX: u8 = 72;
-    const CTX_RAM_LIMIT: u8 = 80;
-    const CTX_PC: u8 = 84;
-    const CTX_EXECUTED: u8 = 88;
-    const CTX_BUDGET: u8 = 92;
-    const CTX_PAGE_VA: u8 = 96;
-    const CTX_PAGE_PA: u8 = 100;
-    const CTX_EXPECTED_PAGE_GEN: u8 = 104;
-    const CTX_EXPECTED_EPOCH: u8 = 108;
-    const CTX_MMU_LOAD: u8 = 112;
-    const CTX_MMU_STORE: u8 = 113;
-    const CTX_STRICT_ALIGN: u8 = 114;
-    const CTX_DIRTY_TRACKING: u8 = 115;
-    const CTX_SLOW_STORE: u8 = 116;
-    const CTX_PMP_BARE: u8 = 117;
-    const CTX_ISA_FLAGS: u8 = 118;
-    const CTX_ENABLE_B: u8 = 119;
-    const CTX_ENABLE_ZICOND: u8 = 120;
+    const CTX_CODE_BITMAP: u16 = 16;
+    const CTX_DIRTY_BITMAP: u16 = 24;
+    const CTX_LOAD_TLB: u16 = 32;
+    const CTX_STORE_TLB: u16 = 40;
+    const CTX_FETCH_TLB: u16 = 48;
+    const CTX_ENTRIES: u16 = 56;
+    const CTX_PAGE_GEN_PTR: u16 = 64;
+    const CTX_PAGE_GEN_BASE: u16 = 72;
+    const CTX_COV_BITMAP: u16 = 80;
+    const CTX_COV_PREV: u16 = 88;
+    const CTX_COV_UNIQUE: u16 = 96;
+    const CTX_COV_TOTAL: u16 = 104;
+    const CTX_LOAD_PREFIX: u16 = 112;
+    const CTX_STORE_PREFIX: u16 = 120;
+    const CTX_FETCH_PREFIX: u16 = 128;
+    const CTX_RAM_LIMIT: u16 = 136;
+    const CTX_PC: u16 = 140;
+    const CTX_EXECUTED: u16 = 144;
+    const CTX_BUDGET: u16 = 148;
+    const CTX_PAGE_VA: u16 = 152;
+    const CTX_PAGE_PA: u16 = 156;
+    const CTX_EXPECTED_PAGE_GEN: u16 = 160;
+    const CTX_EXPECTED_EPOCH: u16 = 164;
+    const CTX_MMU_LOAD: u16 = 168;
+    const CTX_MMU_STORE: u16 = 169;
+    const CTX_MMU_FETCH: u16 = 170;
+    const CTX_STRICT_ALIGN: u16 = 171;
+    const CTX_DIRTY_TRACKING: u16 = 172;
+    const CTX_SLOW_STORE: u16 = 173;
+    const CTX_PMP_BARE: u16 = 174;
+    const CTX_ISA_FLAGS: u16 = 175;
+    const CTX_ENABLE_B: u16 = 176;
+    const CTX_ENABLE_ZICOND: u16 = 177;
 
     pub type JitFn = unsafe extern "sysv64" fn(*mut JitCtx) -> u32;
 
@@ -454,17 +471,30 @@ mod imp {
             self.bail_sites.push((p, idx, rel_pc));
         }
 
-        // mov rbp, rdi; push rbx/rbp/r12; load rbx=regs, r12=ram_base
+        // mov rbp, rdi; push rbx/rbp/r12/r13/r14/r15; load rbx=regs, r12=ram_base,
+        // and pin guest x1(ra)->r13d, x2(sp)->r14d, x10(a0)->r15d across chained blocks.
         fn emit_prologue(&mut self) {
             self.push(0x53); // push rbx
             self.push(0x55); // push rbp
             self.code.extend_from_slice(&[0x41, 0x54]); // push r12
+            self.code.extend_from_slice(&[0x41, 0x55]); // push r13
+            self.code.extend_from_slice(&[0x41, 0x56]); // push r14
+            self.code.extend_from_slice(&[0x41, 0x57]); // push r15
             self.code.extend_from_slice(&[0x48, 0x89, 0xFD]); // mov rbp, rdi
             self.code.extend_from_slice(&[0x48, 0x8B, 0x5D, 0x00]); // mov rbx, [rbp+0]
             self.code.extend_from_slice(&[0x4C, 0x8B, 0x65, 0x08]); // mov r12, [rbp+8]
+            self.code.extend_from_slice(&[0x44, 0x8B, 0x6B, 0x04]); // mov r13d, [rbx+4]  (x1/ra)
+            self.code.extend_from_slice(&[0x44, 0x8B, 0x73, 0x08]); // mov r14d, [rbx+8]  (x2/sp)
+            self.code.extend_from_slice(&[0x44, 0x8B, 0x7B, 0x28]); // mov r15d, [rbx+40] (x10/a0)
         }
 
         fn emit_epilogue(&mut self) {
+            self.code.extend_from_slice(&[0x44, 0x89, 0x6B, 0x04]); // mov [rbx+4], r13d
+            self.code.extend_from_slice(&[0x44, 0x89, 0x73, 0x08]); // mov [rbx+8], r14d
+            self.code.extend_from_slice(&[0x44, 0x89, 0x7B, 0x28]); // mov [rbx+40], r15d
+            self.code.extend_from_slice(&[0x41, 0x5F]); // pop r15
+            self.code.extend_from_slice(&[0x41, 0x5E]); // pop r14
+            self.code.extend_from_slice(&[0x41, 0x5D]); // pop r13
             self.code.extend_from_slice(&[0x41, 0x5C]); // pop r12
             self.push(0x5D); // pop rbp
             self.push(0x5B); // pop rbx
@@ -473,68 +503,184 @@ mod imp {
 
         // Load guest reg `gr` into 32-bit host reg `dst` (0..=7).
         fn load_reg(&mut self, dst: u8, gr: u8) {
-            if gr == 0 {
-                self.push(0x31);
-                self.push(0xC0 | (dst << 3) | dst);
-            } else {
-                self.push(0x8B);
-                self.push(0x43 | (dst << 3));
-                self.push(gr * 4);
+            match gr {
+                0 => {
+                    self.push(0x31);
+                    self.push(0xC0 | (dst << 3) | dst);
+                }
+                1 => self.code.extend_from_slice(&[0x44, 0x89, 0xE8 | dst]),
+                2 => self.code.extend_from_slice(&[0x44, 0x89, 0xF0 | dst]),
+                10 => self.code.extend_from_slice(&[0x44, 0x89, 0xF8 | dst]),
+                _ => {
+                    self.push(0x8B);
+                    self.push(0x43 | (dst << 3));
+                    self.push(gr * 4);
+                }
             }
         }
 
         // Store 32-bit host reg `src` (0..=7) into guest reg `gr` (no-op if x0).
         fn store_reg(&mut self, gr: u8, src: u8) {
-            if gr != 0 {
-                self.push(0x89);
-                self.push(0x43 | (src << 3));
-                self.push(gr * 4);
+            match gr {
+                0 => {}
+                1 => self
+                    .code
+                    .extend_from_slice(&[0x41, 0x89, 0xC5 | (src << 3)]),
+                2 => self
+                    .code
+                    .extend_from_slice(&[0x41, 0x89, 0xC6 | (src << 3)]),
+                10 => self
+                    .code
+                    .extend_from_slice(&[0x41, 0x89, 0xC7 | (src << 3)]),
+                _ => {
+                    self.push(0x89);
+                    self.push(0x43 | (src << 3));
+                    self.push(gr * 4);
+                }
             }
         }
 
         fn store_reg_imm32(&mut self, gr: u8, imm: u32) {
-            if gr != 0 {
-                self.push(0xC7);
-                self.push(0x43);
-                self.push(gr * 4);
-                self.push_u32(imm);
+            match gr {
+                0 => {}
+                1 => {
+                    self.code.extend_from_slice(&[0x41, 0xBD]);
+                    self.push_u32(imm);
+                }
+                2 => {
+                    self.code.extend_from_slice(&[0x41, 0xBE]);
+                    self.push_u32(imm);
+                }
+                10 => {
+                    self.code.extend_from_slice(&[0x41, 0xBF]);
+                    self.push_u32(imm);
+                }
+                _ => {
+                    self.push(0xC7);
+                    self.push(0x43);
+                    self.push(gr * 4);
+                    self.push_u32(imm);
+                }
             }
         }
 
-        fn mov_reg32_ctx(&mut self, dst: u8, off: u8) {
-            self.push(0x8B);
-            self.push(0x45 | (dst << 3));
-            self.push(off);
+        #[inline(always)]
+        fn emit_ctx_modrm(&mut self, reg_bits: u8, off: u16) {
+            let r = (reg_bits & 7) << 3;
+            if off <= 127 {
+                self.push(0x45 | r);
+                self.push(off as u8);
+            } else {
+                self.push(0x85 | r);
+                self.push_u32(off as u32);
+            }
         }
 
-        fn mov_reg64_ctx(&mut self, dst: u8, off: u8) {
+        fn mov_reg32_ctx(&mut self, dst: u8, off: u16) {
+            self.push(0x8B);
+            self.emit_ctx_modrm(dst, off);
+        }
+
+        fn mov_reg64_ctx(&mut self, dst: u8, off: u16) {
             let rex = 0x48 | if dst >= 8 { 4 } else { 0 };
             self.push(rex);
             self.push(0x8B);
-            self.push(0x45 | ((dst & 7) << 3));
-            self.push(off);
+            self.emit_ctx_modrm(dst, off);
         }
 
-        fn mov_ctx_reg32(&mut self, off: u8, src: u8) {
+        fn mov_ctx_reg32(&mut self, off: u16, src: u8) {
             self.push(0x89);
-            self.push(0x45 | (src << 3));
-            self.push(off);
+            self.emit_ctx_modrm(src, off);
         }
 
-        fn add_ctx_u32(&mut self, off: u8, v: u32) {
+        fn mov_ctx_reg64(&mut self, off: u16, src: u8) {
+            let rex = 0x48 | if src >= 8 { 4 } else { 0 };
+            self.push(rex);
+            self.push(0x89);
+            self.emit_ctx_modrm(src, off);
+        }
+
+        fn add_ctx_u32(&mut self, off: u16, v: u32) {
             if v == 0 {
                 return;
             }
             if v <= 127 {
-                self.code.extend_from_slice(&[0x83, 0x45, off, v as u8]);
+                self.push(0x83);
+                self.emit_ctx_modrm(0, off);
+                self.push(v as u8);
             } else {
-                self.code.extend_from_slice(&[0x81, 0x45, off]);
+                self.push(0x81);
+                self.emit_ctx_modrm(0, off);
                 self.push_u32(v);
             }
         }
 
-        fn cmp_ctx_u8_zero(&mut self, off: u8) {
-            self.code.extend_from_slice(&[0x80, 0x7D, off, 0x00]);
+        fn cmp_ctx_u8_zero(&mut self, off: u16) {
+            self.push(0x80);
+            self.emit_ctx_modrm(7, off);
+            self.push(0x00);
+        }
+
+        fn cmp_reg32_ctx(&mut self, reg: u8, off: u16) {
+            self.push(0x3B);
+            self.emit_ctx_modrm(reg, off);
+        }
+
+        fn or_reg32_ctx(&mut self, reg: u8, off: u16) {
+            self.push(0x0B);
+            self.emit_ctx_modrm(reg, off);
+        }
+
+        fn add_reg32_ctx(&mut self, reg: u8, off: u16) {
+            self.push(0x03);
+            self.emit_ctx_modrm(reg, off);
+        }
+
+        // Emits inline `CoverageMap::record_edge` if `CTX_COV_BITMAP != null`.
+        // Expects `to_pc` in `EDI`; reads `from_pc` from `[rbp+CTX_PC] + from_rel_pc`.
+        // Clobbers RAX, RCX, RDX, R8, R9; preserves EDI.
+        fn emit_cov_edge(&mut self, from_rel_pc: u32) {
+            self.mov_reg64_ctx(R8, CTX_COV_BITMAP);
+            self.code.extend_from_slice(&[0x4D, 0x85, 0xC0]); // test r8, r8
+            let skip_cov = self.jcc_rel32(CC_E);
+
+            self.mov_reg32_ctx(RCX, CTX_PC);
+            if from_rel_pc != 0 {
+                self.code.extend_from_slice(&[0x81, 0xC1]);
+                self.push_u32(from_rel_pc);
+            }
+            self.code.extend_from_slice(&[0x89, 0xF8]); // mov eax, edi
+            self.code.extend_from_slice(&[0xD1, 0xE8]); // shr eax, 1
+            self.code.extend_from_slice(&[0xC1, 0xE9, 0x02]); // shr ecx, 2
+            self.code.extend_from_slice(&[0x31, 0xC8]); // xor eax, ecx (cur in eax)
+
+            self.mov_reg64_ctx(R9, CTX_COV_PREV);
+            self.code.extend_from_slice(&[0x41, 0x8B, 0x09]); // mov ecx, [r9] (old prev_loc)
+            self.code.extend_from_slice(&[0x89, 0xC2, 0xD1, 0xEA]); // mov edx, eax; shr edx, 1
+            self.code.extend_from_slice(&[0x81, 0xE2]);
+            self.push_u32(0xFFFF); // and edx, 0xFFFF
+            self.code.extend_from_slice(&[0x41, 0x89, 0x11]); // mov [r9], edx
+
+            self.code.extend_from_slice(&[0x31, 0xC8, 0x25]); // xor eax, ecx; and eax, 0xFFFF
+            self.push_u32(0xFFFF);
+            self.code.extend_from_slice(&[0x41, 0x0F, 0xB6, 0x14, 0x00]); // movzx edx, byte [r8+rax]
+            self.code.extend_from_slice(&[0x80, 0xFA, 0xFF]); // cmp dl, 0xFF
+            let skip_inc = self.jcc_rel32(CC_E);
+            self.code.extend_from_slice(&[0x84, 0xD2]); // test dl, dl
+            let not_new = self.jcc_rel32(CC_NE);
+            self.mov_reg64_ctx(R9, CTX_COV_UNIQUE);
+            self.code.extend_from_slice(&[0x49, 0xFF, 0x01]); // inc qword [r9]
+            let not_new_pos = self.pos();
+            self.patch_rel32(not_new, not_new_pos);
+            self.code.extend_from_slice(&[0x41, 0xFE, 0x04, 0x00]); // inc byte [r8+rax]
+            let skip_inc_pos = self.pos();
+            self.patch_rel32(skip_inc, skip_inc_pos);
+
+            self.mov_reg64_ctx(R9, CTX_COV_TOTAL);
+            self.code.extend_from_slice(&[0x49, 0xFF, 0x01]); // inc qword [r9]
+
+            let done = self.pos();
+            self.patch_rel32(skip_cov, done);
         }
 
         // Translates guest `va` in ECX to RAM byte offset in EDX; preserves RSI? No, clobbers RAX, RDX, RSI, R8, R9.
@@ -763,7 +909,7 @@ mod imp {
                 }
                 DecodedOp::Op { kind, rd, rs1, rs2 } => {
                     match kind {
-                        0..=13 | 18..=29 | 34..=36 => {
+                        0..=36 => {
                             if (18..=34).contains(&kind) {
                                 cb.cmp_ctx_u8_zero(CTX_ENABLE_B);
                                 cb.bail_jcc(CC_E, idx_u32, rel_pc);
@@ -795,7 +941,6 @@ mod imp {
                                     9 => cb.code.extend_from_slice(&[0x21, 0xC8]), // and eax, ecx
                                     10 => cb.code.extend_from_slice(&[0x0F, 0xAF, 0xC1]), // imul eax, ecx
                                     11 => {
-                                        // movsxd rax, eax; movsxd rcx, ecx; imul rax, rcx; shr rax, 32
                                         cb.code.extend_from_slice(&[
                                             0x48, 0x63, 0xC0, 0x48, 0x63, 0xC9,
                                         ]);
@@ -804,7 +949,6 @@ mod imp {
                                         ]);
                                     }
                                     12 => {
-                                        // movsxd rax, eax; (ecx zero-ext); imul rax, rcx; shr rax, 32
                                         cb.code.extend_from_slice(&[0x48, 0x63, 0xC0]);
                                         cb.code.extend_from_slice(&[
                                             0x48, 0x0F, 0xAF, 0xC1, 0x48, 0xC1, 0xE8, 0x20,
@@ -814,6 +958,67 @@ mod imp {
                                         cb.code.extend_from_slice(&[
                                             0x48, 0x0F, 0xAF, 0xC1, 0x48, 0xC1, 0xE8, 0x20,
                                         ]);
+                                    }
+                                    14 => {
+                                        // div: b==0 => -1; MIN/-1 => MIN; else cdq; idiv ecx
+                                        cb.code.extend_from_slice(&[0x85, 0xC9]); // test ecx, ecx
+                                        let not_zero = cb.jcc_rel32(CC_NE);
+                                        cb.code.extend_from_slice(&[0xB8, 0xFF, 0xFF, 0xFF, 0xFF]);
+                                        let done_zero = cb.jmp_rel32();
+                                        let nz_pos = cb.pos();
+                                        cb.patch_rel32(not_zero, nz_pos);
+                                        cb.push(0x3D);
+                                        cb.push_u32(0x8000_0000);
+                                        let do_div_a = cb.jcc_rel32(CC_NE);
+                                        cb.code.extend_from_slice(&[0x83, 0xF9, 0xFF]); // cmp ecx, -1
+                                        let done_ovf = cb.jcc_rel32(CC_E);
+                                        let div_pos = cb.pos();
+                                        cb.patch_rel32(do_div_a, div_pos);
+                                        cb.code.extend_from_slice(&[0x99, 0xF7, 0xF9]); // cdq; idiv ecx
+                                        let done_pos = cb.pos();
+                                        cb.patch_rel32(done_zero, done_pos);
+                                        cb.patch_rel32(done_ovf, done_pos);
+                                    }
+                                    15 => {
+                                        // divu: b==0 => -1; else xor edx,edx; div ecx
+                                        cb.code.extend_from_slice(&[0x85, 0xC9]);
+                                        let not_zero = cb.jcc_rel32(CC_NE);
+                                        cb.code.extend_from_slice(&[0xB8, 0xFF, 0xFF, 0xFF, 0xFF]);
+                                        let done_zero = cb.jmp_rel32();
+                                        let nz_pos = cb.pos();
+                                        cb.patch_rel32(not_zero, nz_pos);
+                                        cb.code.extend_from_slice(&[0x31, 0xD2, 0xF7, 0xF1]); // xor edx,edx; div ecx
+                                        let done_pos = cb.pos();
+                                        cb.patch_rel32(done_zero, done_pos);
+                                    }
+                                    16 => {
+                                        // rem: b==0 => a; MIN/-1 => 0; else cdq; idiv ecx; mov eax, edx
+                                        cb.code.extend_from_slice(&[0x85, 0xC9]);
+                                        let done_zero = cb.jcc_rel32(CC_E);
+                                        cb.push(0x3D);
+                                        cb.push_u32(0x8000_0000);
+                                        let do_rem_a = cb.jcc_rel32(CC_NE);
+                                        cb.code.extend_from_slice(&[0x83, 0xF9, 0xFF]);
+                                        let not_ovf = cb.jcc_rel32(CC_NE);
+                                        cb.code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+                                        let done_ovf = cb.jmp_rel32();
+                                        let rem_pos = cb.pos();
+                                        cb.patch_rel32(do_rem_a, rem_pos);
+                                        cb.patch_rel32(not_ovf, rem_pos);
+                                        cb.code.extend_from_slice(&[0x99, 0xF7, 0xF9, 0x89, 0xD0]); // cdq; idiv ecx; mov eax, edx
+                                        let done_pos = cb.pos();
+                                        cb.patch_rel32(done_zero, done_pos);
+                                        cb.patch_rel32(done_ovf, done_pos);
+                                    }
+                                    17 => {
+                                        // remu: b==0 => a; else xor edx,edx; div ecx; mov eax, edx
+                                        cb.code.extend_from_slice(&[0x85, 0xC9]);
+                                        let done_zero = cb.jcc_rel32(CC_E);
+                                        cb.code.extend_from_slice(&[
+                                            0x31, 0xD2, 0xF7, 0xF1, 0x89, 0xD0,
+                                        ]);
+                                        let done_pos = cb.pos();
+                                        cb.patch_rel32(done_zero, done_pos);
                                     }
                                     18..=20 => {
                                         cb.code.extend_from_slice(&[
@@ -826,60 +1031,55 @@ mod imp {
                                     }
                                     21 => {
                                         cb.code.extend_from_slice(&[0xF7, 0xD1, 0x21, 0xC8]);
-                                        // not ecx; and eax, ecx
                                     }
                                     22 => {
                                         cb.code.extend_from_slice(&[0xF7, 0xD1, 0x09, 0xC8]);
-                                        // not ecx; or eax, ecx
                                     }
                                     23 => {
                                         cb.code.extend_from_slice(&[0x31, 0xC8, 0xF7, 0xD0]);
-                                        // xor; not eax
                                     }
                                     24 => {
                                         cb.code.extend_from_slice(&[0x39, 0xC8, 0x0F, 0x4F, 0xC1]);
-                                        // cmp eax,ecx; cmovg eax,ecx
                                     }
                                     25 => {
                                         cb.code.extend_from_slice(&[0x39, 0xC8, 0x0F, 0x47, 0xC1]);
-                                        // cmova eax,ecx
                                     }
                                     26 => {
                                         cb.code.extend_from_slice(&[0x39, 0xC8, 0x0F, 0x4C, 0xC1]);
-                                        // cmovl eax,ecx
                                     }
                                     27 => {
                                         cb.code.extend_from_slice(&[0x39, 0xC8, 0x0F, 0x42, 0xC1]);
-                                        // cmovb eax,ecx
                                     }
                                     28 => cb.code.extend_from_slice(&[0xD3, 0xC0]), // rol eax, cl
                                     29 => cb.code.extend_from_slice(&[0xD3, 0xC8]), // ror eax, cl
+                                    30 => cb.code.extend_from_slice(&[0x0F, 0xB3, 0xC8]), // btr eax, ecx (bclr)
+                                    31 => {
+                                        cb.code.extend_from_slice(&[
+                                            0x0F, 0xA3, 0xC8, 0x0F, 0x92, 0xC0, 0x0F, 0xB6, 0xC0,
+                                        ]); // bt eax, ecx; setc al; movzx eax, al (bext)
+                                    }
+                                    32 => cb.code.extend_from_slice(&[0x0F, 0xBB, 0xC8]), // btc eax, ecx (binv)
+                                    33 => cb.code.extend_from_slice(&[0x0F, 0xAB, 0xC8]), // bts eax, ecx (bset)
                                     34 => {
                                         cb.push(0x25);
                                         cb.push_u32(0xFFFF);
                                     }
                                     35 => {
-                                        // czero.eqz: if ecx == 0 => 0 else eax
                                         cb.code.extend_from_slice(&[
                                             0x31, 0xD2, 0x85, 0xC9, 0x0F, 0x44, 0xC2,
-                                        ]); // xor edx,edx; test ecx,ecx; cmove eax,edx
+                                        ]);
                                     }
                                     36 => {
-                                        // czero.nez: if ecx != 0 => 0 else eax
                                         cb.code.extend_from_slice(&[
                                             0x31, 0xD2, 0x85, 0xC9, 0x0F, 0x45, 0xC2,
-                                        ]); // cmovne eax,edx
+                                        ]);
                                     }
                                     _ => unreachable!(),
                                 }
                                 cb.store_reg(rd, RAX);
                             }
                         }
-                        _ => {
-                            cb.bail_jmp(idx_u32, rel_pc);
-                            unconditional_bail = true;
-                            break;
-                        }
+                        _ => unreachable!(),
                     }
                 }
                 DecodedOp::UnaryB { kind, rd, rs1 } => {
@@ -887,6 +1087,35 @@ mod imp {
                     cb.bail_jcc(CC_E, idx_u32, rel_pc);
                     if rd != 0 {
                         match kind {
+                            0 => {
+                                // clz: if eax == 0 => 32 else (bsr eax, eax) ^ 31
+                                cb.load_reg(RAX, rs1);
+                                cb.code.extend_from_slice(&[0x85, 0xC0]);
+                                let nz = cb.jcc_rel32(CC_NE);
+                                cb.code.extend_from_slice(&[0xB8, 32, 0, 0, 0]);
+                                let done = cb.jmp_rel32();
+                                let nz_pos = cb.pos();
+                                cb.patch_rel32(nz, nz_pos);
+                                cb.code
+                                    .extend_from_slice(&[0x0F, 0xBD, 0xC0, 0x83, 0xF0, 31]);
+                                let done_pos = cb.pos();
+                                cb.patch_rel32(done, done_pos);
+                                cb.store_reg(rd, RAX);
+                            }
+                            1 => {
+                                // ctz: if eax == 0 => 32 else bsf eax, eax
+                                cb.load_reg(RAX, rs1);
+                                cb.code.extend_from_slice(&[0x85, 0xC0]);
+                                let nz = cb.jcc_rel32(CC_NE);
+                                cb.code.extend_from_slice(&[0xB8, 32, 0, 0, 0]);
+                                let done = cb.jmp_rel32();
+                                let nz_pos = cb.pos();
+                                cb.patch_rel32(nz, nz_pos);
+                                cb.code.extend_from_slice(&[0x0F, 0xBC, 0xC0]);
+                                let done_pos = cb.pos();
+                                cb.patch_rel32(done, done_pos);
+                                cb.store_reg(rd, RAX);
+                            }
                             3 => {
                                 cb.load_reg(RAX, rs1);
                                 cb.code.extend_from_slice(&[0x0F, 0xBE, 0xC0]); // movsx eax, al
@@ -897,12 +1126,41 @@ mod imp {
                                 cb.code.extend_from_slice(&[0x0F, 0xBF, 0xC0]); // movsx eax, ax
                                 cb.store_reg(rd, RAX);
                             }
+                            6 => {
+                                cb.load_reg(RAX, rs1);
+                                cb.code.extend_from_slice(&[0x0F, 0xC8]); // bswap eax (rev8)
+                                cb.store_reg(rd, RAX);
+                            }
                             _ => {
                                 cb.bail_jmp(idx_u32, rel_pc);
                                 unconditional_bail = true;
                                 break;
                             }
                         }
+                    }
+                }
+                DecodedOp::ImmB {
+                    kind,
+                    rd,
+                    rs1,
+                    shamt,
+                } => {
+                    cb.cmp_ctx_u8_zero(CTX_ENABLE_B);
+                    cb.bail_jcc(CC_E, idx_u32, rel_pc);
+                    if rd != 0 {
+                        let s = shamt & 31;
+                        cb.load_reg(RAX, rs1);
+                        match kind {
+                            0 => cb.code.extend_from_slice(&[0xC1, 0xC8, s]), // rori
+                            1 => cb.code.extend_from_slice(&[0x0F, 0xBA, 0xF0, s]), // bclri
+                            2 => cb.code.extend_from_slice(&[
+                                0x0F, 0xBA, 0xE0, s, 0x0F, 0x92, 0xC0, 0x0F, 0xB6, 0xC0,
+                            ]), // bexti
+                            3 => cb.code.extend_from_slice(&[0x0F, 0xBA, 0xF8, s]), // binvi
+                            4 => cb.code.extend_from_slice(&[0x0F, 0xBA, 0xE8, s]), // bseti
+                            _ => unreachable!(),
+                        }
+                        cb.store_reg(rd, RAX);
                     }
                 }
                 DecodedOp::Fence => {}
@@ -973,6 +1231,7 @@ mod imp {
                     }
                     cb.code.extend_from_slice(&[0xA8, align_err_mask]);
                     cb.bail_jcc(CC_NE, idx_u32, rel_pc);
+                    cb.code.extend_from_slice(&[0x89, 0xC7]); // mov edi, eax
 
                     if rd != 0 {
                         cb.mov_reg32_ctx(RDX, CTX_PC);
@@ -980,10 +1239,9 @@ mod imp {
                         cb.push_u32(rel_pc.wrapping_add(inst_len));
                         cb.store_reg(rd, RDX);
                     }
+                    cb.emit_cov_edge(rel_pc);
+                    cb.mov_ctx_reg32(CTX_PC, RDI);
                     cb.add_ctx_u32(CTX_EXECUTED, idx_u32 + 1);
-                    if rel_target != 0 {
-                        cb.mov_ctx_reg32(CTX_PC, RAX);
-                    }
                     ended_with_terminator = true;
                     break;
                 }
@@ -996,6 +1254,7 @@ mod imp {
                     cb.code.extend_from_slice(&[0x83, 0xE0, 0xFE]); // and eax, -2
                     cb.code.extend_from_slice(&[0xA8, align_err_mask]);
                     cb.bail_jcc(CC_NE, idx_u32, rel_pc);
+                    cb.code.extend_from_slice(&[0x89, 0xC7]); // mov edi, eax
 
                     if rd != 0 {
                         cb.mov_reg32_ctx(RDX, CTX_PC);
@@ -1003,7 +1262,8 @@ mod imp {
                         cb.push_u32(rel_pc.wrapping_add(inst_len));
                         cb.store_reg(rd, RDX);
                     }
-                    cb.mov_ctx_reg32(CTX_PC, RAX);
+                    cb.emit_cov_edge(rel_pc);
+                    cb.mov_ctx_reg32(CTX_PC, RDI);
                     cb.add_ctx_u32(CTX_EXECUTED, idx_u32 + 1);
                     ended_with_terminator = true;
                     break;
@@ -1029,7 +1289,11 @@ mod imp {
                     let taken_jmp = cb.jcc_rel32(cc);
 
                     // Not taken -> fallthrough
-                    cb.add_ctx_u32(CTX_PC, rel_pc.wrapping_add(inst_len));
+                    cb.mov_reg32_ctx(RDI, CTX_PC);
+                    cb.code.extend_from_slice(&[0x81, 0xC7]);
+                    cb.push_u32(rel_pc.wrapping_add(inst_len));
+                    cb.emit_cov_edge(rel_pc);
+                    cb.mov_ctx_reg32(CTX_PC, RDI);
                     cb.add_ctx_u32(CTX_EXECUTED, idx_u32 + 1);
                     let done_jmp = cb.jmp_rel32();
 
@@ -1037,13 +1301,17 @@ mod imp {
                     let taken_pos = cb.pos();
                     cb.patch_rel32(taken_jmp, taken_pos);
                     let rel_target = rel_pc.wrapping_add(offset);
+                    cb.mov_reg32_ctx(RAX, CTX_PC);
                     if rel_target != 0 {
-                        cb.mov_reg32_ctx(RAX, CTX_PC);
                         cb.push(0x05);
                         cb.push_u32(rel_target);
                         cb.code.extend_from_slice(&[0xA8, align_err_mask]);
                         cb.bail_jcc(CC_NE, idx_u32, rel_pc);
-                        cb.mov_ctx_reg32(CTX_PC, RAX);
+                    }
+                    cb.code.extend_from_slice(&[0x89, 0xC7]); // mov edi, eax
+                    cb.emit_cov_edge(rel_pc);
+                    if rel_target != 0 {
+                        cb.mov_ctx_reg32(CTX_PC, RDI);
                     }
                     cb.add_ctx_u32(CTX_EXECUTED, idx_u32 + 1);
 
@@ -1066,37 +1334,85 @@ mod imp {
             cb.add_ctx_u32(CTX_EXECUTED, len as u32);
         }
 
-        // Fast intra-page direct tail-chaining dispatcher: if next_pc is still inside page_va,
-        // budget remains, page wasn't invalidated, and target block is compiled, `jmp r9` (`body_ptr`)!
-        let mut exit_ok_sites = Vec::with_capacity(8);
+        // Fast intra-page AND cross-page direct tail-chaining dispatcher:
+        let mut exit_ok_sites = Vec::with_capacity(12);
         cb.mov_reg32_ctx(RAX, CTX_EXECUTED);
-        cb.push(0x3B);
-        cb.code.extend_from_slice(&[0x45, CTX_BUDGET]); // cmp eax, [rbp+CTX_BUDGET]
+        cb.cmp_reg32_ctx(RAX, CTX_BUDGET);
         exit_ok_sites.push(cb.jcc_rel32(CC_AE));
 
         cb.mov_reg32_ctx(RCX, CTX_PC);
         cb.code.extend_from_slice(&[0xF6, 0xC1, align_err_mask]); // test cl, align_err_mask
         exit_ok_sites.push(cb.jcc_rel32(CC_NE));
 
-        // mov eax, ecx; and eax, 0xFFFFF000; cmp eax, [rbp+CTX_PAGE_VA]; jne exit_ok
-        cb.code.extend_from_slice(&[0x89, 0xC8, 0x25]);
+        // Check same-page VA first
+        cb.code.extend_from_slice(&[0x89, 0xC8, 0x25]); // mov eax, ecx; and eax, 0xFFFFF000
         cb.push_u32(0xFFFF_F000);
-        cb.push(0x3B);
-        cb.code.extend_from_slice(&[0x45, CTX_PAGE_VA]);
-        exit_ok_sites.push(cb.jcc_rel32(CC_NE));
+        cb.cmp_reg32_ctx(RAX, CTX_PAGE_VA);
+        let same_page_check = cb.jcc_rel32(CC_E);
 
-        // Verify page_gen hasn't changed (catches SMC/DMA coherently)
+        // --- Cross-page translation resolution (Bare RAM or Sv32 Fetch TLB, PMP off) ---
+        cb.cmp_ctx_u8_zero(CTX_PMP_BARE);
+        exit_ok_sites.push(cb.jcc_rel32(CC_NE));
+        cb.cmp_ctx_u8_zero(CTX_MMU_FETCH);
+        let bare_cross = cb.jcc_rel32(CC_E);
+
+        // Sv32 cross-page fetch TLB lookup (`vpn = ecx >> 12`)
+        cb.code.extend_from_slice(&[0x89, 0xCA, 0xC1, 0xEA, 0x0C]); // mov edx, ecx; shr edx, 12
+        cb.code.extend_from_slice(&[0x89, 0xD6, 0x81, 0xE6]); // mov esi, edx; and esi, 0x3FF
+        cb.push_u32(0x3FF);
+        cb.code.extend_from_slice(&[0xC1, 0xE6, 0x04]); // shl esi, 4
+        cb.mov_reg64_ctx(R8, CTX_FETCH_TLB);
+        cb.mov_reg64_ctx(R9, CTX_FETCH_PREFIX);
+        cb.code.extend_from_slice(&[0x49, 0x09, 0xD1]); // or r9, rdx
+        cb.code.extend_from_slice(&[0x4D, 0x3B, 0x0C, 0x30]); // cmp r9, [r8 + rsi]
+        exit_ok_sites.push(cb.jcc_rel32(CC_NE));
+        cb.code.extend_from_slice(&[0x41, 0x8B, 0x54, 0x30, 0x08]); // mov edx, [r8 + rsi + 8] (ppn_off)
+        cb.mov_ctx_reg32(CTX_PAGE_VA, RAX);
+        cb.code.extend_from_slice(&[0x89, 0xD6, 0x81, 0xC6]); // mov esi, edx; add esi, RAM_BASE
+        cb.push_u32(RAM_BASE);
+        cb.mov_ctx_reg32(CTX_PAGE_PA, RSI);
+        let sv32_done_cross = cb.jmp_rel32();
+
+        // Bare cross-page bounds check (`new_page_va` in EAX)
+        let bare_cross_pos = cb.pos();
+        cb.patch_rel32(bare_cross, bare_cross_pos);
+        cb.code.extend_from_slice(&[0x89, 0xC2, 0x81, 0xEA]); // mov edx, eax; sub edx, RAM_BASE
+        cb.push_u32(RAM_BASE);
+        cb.mov_reg32_ctx(RSI, CTX_RAM_LIMIT);
+        cb.code.extend_from_slice(&[0x81, 0xEE]); // sub esi, 4096
+        cb.push_u32(4096);
+        exit_ok_sites.push(cb.jcc_rel32(CC_B));
+        cb.code.extend_from_slice(&[0x39, 0xF2]); // cmp edx, esi
+        exit_ok_sites.push(cb.jcc_rel32(CC_A));
+        cb.mov_ctx_reg32(CTX_PAGE_VA, RAX);
+        cb.mov_ctx_reg32(CTX_PAGE_PA, RAX);
+
+        let update_gen_pos = cb.pos();
+        cb.patch_rel32(sv32_done_cross, update_gen_pos);
+        // EDX holds `ppn_off`; compute page_gen_ptr = page_gen_base + (ppn_off >> 12) * 4
+        cb.code
+            .extend_from_slice(&[0xC1, 0xEA, 0x0C, 0xC1, 0xE2, 0x02]); // shr edx, 12; shl edx, 2
+        cb.mov_reg64_ctx(R8, CTX_PAGE_GEN_BASE);
+        cb.code.extend_from_slice(&[0x4D, 0x8D, 0x04, 0x10]); // lea r8, [r8 + rdx]
+        cb.mov_ctx_reg64(CTX_PAGE_GEN_PTR, R8);
+        cb.code.extend_from_slice(&[0x41, 0x8B, 0x00]); // mov eax, [r8]
+        cb.mov_ctx_reg32(CTX_EXPECTED_PAGE_GEN, RAX);
+        let after_cross_update = cb.jmp_rel32();
+
+        // Same-page verification (`page_gen` unchanged)
+        let same_page_pos = cb.pos();
+        cb.patch_rel32(same_page_check, same_page_pos);
         cb.mov_reg64_ctx(R8, CTX_PAGE_GEN_PTR);
         cb.code.extend_from_slice(&[0x41, 0x8B, 0x00]); // mov eax, [r8]
-        cb.push(0x3B);
-        cb.code.extend_from_slice(&[0x45, CTX_EXPECTED_PAGE_GEN]);
+        cb.cmp_reg32_ctx(RAX, CTX_EXPECTED_PAGE_GEN);
         exit_ok_sites.push(cb.jcc_rel32(CC_NE));
 
-        // Compute next_pa = page_pa | (pc & 0xFFF), slot_off = ((next_pa >> 1) & BLOCK_CACHE_MASK) << 5
+        let dispatch_pos = cb.pos();
+        cb.patch_rel32(after_cross_update, dispatch_pos);
+        // Compute next_pa = CTX_PAGE_PA | (pc & 0xFFF), slot_off = ((next_pa >> 1) & BLOCK_CACHE_MASK) << 5
         cb.code.extend_from_slice(&[0x89, 0xCA, 0x81, 0xE2]);
         cb.push_u32(0xFFF);
-        cb.push(0x0B);
-        cb.code.extend_from_slice(&[0x55, CTX_PAGE_PA]); // or edx, [rbp+CTX_PAGE_PA]
+        cb.or_reg32_ctx(RDX, CTX_PAGE_PA);
         cb.code.extend_from_slice(&[0x89, 0xD0, 0xD1, 0xE8, 0x25]); // mov eax, edx; shr eax, 1; and eax, MASK
         cb.push_u32(crate::block::BLOCK_CACHE_MASK as u32);
         cb.code.extend_from_slice(&[0xC1, 0xE0, 0x05]); // shl eax, 5 (* 32 bytes)
@@ -1110,17 +1426,16 @@ mod imp {
         cb.mov_reg32_ctx(RSI, CTX_EXPECTED_EPOCH);
         cb.code.extend_from_slice(&[0x41, 0x39, 0x74, 0x01, 0x08]); // cmp [r9+rax+8], esi
         exit_ok_sites.push(cb.jcc_rel32(CC_NE));
-        cb.code
-            .extend_from_slice(&[0x0F, 0xB6, 0x75, CTX_ISA_FLAGS]); // movzx esi, byte [rbp+CTX_ISA_FLAGS]
+        cb.code.extend_from_slice(&[0x0F, 0xB6]); // movzx esi, byte [rbp+CTX_ISA_FLAGS]
+        cb.emit_ctx_modrm(RSI, CTX_ISA_FLAGS);
         cb.code.extend_from_slice(&[0x41, 0x38, 0x74, 0x01, 12]); // cmp byte [r9+rax+12], sil
         exit_ok_sites.push(cb.jcc_rel32(CC_NE));
 
         // Guarantee target block fits strictly inside remaining `budget`:
-        // movzx edx, byte [r9+rax+13]; add edx, [rbp+CTX_EXECUTED]; cmp edx, [rbp+CTX_BUDGET]; ja exit_ok
         cb.code
             .extend_from_slice(&[0x41, 0x0F, 0xB6, 0x54, 0x01, 13]);
-        cb.code.extend_from_slice(&[0x03, 0x55, CTX_EXECUTED]);
-        cb.code.extend_from_slice(&[0x3B, 0x55, CTX_BUDGET]);
+        cb.add_reg32_ctx(RDX, CTX_EXECUTED);
+        cb.cmp_reg32_ctx(RDX, CTX_BUDGET);
         exit_ok_sites.push(cb.jcc_rel32(CC_A));
 
         cb.code.extend_from_slice(&[0x4D, 0x8B, 0x4C, 0x01, 16]); // mov r9, qword [r9+rax+16]

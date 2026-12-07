@@ -67,7 +67,7 @@ pub trait IsaExtension: Send {
 #[derive(Clone)]
 pub struct CoverageMap {
     pub bitmap: Vec<u8>,
-    prev_loc: u32,
+    pub prev_loc: u32,
     pub unique_edges: usize,
     pub total_edges: u64,
 }

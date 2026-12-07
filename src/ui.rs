@@ -5,7 +5,7 @@
 //! disassembly, memory patching, data watchpoints, CoW resets, coverage, serial UART console,
 //! and time-travel (`bs` / `bc` / scrubber seek).
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -77,6 +77,7 @@ pub enum UiCommand {
 struct StateQuery {
     uart_from: u64,
     client_ver: u64,
+    cid: u64,
     delta: bool,
     mem_addr: u32,
     mem_len: usize,
@@ -208,12 +209,6 @@ struct DeltaHashes {
     watchpoints: u64,
 }
 
-impl DeltaHashes {
-    fn reset(&mut self) {
-        *self = Self::default();
-    }
-}
-
 struct UiSession {
     running: bool,
     state_ver: u64,
@@ -233,7 +228,7 @@ struct UiSession {
     round_tick: u32,
     last_privs: Vec<u8>,
     fuzz_dir: Option<PathBuf>,
-    delta: DeltaHashes,
+    deltas: HashMap<u64, DeltaHashes>,
 }
 
 impl UiSession {
@@ -279,7 +274,7 @@ impl UiSession {
             round_tick: 0,
             last_privs,
             fuzz_dir,
-            delta: DeltaHashes::default(),
+            deltas: HashMap::new(),
         }
     }
 
@@ -831,7 +826,7 @@ fn process_batch(
                                     128,
                                 );
                                 session.tt.prune_old_events = false;
-                                session.delta.reset();
+                                session.deltas.clear();
                                 session.push_event(format!(
                                     "Loaded crash replay '{dir}' (seed.snap + repro.rec)"
                                 ));
@@ -844,7 +839,7 @@ fn process_batch(
                         let snap_p = crash_path.join("state.snap");
                         match snapshot::load_machine_snapshot(machine, &snap_p) {
                             Ok(()) => {
-                                session.delta.reset();
+                                session.deltas.clear();
                                 session.push_event(format!(
                                     "Loaded crash snapshot '{dir}' at pc={:#010x}",
                                     machine.harts[0].pc
@@ -1179,6 +1174,9 @@ fn parse_state_query(query: &str) -> StateQuery {
     let client_ver = query_param(query, "ver")
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
+    let cid = query_param(query, "cid")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
     let delta = query_param(query, "delta").as_deref() == Some("1");
     let mem_addr = query_param(query, "mem_addr")
         .as_deref()
@@ -1201,6 +1199,7 @@ fn parse_state_query(query: &str) -> StateQuery {
     StateQuery {
         uart_from,
         client_ver,
+        cid,
         delta,
         mem_addr,
         mem_len,
@@ -1217,6 +1216,10 @@ fn stream_sse(
     shutdown: &AtomicBool,
     mut base_q: StateQuery,
 ) -> io::Result<()> {
+    static NEXT_SSE_CID: AtomicU64 = AtomicU64::new(0x1_0000_0000);
+    if base_q.cid == 0 {
+        base_q.cid = NEXT_SSE_CID.fetch_add(1, Ordering::Relaxed);
+    }
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     stream.write_all(
         b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n",
@@ -1244,6 +1247,7 @@ fn stream_sse(
             let q = StateQuery {
                 uart_from: uart_seq,
                 client_ver: last_ver,
+                cid: base_q.cid,
                 delta: true,
                 mem_addr: base_q.mem_addr,
                 mem_len: base_q.mem_len,
@@ -1376,11 +1380,10 @@ fn build_state_json(machine: &Machine, session: &mut UiSession, q: &StateQuery) 
         q.disasm_virt,
         sel,
     );
-    let allow_delta = q.delta
-        && q.client_ver != 0
-        && session.delta.has_baseline
-        && cur_key == session.delta.last_key;
-    session.delta.last_key = cur_key;
+    let mut delta_state = session.deltas.remove(&q.cid).unwrap_or_default();
+    let allow_delta =
+        q.delta && q.client_ver != 0 && delta_state.has_baseline && cur_key == delta_state.last_key;
+    delta_state.last_key = cur_key;
 
     let total_instret: u64 = machine.harts.iter().map(|h| h.instret).sum();
     let wfi = machine.harts.iter().all(|h| h.wfi || h.halted) && !machine.should_stop();
@@ -1500,8 +1503,8 @@ fn build_state_json(machine: &Machine, session: &mut UiSession, q: &StateQuery) 
         }
     }
     out.push(']');
-    emit_delta_section(&mut out, &csrs_sec, &mut session.delta.csrs, allow_delta);
-    emit_delta_section(&mut out, &pmp_sec, &mut session.delta.pmp, allow_delta);
+    emit_delta_section(&mut out, &csrs_sec, &mut delta_state.csrs, allow_delta);
+    emit_delta_section(&mut out, &pmp_sec, &mut delta_state.pmp, allow_delta);
     out.push('}');
 
     out.push_str(&format!(
@@ -1532,12 +1535,7 @@ fn build_state_json(machine: &Machine, session: &mut UiSession, q: &StateQuery) 
         ));
     }
     wp_sec.push(']');
-    emit_delta_section(
-        &mut out,
-        &wp_sec,
-        &mut session.delta.watchpoints,
-        allow_delta,
-    );
+    emit_delta_section(&mut out, &wp_sec, &mut delta_state.watchpoints, allow_delta);
 
     // Coverage section
     let cov_enabled = machine.harts.iter().any(|h| h.coverage.is_some());
@@ -1572,7 +1570,7 @@ fn build_state_json(machine: &Machine, session: &mut UiSession, q: &StateQuery) 
         cov_sec.push_str(&b.to_string());
     }
     cov_sec.push_str("]}");
-    emit_delta_section(&mut out, &cov_sec, &mut session.delta.cov, allow_delta);
+    emit_delta_section(&mut out, &cov_sec, &mut delta_state.cov, allow_delta);
 
     // Peripherals section
     let mut dev_sec = String::with_capacity(512);
@@ -1580,7 +1578,7 @@ fn build_state_json(machine: &Machine, session: &mut UiSession, q: &StateQuery) 
     emit_delta_section(
         &mut out,
         &dev_sec,
-        &mut session.delta.peripherals,
+        &mut delta_state.peripherals,
         allow_delta,
     );
 
@@ -1601,27 +1599,22 @@ fn build_state_json(machine: &Machine, session: &mut UiSession, q: &StateQuery) 
         q,
     );
     dis_sec.push(']');
-    emit_delta_section(&mut out, &dis_sec, &mut session.delta.disasm, allow_delta);
+    emit_delta_section(&mut out, &dis_sec, &mut delta_state.disasm, allow_delta);
 
     // Memory section
     let mut mem_sec = String::with_capacity(768);
     append_mem_json(&mut mem_sec, hart, &machine.bus.ram, q);
-    emit_delta_section(&mut out, &mem_sec, &mut session.delta.mem, allow_delta);
+    emit_delta_section(&mut out, &mem_sec, &mut delta_state.mem, allow_delta);
 
     // Profiler + Flamegraph section
     let mut prof_sec = String::with_capacity(1024);
     append_prof_json(&mut prof_sec, hart, &machine.bus.symbols);
-    emit_delta_section(&mut out, &prof_sec, &mut session.delta.prof, allow_delta);
+    emit_delta_section(&mut out, &prof_sec, &mut delta_state.prof, allow_delta);
 
     // Fuzz crash bundles section
     let mut crash_sec = String::with_capacity(512);
     append_crashes_json(&mut crash_sec, session.fuzz_dir.as_deref());
-    emit_delta_section(
-        &mut out,
-        &crash_sec,
-        &mut session.delta.crashes,
-        allow_delta,
-    );
+    emit_delta_section(&mut out, &crash_sec, &mut delta_state.crashes, allow_delta);
 
     // Events section
     let mut ev_sec = String::from("\"events\":[");
@@ -1634,9 +1627,13 @@ fn build_state_json(machine: &Machine, session: &mut UiSession, q: &StateQuery) 
         ev_sec.push('"');
     }
     ev_sec.push(']');
-    emit_delta_section(&mut out, &ev_sec, &mut session.delta.events, allow_delta);
+    emit_delta_section(&mut out, &ev_sec, &mut delta_state.events, allow_delta);
 
-    session.delta.has_baseline = true;
+    delta_state.has_baseline = true;
+    if session.deltas.len() >= 16 {
+        session.deltas.clear();
+    }
+    session.deltas.insert(q.cid, delta_state);
 
     out.push_str(&format!(
         ",\"uart\":{{\"start\":{u_start},\"end\":{u_end},\"text\":\""

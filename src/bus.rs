@@ -386,10 +386,34 @@ impl Bus {
     }
 
     #[inline(always)]
-    fn is_code_page(&self, page: usize) -> bool {
+    pub fn is_code_page(&self, page: usize) -> bool {
         self.code_page_bitmap
             .get(page >> 6)
             .is_some_and(|word| (word & (1u64 << (page & 63))) != 0)
+    }
+
+    /// Selectively invalidates all cached decoded/JIT blocks belonging to physical page `page_idx`
+    /// if that page was ever executed as code (no-op for pure data/stack/fuzz-input pages).
+    #[inline]
+    pub fn invalidate_code_page(&mut self, page_idx: usize) {
+        if !self.is_code_page(page_idx) {
+            return;
+        }
+        if let Some(g) = self.block_page_gen.get_mut(page_idx) {
+            *g = g.wrapping_add(1);
+        }
+        let page_pa = RAM_BASE.wrapping_add((page_idx as u32) << 12);
+        let base_slot = (page_pa >> 1) as usize;
+        for half in 0..2048usize {
+            let slot = (base_slot + half) & ICACHE_MASK;
+            if (self.icache_tags[slot] & !0xFFF) == page_pa {
+                self.icache_tags[slot] = u32::MAX;
+            }
+        }
+        if page_idx > 0 {
+            let prev_edge = ((page_pa - 2) >> 1) as usize & ICACHE_MASK;
+            self.icache_tags[prev_edge] = u32::MAX;
+        }
     }
 
     /// Invalidates decoded instruction cache slot(s) overlapping `[addr, addr + size)`
