@@ -3,6 +3,7 @@
 use std::env;
 use std::fs;
 use std::io::{self, IsTerminal};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -13,7 +14,9 @@ use rv32ima_rs::csr::MENVCFGH_STCE;
 use rv32ima_rs::elf;
 use rv32ima_rs::ext::{CoverageMap, CustomDemoExt};
 use rv32ima_rs::fdt::{self, FdtConfig};
+use rv32ima_rs::fuzz::{FuzzConfig, FuzzerEngine};
 use rv32ima_rs::gdb;
+use rv32ima_rs::profile::CallProfiler;
 use rv32ima_rs::replay::ReplayTape;
 use rv32ima_rs::slirp::{self, NetMode};
 use rv32ima_rs::snapshot;
@@ -62,15 +65,22 @@ struct Config {
     ui_quiet: bool,
     ext_custom: bool,
     coverage_path: Option<String>,
+    syms_path: Option<String>,
+    profile_path: Option<String>,
+    profile_stride: u64,
     time_travel: bool,
     record_path: Option<String>,
     replay_path: Option<String>,
+    fuzz_mode: bool,
+    fuzz_corpus_dir: Option<PathBuf>,
+    fuzz_cfg: FuzzConfig,
 }
 
 fn print_usage(bin: &str) {
     eprintln!(
         "Usage: {bin} <image_or_elf> [dtb_file] [OPTIONS]\n\
          \x20      {bin} --load <snapshot> [OPTIONS]\n\
+         \x20      {bin} fuzz <image_or_elf|--load snap> [FUZZ OPTIONS]\n\
          \n\
          Options:\n\
          \x20 --machine <kind>      Board profile: mini (default) or virt (OpenSBI/QEMU map)\n\
@@ -96,6 +106,9 @@ fn print_usage(bin: &str) {
          \x20 --ext-zicond          Enable Zicond integer conditional operations\n\
          \x20 --ext-custom          Enable pluggable custom-0 demo ISA extension (mac4/crc32c/mix)\n\
          \x20 --coverage <path>     Record 64 KiB edge-coverage map and save to file on exit\n\
+         \x20 --syms <path>         Load nm/System.map symbol table for profiler and UI\n\
+         \x20 --profile <path>      Record call-stack Flamegraph folded stacks to file on exit\n\
+         \x20 --profile-stride <N>  Sample profiler every N instructions (default: 1)\n\
          \x20 --strict-align        Trap on unaligned RAM loads/stores\n\
          \x20 --strict-pmp          Enforce default-deny PMP even before software configures regions\n\
          \x20 --no-cache            Disable decoded instruction & block caches\n\
@@ -110,9 +123,89 @@ fn print_usage(bin: &str) {
          \x20 --record <path>       Record non-deterministic host events to replay log on exit\n\
          \x20 --replay <path>       Replay execution deterministically from a recorded event log\n\
          \x20 --no-raw              Disable raw terminal mode on interactive stdin\n\
+         \n\
+         Fuzzer Options (`ferris-v fuzz ...`):\n\
+         \x20 --fuzz-out <dir>      Output dir for baseline, corpus, and crash bundles (also usable with --ui)\n\
+         \x20 --fuzz-corpus <dir>   Optional initial seed corpus directory\n\
+         \x20 --fuzz-ram <hex>      Inject mutated bytes into guest RAM/VA address\n\
+         \x20 --fuzz-addr-reg <reg> Write --fuzz-ram pointer into GPR (e.g. a0 or x10)\n\
+         \x20 --fuzz-len-reg <reg>  Write payload length into GPR (e.g. a1 or x11)\n\
+         \x20 --fuzz-uart           Inject mutated bytes into UART0 RX FIFO\n\
+         \x20 --fuzz-max-input <N>  Max mutated payload bytes (default: 4096)\n\
+         \x20 --fuzz-init-pc <hex>  Warm up until PC before capturing CoW baseline\n\
+         \x20 --fuzz-stop-pc <hex>  Clean iteration stop PC\n\
+         \x20 --fuzz-crash-pc <hex> Treat hitting PC as crash\n\
+         \x20 --fuzz-max-steps <N>  Per-iteration step budget (default: 50000)\n\
+         \x20 --fuzz-iters <N>      Stop after N fuzz iterations\n\
+         \x20 --fuzz-seed <u64>     Deterministic PRNG seed\n\
+         \x20 --fuzz-timeout-crash  Save timeouts as findings\n\
+         \x20 --no-trap-crash       Do not treat synchronous CPU faults as crashes\n\
          \x20 -V, --version         Print version and exit\n\
          \x20 -h, --help            Show this help message"
     );
+}
+
+fn parse_u32_cli(val: &str, opt: &str) -> Result<u32, i32> {
+    let parsed = if let Some(hex) = val.strip_prefix("0x").or_else(|| val.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16)
+    } else {
+        val.parse::<u32>()
+    };
+    parsed.map_err(|_| {
+        eprintln!("Error: invalid {opt} value '{val}'");
+        1
+    })
+}
+
+fn parse_gpr_cli(val: &str, opt: &str) -> Result<u8, i32> {
+    let s = val.trim().to_ascii_lowercase();
+    let idx = match s.as_str() {
+        "zero" => 0,
+        "ra" => 1,
+        "sp" => 2,
+        "gp" => 3,
+        "tp" => 4,
+        "t0" => 5,
+        "t1" => 6,
+        "t2" => 7,
+        "s0" | "fp" => 8,
+        "s1" => 9,
+        "a0" => 10,
+        "a1" => 11,
+        "a2" => 12,
+        "a3" => 13,
+        "a4" => 14,
+        "a5" => 15,
+        "a6" => 16,
+        "a7" => 17,
+        "s2" => 18,
+        "s3" => 19,
+        "s4" => 20,
+        "s5" => 21,
+        "s6" => 22,
+        "s7" => 23,
+        "s8" => 24,
+        "s9" => 25,
+        "s10" => 26,
+        "s11" => 27,
+        "t3" => 28,
+        "t4" => 29,
+        "t5" => 30,
+        "t6" => 31,
+        _ => {
+            let num_s = s.strip_prefix('x').unwrap_or(&s);
+            let n: u8 = num_s.parse().map_err(|_| {
+                eprintln!("Error: invalid {opt} register '{val}'");
+                1
+            })?;
+            if n >= 32 {
+                eprintln!("Error: register {opt} '{val}' out of range 0..31");
+                return Err(1);
+            }
+            n
+        }
+    };
+    Ok(idx)
 }
 
 fn normalize_bind_addr(addr: &str) -> String {
@@ -182,11 +275,21 @@ fn parse_args() -> Result<Config, i32> {
     let mut ui_quiet = false;
     let mut ext_custom = false;
     let mut coverage_path: Option<String> = None;
+    let mut syms_path: Option<String> = None;
+    let mut profile_path: Option<String> = None;
+    let mut profile_stride: u64 = 1;
     let mut time_travel = false;
     let mut record_path: Option<String> = None;
     let mut replay_path: Option<String> = None;
+    let mut fuzz_mode = false;
+    let mut fuzz_corpus_dir: Option<PathBuf> = None;
+    let mut fuzz_cfg = FuzzConfig::default();
 
     let mut i = 1;
+    if args.get(1).map(String::as_str) == Some("fuzz") {
+        fuzz_mode = true;
+        i = 2;
+    }
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
@@ -460,6 +563,159 @@ fn parse_args() -> Result<Config, i32> {
                 })?;
                 replay_path = Some(path.clone());
             }
+            "--syms" => {
+                i += 1;
+                let path = args.get(i).ok_or_else(|| {
+                    eprintln!("Error: --syms requires a System.map or nm symbol file path");
+                    1
+                })?;
+                syms_path = Some(path.clone());
+            }
+            "--profile" => {
+                i += 1;
+                let path = args.get(i).ok_or_else(|| {
+                    eprintln!("Error: --profile requires an output file path (.folded)");
+                    1
+                })?;
+                profile_path = Some(path.clone());
+            }
+            "--profile-stride" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    eprintln!("Error: --profile-stride requires an integer >= 1");
+                    1
+                })?;
+                profile_stride = val
+                    .parse::<u64>()
+                    .map_err(|_| {
+                        eprintln!("Error: invalid --profile-stride value '{val}'");
+                        1
+                    })?
+                    .max(1);
+            }
+            "--fuzz-out" => {
+                i += 1;
+                let path = args.get(i).ok_or_else(|| {
+                    eprintln!("Error: --fuzz-out requires a directory path");
+                    1
+                })?;
+                fuzz_cfg.out_dir = Some(PathBuf::from(path));
+            }
+            "--fuzz-corpus" => {
+                i += 1;
+                let path = args.get(i).ok_or_else(|| {
+                    eprintln!("Error: --fuzz-corpus requires a directory path");
+                    1
+                })?;
+                fuzz_corpus_dir = Some(PathBuf::from(path));
+            }
+            "--fuzz-ram" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    eprintln!("Error: --fuzz-ram requires a hex or decimal address");
+                    1
+                })?;
+                fuzz_cfg.ram_addr = Some(parse_u32_cli(val, "--fuzz-ram")?);
+            }
+            "--fuzz-addr-reg" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    eprintln!("Error: --fuzz-addr-reg requires a GPR name or index");
+                    1
+                })?;
+                fuzz_cfg.addr_reg = Some(parse_gpr_cli(val, "--fuzz-addr-reg")?);
+            }
+            "--fuzz-len-reg" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    eprintln!("Error: --fuzz-len-reg requires a GPR name or index");
+                    1
+                })?;
+                fuzz_cfg.len_reg = Some(parse_gpr_cli(val, "--fuzz-len-reg")?);
+            }
+            "--fuzz-uart" => {
+                fuzz_cfg.inject_uart = true;
+            }
+            "--fuzz-max-input" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    eprintln!("Error: --fuzz-max-input requires a byte size");
+                    1
+                })?;
+                fuzz_cfg.max_input_len = val
+                    .parse::<usize>()
+                    .map_err(|_| {
+                        eprintln!("Error: invalid --fuzz-max-input value '{val}'");
+                        1
+                    })?
+                    .max(1);
+            }
+            "--fuzz-init-pc" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    eprintln!("Error: --fuzz-init-pc requires a hex/dec PC");
+                    1
+                })?;
+                fuzz_cfg.init_pc = Some(parse_u32_cli(val, "--fuzz-init-pc")?);
+            }
+            "--fuzz-stop-pc" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    eprintln!("Error: --fuzz-stop-pc requires a hex/dec PC");
+                    1
+                })?;
+                fuzz_cfg.stop_pc = Some(parse_u32_cli(val, "--fuzz-stop-pc")?);
+            }
+            "--fuzz-crash-pc" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    eprintln!("Error: --fuzz-crash-pc requires a hex/dec PC");
+                    1
+                })?;
+                fuzz_cfg.crash_pc = Some(parse_u32_cli(val, "--fuzz-crash-pc")?);
+            }
+            "--fuzz-max-steps" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    eprintln!("Error: --fuzz-max-steps requires a step count");
+                    1
+                })?;
+                fuzz_cfg.max_steps = val
+                    .parse::<u64>()
+                    .map_err(|_| {
+                        eprintln!("Error: invalid --fuzz-max-steps value '{val}'");
+                        1
+                    })?
+                    .max(1);
+            }
+            "--fuzz-iters" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    eprintln!("Error: --fuzz-iters requires an iteration count");
+                    1
+                })?;
+                fuzz_cfg.iterations = Some(val.parse::<u64>().map_err(|_| {
+                    eprintln!("Error: invalid --fuzz-iters value '{val}'");
+                    1
+                })?);
+            }
+            "--fuzz-seed" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    eprintln!("Error: --fuzz-seed requires a u64 seed");
+                    1
+                })?;
+                fuzz_cfg.seed = val.parse::<u64>().map_err(|_| {
+                    eprintln!("Error: invalid --fuzz-seed value '{val}'");
+                    1
+                })?;
+            }
+            "--fuzz-timeout-crash" => {
+                fuzz_cfg.timeout_as_crash = true;
+            }
+            "--no-trap-crash" => {
+                fuzz_cfg.trap_crash = false;
+            }
             arg if arg.starts_with('-') => {
                 eprintln!("Error: unknown option '{arg}'");
                 print_usage(bin);
@@ -521,9 +777,15 @@ fn parse_args() -> Result<Config, i32> {
         ui_quiet,
         ext_custom,
         coverage_path,
+        syms_path,
+        profile_path,
+        profile_stride,
         time_travel,
         record_path,
         replay_path,
+        fuzz_mode,
+        fuzz_corpus_dir,
+        fuzz_cfg,
     })
 }
 
@@ -588,6 +850,15 @@ fn load_machine(
         if cfg.coverage_path.is_some() {
             hart.coverage = Some(Box::new(CoverageMap::new()));
         }
+        if cfg.profile_path.is_some() {
+            hart.profiler = Some(Box::new(CallProfiler::new(cfg.profile_stride)));
+        }
+    }
+
+    if let Some(ref sym_file) = cfg.syms_path {
+        let sym_txt = fs::read_to_string(sym_file)
+            .map_err(|e| format!("failed to read symbol map '{sym_file}': {e}"))?;
+        machine.bus.symbols = elf::parse_symbol_map(&sym_txt);
     }
 
     if let Some(snap_path) = &cfg.load_path {
@@ -602,6 +873,9 @@ fn load_machine(
             }
             if cfg.coverage_path.is_some() {
                 hart.coverage = Some(Box::new(CoverageMap::new()));
+            }
+            if cfg.profile_path.is_some() {
+                hart.profiler = Some(Box::new(CallProfiler::new(cfg.profile_stride)));
             }
         }
         return Ok(machine);
@@ -936,13 +1210,51 @@ pub fn main() -> ExitCode {
         };
 
         if let Some(addr) = &cfg.ui_addr {
-            if let Err(e) = ui::serve_machine_ui(&mut machine, addr, cfg.ui_paused) {
+            let fuzz_dir = cfg.fuzz_cfg.out_dir.as_deref().filter(|p| p.exists());
+            if let Err(e) =
+                ui::serve_machine_ui_with_fuzz(&mut machine, addr, cfg.ui_paused, fuzz_dir)
+            {
                 eprintln!("Web UI server error: {e}");
                 return ExitCode::from(1);
             }
             if let Err(e) = finish_server_exit(&machine, &cfg, run_start) {
                 eprintln!("{e}");
                 return ExitCode::from(1);
+            }
+            break;
+        }
+
+        if cfg.fuzz_mode {
+            let seeds = cfg
+                .fuzz_corpus_dir
+                .as_deref()
+                .map(load_fuzz_seeds)
+                .unwrap_or_default();
+            let mut engine = match FuzzerEngine::new(&mut machine, cfg.fuzz_cfg.clone(), seeds) {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("Fuzzer initialization error: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            let stats = engine.run_campaign(&mut machine, None);
+            eprintln!(
+                "Fuzz done: {} iters in {:.3}s ({:.1} exec/s) | edges={} | corpus={} | crashes={} (unique={}) | timeouts={} | CoW pages={}",
+                stats.iterations,
+                stats.elapsed_secs,
+                stats.execs_per_sec,
+                stats.unique_edges,
+                stats.corpus_len,
+                stats.total_crashes,
+                stats.unique_crashes,
+                stats.timeouts,
+                stats.total_dirty_pages_restored,
+            );
+            for c in &stats.crashes {
+                eprintln!(
+                    "  crash #{}: {} (cause={}, pc={:#010x}, tval={:#010x}, iter={})",
+                    c.id, c.dir_name, c.cause, c.pc, c.tval, c.iter
+                );
             }
             break;
         }
@@ -1160,6 +1472,22 @@ fn save_runtime_outputs(machine: &Machine, cfg: &Config) -> Result<(), String> {
             cov_path
         );
     }
+    if let Some(prof_path) = &cfg.profile_path {
+        let mut combined = String::new();
+        for hart in &machine.harts {
+            if let Some(prof) = &hart.profiler {
+                combined.push_str(&prof.export_folded(&machine.bus.symbols));
+            }
+        }
+        fs::write(prof_path, combined)
+            .map_err(|e| format!("Failed to save profile '{prof_path}': {e}"))?;
+        let total_samples: u64 = machine
+            .harts
+            .iter()
+            .filter_map(|h| h.profiler.as_ref().map(|p| p.total_samples))
+            .sum();
+        eprintln!("Profile: {total_samples} samples -> {prof_path}");
+    }
     if let Some(rec_path) = &cfg.record_path {
         machine
             .bus
@@ -1173,4 +1501,23 @@ fn save_runtime_outputs(machine: &Machine, cfg: &Config) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+fn load_fuzz_seeds(dir: &Path) -> Vec<Vec<u8>> {
+    let mut seeds = Vec::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return seeds;
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
+    paths.sort();
+    for p in paths {
+        if let Ok(bytes) = fs::read(p) {
+            seeds.push(bytes);
+        }
+    }
+    seeds
 }

@@ -13,6 +13,7 @@ use crate::disasm;
 use crate::ext::{CoverageMap, HartStateView, IsaExtension};
 use crate::fpu;
 use crate::mmu::{AccessType, Mmu};
+use crate::profile::{CallProfiler, ProfFlow};
 use crate::rvc;
 use crate::trap::Trap;
 
@@ -201,6 +202,7 @@ pub struct Hart {
     pub hit_watchpoint: Option<(u8, u32)>,
     pub extension: Option<Box<dyn IsaExtension>>,
     pub coverage: Option<Box<CoverageMap>>,
+    pub profiler: Option<Box<CallProfiler>>,
     poll_tick: u8,
 }
 
@@ -241,6 +243,7 @@ impl Hart {
             hit_watchpoint: None,
             extension: None,
             coverage: None,
+            profiler: None,
             poll_tick: 255,
         }
     }
@@ -637,6 +640,7 @@ impl Hart {
             (self.enable_c as u8) | ((self.enable_f as u8) << 1) | ((self.enable_d as u8) << 2);
         let inhibit_instret = (self.csr.mcountinhibit & 0x4) != 0;
         let check_wp = !self.watchpoints.is_empty();
+        let check_prof = self.profiler.is_some();
         let mut executed = 0usize;
 
         while executed < budget {
@@ -701,6 +705,7 @@ impl Hart {
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             if !check_wp
                 && self.coverage.is_none()
+                && !check_prof
                 && (budget - executed) >= (bus.block_cache[slot].len as usize)
             {
                 let compiled = bus.jit_cache.get_or_compile(slot, &bus.block_cache[slot]);
@@ -819,12 +824,23 @@ impl Hart {
             let mut trap_or_halt = false;
             for i in 0..count {
                 let inst = bus.block_cache[slot].insts[i];
+                let cur_pc = self.pc;
                 match self.execute_op(bus, inst.op, inst.ir, inst.len as u32) {
                     Ok(next_pc) => {
+                        if check_prof {
+                            if let Some(prof) = &mut self.profiler {
+                                prof.record(cur_pc, prof_flow_for_op(inst.op, next_pc));
+                            }
+                        }
                         self.pc = next_pc;
                         executed += 1;
                     }
                     Err(trap) => {
+                        if check_prof {
+                            if let Some(prof) = &mut self.profiler {
+                                prof.record(cur_pc, ProfFlow::Step);
+                            }
+                        }
                         self.take_trap(trap, self.pc);
                         bus.clear_hart_reservation(self.hart_id);
                         executed += 1;
@@ -981,11 +997,18 @@ impl Hart {
             self.trace_inst(ir, inst_len);
         }
 
+        let cur_pc = self.pc;
         match self.execute_op(bus, op, ir, inst_len as u32) {
             Ok(next_pc) => {
+                if let Some(prof) = &mut self.profiler {
+                    prof.record(cur_pc, prof_flow_for_op(op, next_pc));
+                }
                 self.pc = next_pc;
             }
             Err(trap) => {
+                if let Some(prof) = &mut self.profiler {
+                    prof.record(cur_pc, ProfFlow::Step);
+                }
                 self.take_trap(trap, self.pc);
                 bus.clear_hart_reservation(self.hart_id);
             }
@@ -2726,5 +2749,15 @@ pub(crate) fn decode_op(ir: u32) -> DecodedOp {
         }
         0x0B | 0x2B | 0x5B | 0x7B => DecodedOp::Custom,
         _ => DecodedOp::Illegal,
+    }
+}
+
+#[inline(always)]
+fn prof_flow_for_op(op: DecodedOp, next_pc: u32) -> ProfFlow {
+    match op {
+        DecodedOp::Jal { rd, .. } if rd == 1 || rd == 5 => ProfFlow::Call { callee: next_pc },
+        DecodedOp::Jalr { rd, .. } if rd == 1 || rd == 5 => ProfFlow::Call { callee: next_pc },
+        DecodedOp::Jalr { rd: 0, rs1, .. } if rs1 == 1 || rs1 == 5 => ProfFlow::Ret,
+        _ => ProfFlow::Step,
     }
 }

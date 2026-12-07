@@ -8,7 +8,8 @@
 use std::collections::{HashSet, VecDeque};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -19,8 +20,11 @@ use crate::cow_snap::CowSnapshot;
 use crate::cpu::{Cpu, Hart, Machine, Watchpoint, PRIV_MACHINE, PRIV_SUPERVISOR};
 use crate::disasm;
 use crate::ext::{CoverageMap, COVERAGE_MAP_SIZE};
-use crate::replay::{ReplayMode, TimeTravelEngine};
+use crate::fuzz;
+use crate::profile::CallProfiler;
+use crate::replay::{ReplayMode, ReplayTape, TimeTravelEngine};
 use crate::rvc;
+use crate::snapshot;
 use crate::uart::UiUartTap;
 
 const INDEX_HTML: &str = include_str!("ui.html");
@@ -48,7 +52,13 @@ pub enum UiCommand {
     },
     ClearWatchpoints,
     ToggleCoverage,
+    ToggleProfiler,
+    ClearProfiler,
     ToggleBlockCache,
+    LoadCrash {
+        dir: String,
+        mode: String,
+    },
     SelectHart(usize),
     SetReg {
         reg: u32,
@@ -67,6 +77,7 @@ pub enum UiCommand {
 struct StateQuery {
     uart_from: u64,
     client_ver: u64,
+    delta: bool,
     mem_addr: u32,
     mem_len: usize,
     mem_virt: bool,
@@ -77,6 +88,9 @@ struct StateQuery {
 enum QueryPayload {
     State {
         query: StateQuery,
+        reply: Sender<String>,
+    },
+    ProfileFolded {
         reply: Sender<String>,
     },
     Snapshot {
@@ -97,6 +111,7 @@ struct MailboxInner {
 
 struct UiMailbox {
     has_work: AtomicBool,
+    live_ver: AtomicU64,
     inner: Mutex<MailboxInner>,
     wake: Condvar,
 }
@@ -105,6 +120,7 @@ impl UiMailbox {
     fn new() -> Self {
         Self {
             has_work: AtomicBool::new(false),
+            live_ver: AtomicU64::new(1),
             inner: Mutex::new(MailboxInner::default()),
             wake: Condvar::new(),
         }
@@ -129,6 +145,16 @@ impl UiMailbox {
         }
         rx.recv_timeout(Duration::from_secs(2))
             .unwrap_or_else(|_| "{\"error\":\"timeout\"}".to_string())
+    }
+
+    fn query_profile_folded(&self) -> String {
+        let (reply, rx) = mpsc::channel();
+        if let Ok(mut g) = self.inner.lock() {
+            g.queries.push_back(QueryPayload::ProfileFolded { reply });
+            self.has_work.store(true, Ordering::Release);
+            self.wake.notify_all();
+        }
+        rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default()
     }
 
     fn query_snapshot(&self) -> io::Result<Vec<u8>> {
@@ -166,6 +192,28 @@ impl UiMailbox {
     }
 }
 
+#[derive(Default)]
+struct DeltaHashes {
+    last_key: (u32, usize, bool, Option<u32>, bool, usize),
+    has_baseline: bool,
+    csrs: u64,
+    pmp: u64,
+    peripherals: u64,
+    disasm: u64,
+    mem: u64,
+    cov: u64,
+    prof: u64,
+    events: u64,
+    crashes: u64,
+    watchpoints: u64,
+}
+
+impl DeltaHashes {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 struct UiSession {
     running: bool,
     state_ver: u64,
@@ -184,10 +232,12 @@ struct UiSession {
     mips_window_instret: u64,
     round_tick: u32,
     last_privs: Vec<u8>,
+    fuzz_dir: Option<PathBuf>,
+    delta: DeltaHashes,
 }
 
 impl UiSession {
-    fn new(machine: &mut Machine, start_paused: bool) -> Self {
+    fn new(machine: &mut Machine, start_paused: bool, fuzz_dir: Option<PathBuf>) -> Self {
         let uart_tap = machine.bus.uart.attach_ui_tap();
         let interval = if start_paused {
             DENSE_TT_INTERVAL
@@ -228,6 +278,8 @@ impl UiSession {
             mips_window_instret: total_ins,
             round_tick: 0,
             last_privs,
+            fuzz_dir,
+            delta: DeltaHashes::default(),
         }
     }
 
@@ -290,10 +342,20 @@ impl UiSession {
 
 /// Starts the live HTTP Visual UI server on `addr`, running until `Quit` command or process exit.
 pub fn serve_machine_ui(machine: &mut Machine, addr: &str, start_paused: bool) -> io::Result<()> {
+    serve_machine_ui_with_fuzz(machine, addr, start_paused, None)
+}
+
+/// Starts the live HTTP Visual UI server with an optional `--fuzz-out` crash triage directory attached.
+pub fn serve_machine_ui_with_fuzz(
+    machine: &mut Machine,
+    addr: &str,
+    start_paused: bool,
+    fuzz_dir: Option<&Path>,
+) -> io::Result<()> {
     let listener = TcpListener::bind(addr)?;
     let bound = listener.local_addr()?;
     eprintln!("Web Inspector UI listening at http://{bound}");
-    serve_machine_ui_listener(listener, machine, start_paused)
+    serve_machine_ui_listener_with_fuzz(listener, machine, start_paused, fuzz_dir)
 }
 
 /// Convenience wrapper for single-hart `Cpu`.
@@ -319,7 +381,17 @@ pub fn serve_machine_ui_listener(
     machine: &mut Machine,
     start_paused: bool,
 ) -> io::Result<()> {
-    let mut session = UiSession::new(machine, start_paused);
+    serve_machine_ui_listener_with_fuzz(listener, machine, start_paused, None)
+}
+
+/// Drives the live HTTP UI server over a pre-bound `TcpListener` with an attached fuzz crash dir.
+pub fn serve_machine_ui_listener_with_fuzz(
+    listener: TcpListener,
+    machine: &mut Machine,
+    start_paused: bool,
+    fuzz_dir: Option<&Path>,
+) -> io::Result<()> {
+    let mut session = UiSession::new(machine, start_paused, fuzz_dir.map(Path::to_path_buf));
     let hub = Arc::new(UiMailbox::new());
     let tap = Arc::clone(&session.uart_tap);
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -456,9 +528,10 @@ pub fn serve_machine_ui_listener(
                 }
             }
 
+            hub.live_ver.store(session.state_ver, Ordering::Release);
             if hub.has_work.load(Ordering::Acquire) {
                 let (cmds, queries) = hub.drain_if_pending();
-                if process_batch(machine, &mut session, cmds, queries) {
+                if process_batch(machine, &mut session, &hub, cmds, queries) {
                     break;
                 }
             }
@@ -467,7 +540,7 @@ pub fn serve_machine_ui_listener(
             if machine.bus.uart.host_exit_requested() {
                 break;
             }
-            if process_batch(machine, &mut session, cmds, queries) {
+            if process_batch(machine, &mut session, &hub, cmds, queries) {
                 break;
             }
         }
@@ -481,6 +554,7 @@ pub fn serve_machine_ui_listener(
 fn process_batch(
     machine: &mut Machine,
     session: &mut UiSession,
+    hub: &UiMailbox,
     cmds: Vec<CmdEnvelope>,
     queries: Vec<QueryPayload>,
 ) -> bool {
@@ -696,6 +770,28 @@ fn process_batch(
                     if turning_on { "ENABLED" } else { "DISABLED" }
                 ));
             }
+            UiCommand::ToggleProfiler => {
+                let turning_on = machine.harts[0].profiler.is_none();
+                for h in &mut machine.harts {
+                    h.profiler = if turning_on {
+                        Some(Box::new(CallProfiler::new(1)))
+                    } else {
+                        None
+                    };
+                }
+                session.push_event(format!(
+                    "Flamegraph profiler {}",
+                    if turning_on { "ENABLED" } else { "DISABLED" }
+                ));
+            }
+            UiCommand::ClearProfiler => {
+                for h in &mut machine.harts {
+                    if let Some(p) = &mut h.profiler {
+                        p.clear();
+                    }
+                }
+                session.push_event("Cleared profiler samples".to_string());
+            }
             UiCommand::ToggleBlockCache => {
                 let next = !machine.harts[0].block_cache_enabled;
                 for h in &mut machine.harts {
@@ -705,6 +801,63 @@ fn process_batch(
                     "Basic-block cache {}",
                     if next { "ENABLED" } else { "DISABLED" }
                 ));
+            }
+            UiCommand::LoadCrash { dir, mode } => {
+                session.running = false;
+                session.tt.set_checkpoint_interval(DENSE_TT_INTERVAL);
+                session.snapshot_prev_regs(machine);
+                let safe_dir = !dir.is_empty()
+                    && !dir.contains("..")
+                    && !dir.contains('/')
+                    && !dir.contains('\\');
+                if !safe_dir {
+                    session.push_event("Rejected invalid crash bundle name".to_string());
+                } else if let Some(ref fuzz_root) = session.fuzz_dir {
+                    let crash_path = fuzz_root.join("crashes").join(&dir);
+                    if mode == "replay" {
+                        let seed_p = crash_path.join("seed.snap");
+                        let rec_p = crash_path.join("repro.rec");
+                        match snapshot::load_machine_snapshot(machine, &seed_p)
+                            .map_err(|e| e.to_string())
+                            .and_then(|_| ReplayTape::load_file(&rec_p).map_err(|e| e.to_string()))
+                        {
+                            Ok(tape) => {
+                                machine.bus.recorder = tape;
+                                session.own_tape = false;
+                                session.tt = TimeTravelEngine::new(
+                                    &machine.harts,
+                                    &mut machine.bus,
+                                    DENSE_TT_INTERVAL,
+                                    128,
+                                );
+                                session.tt.prune_old_events = false;
+                                session.delta.reset();
+                                session.push_event(format!(
+                                    "Loaded crash replay '{dir}' (seed.snap + repro.rec)"
+                                ));
+                            }
+                            Err(e) => {
+                                session.push_event(format!("Failed crash replay load: {e}"));
+                            }
+                        }
+                    } else {
+                        let snap_p = crash_path.join("state.snap");
+                        match snapshot::load_machine_snapshot(machine, &snap_p) {
+                            Ok(()) => {
+                                session.delta.reset();
+                                session.push_event(format!(
+                                    "Loaded crash snapshot '{dir}' at pc={:#010x}",
+                                    machine.harts[0].pc
+                                ));
+                            }
+                            Err(e) => {
+                                session.push_event(format!("Failed crash snapshot load: {e}"));
+                            }
+                        }
+                    }
+                } else {
+                    session.push_event("No --fuzz-out directory attached".to_string());
+                }
             }
             UiCommand::SelectHart(h) => {
                 if h < machine.harts.len() {
@@ -773,16 +926,27 @@ fn process_batch(
             break;
         }
     }
+    hub.live_ver.store(session.state_ver, Ordering::Release);
 
     for item in queries {
         match item {
             QueryPayload::State { query: q, reply } => {
-                let json = if !session.running && q.client_ver == session.state_ver {
-                    build_unchanged_json(session, q.uart_from)
-                } else {
-                    build_state_json(machine, session, &q)
-                };
+                let json =
+                    if !session.running && q.client_ver == session.state_ver && q.client_ver != 0 {
+                        build_unchanged_json(session, q.uart_from)
+                    } else {
+                        build_state_json(machine, session, &q)
+                    };
                 let _ = reply.send(json);
+            }
+            QueryPayload::ProfileFolded { reply } => {
+                let mut folded = String::new();
+                for h in &machine.harts {
+                    if let Some(prof) = &h.profiler {
+                        folded.push_str(&prof.export_folded(&machine.bus.symbols));
+                    }
+                }
+                let _ = reply.send(folded);
             }
             QueryPayload::Snapshot { reply } => {
                 let _ = reply.send(crate::snapshot::encode_machine_snapshot(machine));
@@ -937,44 +1101,25 @@ fn handle_http_client(
                     INDEX_HTML.as_bytes().to_vec(),
                 ),
                 ("GET", "/api/state") => {
-                    let uart_from = query_param(query, "uart_from")
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .unwrap_or(0);
-                    let client_ver = query_param(query, "ver")
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .unwrap_or(0);
-                    let mem_addr = query_param(query, "mem_addr")
-                        .as_deref()
-                        .and_then(parse_u32_flex)
-                        .unwrap_or(RAM_BASE);
-                    let mem_len = query_param(query, "mem_len")
-                        .and_then(|s| s.parse::<usize>().ok())
-                        .unwrap_or(256)
-                        .clamp(16, 512);
-                    let mem_virt = query_param(query, "mem_virt").as_deref() == Some("1");
-                    let disasm_addr = query_param(query, "disasm_addr").as_deref().and_then(|s| {
-                        let t = s.trim();
-                        if t.is_empty() || t.eq_ignore_ascii_case("follow") {
-                            None
-                        } else {
-                            parse_u32_flex(t)
-                        }
-                    });
-                    let disasm_virt = query_param(query, "disasm_virt").as_deref() != Some("0");
-                    let json = hub.query_state(StateQuery {
-                        uart_from,
-                        client_ver,
-                        mem_addr,
-                        mem_len,
-                        mem_virt,
-                        disasm_addr,
-                        disasm_virt,
-                    });
+                    let json = hub.query_state(parse_state_query(query));
                     (
                         "200 OK",
                         "application/json; charset=utf-8",
                         String::new(),
                         json.into_bytes(),
+                    )
+                }
+                ("GET", "/api/stream") => {
+                    return stream_sse(stream, hub, uart_tap, shutdown, parse_state_query(query));
+                }
+                ("GET", "/api/profile.folded") => {
+                    let folded = hub.query_profile_folded();
+                    (
+                        "200 OK",
+                        "text/plain; charset=utf-8",
+                        "Content-Disposition: attachment; filename=\"ferris-v.folded\"\r\n"
+                            .to_string(),
+                        folded.into_bytes(),
                     )
                 }
                 ("GET", "/api/snapshot") => match hub.query_snapshot() {
@@ -1027,6 +1172,104 @@ fn handle_http_client(
     Ok(())
 }
 
+fn parse_state_query(query: &str) -> StateQuery {
+    let uart_from = query_param(query, "uart_from")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let client_ver = query_param(query, "ver")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let delta = query_param(query, "delta").as_deref() == Some("1");
+    let mem_addr = query_param(query, "mem_addr")
+        .as_deref()
+        .and_then(parse_u32_flex)
+        .unwrap_or(RAM_BASE);
+    let mem_len = query_param(query, "mem_len")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(256)
+        .clamp(16, 512);
+    let mem_virt = query_param(query, "mem_virt").as_deref() == Some("1");
+    let disasm_addr = query_param(query, "disasm_addr").as_deref().and_then(|s| {
+        let t = s.trim();
+        if t.is_empty() || t.eq_ignore_ascii_case("follow") {
+            None
+        } else {
+            parse_u32_flex(t)
+        }
+    });
+    let disasm_virt = query_param(query, "disasm_virt").as_deref() != Some("0");
+    StateQuery {
+        uart_from,
+        client_ver,
+        delta,
+        mem_addr,
+        mem_len,
+        mem_virt,
+        disasm_addr,
+        disasm_virt,
+    }
+}
+
+fn stream_sse(
+    mut stream: TcpStream,
+    hub: &UiMailbox,
+    uart_tap: &UiUartTap,
+    shutdown: &AtomicBool,
+    mut base_q: StateQuery,
+) -> io::Result<()> {
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    stream.write_all(
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n",
+    )?;
+    stream.flush()?;
+
+    // Push initial full snapshot immediately.
+    base_q.delta = false;
+    base_q.client_ver = 0;
+    let init_json = hub.query_state(base_q.clone());
+    let mut last_ver = json_get_u64(&init_json, "ver").unwrap_or(1);
+    let (_, mut uart_seq, _) = uart_tap.read_tx_since(base_q.uart_from);
+    stream.write_all(b"event: state\ndata: ")?;
+    stream.write_all(init_json.as_bytes())?;
+    stream.write_all(b"\n\n")?;
+    stream.flush()?;
+
+    let mut idle_ticks = 0u32;
+    while !shutdown.load(Ordering::Relaxed) {
+        thread::sleep(Duration::from_millis(65));
+        let cur_ver = hub.live_ver.load(Ordering::Acquire);
+        let (_, cur_uart_end, _) = uart_tap.read_tx_since(uart_seq);
+        if cur_ver != last_ver || cur_uart_end > uart_seq {
+            idle_ticks = 0;
+            let q = StateQuery {
+                uart_from: uart_seq,
+                client_ver: last_ver,
+                delta: true,
+                mem_addr: base_q.mem_addr,
+                mem_len: base_q.mem_len,
+                mem_virt: base_q.mem_virt,
+                disasm_addr: base_q.disasm_addr,
+                disasm_virt: base_q.disasm_virt,
+            };
+            let json = hub.query_state(q);
+            last_ver = json_get_u64(&json, "ver").unwrap_or(cur_ver);
+            uart_seq = cur_uart_end;
+            stream.write_all(b"event: state\ndata: ")?;
+            stream.write_all(json.as_bytes())?;
+            stream.write_all(b"\n\n")?;
+            stream.flush()?;
+        } else {
+            idle_ticks += 1;
+            if idle_ticks >= 30 {
+                idle_ticks = 0;
+                stream.write_all(b": keepalive\n\n")?;
+                stream.flush()?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn dispatch_cmd_json(body: &str, uart_tap: &UiUartTap) -> Option<UiCommand> {
     let cmd = json_get_str(body, "cmd")?;
     match cmd.as_str() {
@@ -1057,7 +1300,14 @@ fn dispatch_cmd_json(body: &str, uart_tap: &UiUartTap) -> Option<UiCommand> {
         }
         "clear_watch" => Some(UiCommand::ClearWatchpoints),
         "toggle_cov" => Some(UiCommand::ToggleCoverage),
+        "toggle_prof" => Some(UiCommand::ToggleProfiler),
+        "clear_prof" => Some(UiCommand::ClearProfiler),
         "toggle_block" => Some(UiCommand::ToggleBlockCache),
+        "load_crash" => {
+            let dir = json_get_str(body, "dir")?;
+            let mode = json_get_str(body, "mode").unwrap_or_else(|| "state".to_string());
+            Some(UiCommand::LoadCrash { dir, mode })
+        }
         "select_hart" => Some(UiCommand::SelectHart(
             json_get_u64(body, "hart").unwrap_or(0) as usize,
         )),
@@ -1091,117 +1341,137 @@ fn dispatch_cmd_json(body: &str, uart_tap: &UiUartTap) -> Option<UiCommand> {
     }
 }
 
-fn build_state_json(machine: &Machine, session: &UiSession, q: &StateQuery) -> String {
+#[inline]
+fn fnv1a64(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in s.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+    h
+}
+
+#[inline]
+fn emit_delta_section(out: &mut String, fragment: &str, cached_hash: &mut u64, allow_delta: bool) {
+    let h = fnv1a64(fragment);
+    if !allow_delta || h != *cached_hash {
+        out.push(',');
+        out.push_str(fragment);
+        *cached_hash = h;
+    }
+}
+
+fn build_state_json(machine: &Machine, session: &mut UiSession, q: &StateQuery) -> String {
     let sel = session
         .selected_hart
         .min(machine.harts.len().saturating_sub(1));
     let hart = &machine.harts[sel];
     let prev = session.prev_regs.get(sel).copied().unwrap_or(hart.regs);
 
+    let cur_key = (
+        q.mem_addr,
+        q.mem_len,
+        q.mem_virt,
+        q.disasm_addr,
+        q.disasm_virt,
+        sel,
+    );
+    let allow_delta = q.delta
+        && q.client_ver != 0
+        && session.delta.has_baseline
+        && cur_key == session.delta.last_key;
+    session.delta.last_key = cur_key;
+
     let total_instret: u64 = machine.harts.iter().map(|h| h.instret).sum();
     let wfi = machine.harts.iter().all(|h| h.wfi || h.halted) && !machine.should_stop();
-
-    let cov_enabled = machine.harts.iter().any(|h| h.coverage.is_some());
-    let mut cov_unique = 0usize;
-    let mut cov_total = 0u64;
-    let mut buckets = [0u8; 64];
-    if cov_enabled {
-        let step = COVERAGE_MAP_SIZE / 64;
-        for h in &machine.harts {
-            if let Some(cov) = &h.coverage {
-                cov_unique = cov_unique.max(cov.unique_edges);
-                cov_total = cov_total.saturating_add(cov.total_edges);
-                for (bi, slot) in buckets.iter_mut().enumerate() {
-                    let start = bi * step;
-                    let max_val = cov.bitmap[start..start + step]
-                        .iter()
-                        .copied()
-                        .max()
-                        .unwrap_or(0);
-                    *slot = (*slot).max(max_val);
-                }
-            }
-        }
-    }
+    let prof_enabled = hart.profiler.is_some();
 
     let (u_start, u_end, u_bytes) = session.uart_tap.read_tx_since(q.uart_from);
     let uart_text = String::from_utf8_lossy(&u_bytes);
 
-    let mut out = String::with_capacity(8192);
+    let mut out = String::with_capacity(4096);
     out.push('{');
     out.push_str(&format!(
-        "\"ver\":{},\"running\":{},\"halted\":{},\"wfi\":{},\"block_cache\":{},\"selected_hart\":{},\"smp\":{},\"machine\":\"{}\",\"ram_mb\":{},\"instret\":{},\"total_instret\":{},\"mips\":{:.2},\"mtime\":{},",
+        "\"ver\":{},\"delta\":{},\"running\":{},\"halted\":{},\"wfi\":{},\"block_cache\":{},\"prof_enabled\":{},\"selected_hart\":{},\"instret\":{},\"total_instret\":{},\"mips\":{:.2},\"mtime\":{}",
         session.state_ver,
+        allow_delta,
         session.running,
         machine.should_stop(),
         wfi,
         hart.block_cache_enabled,
+        prof_enabled,
         sel,
-        machine.harts.len(),
-        if matches!(machine.bus.machine, crate::bus::MachineKind::Virt) {
-            "virt"
-        } else {
-            "mini"
-        },
-        machine.bus.ram.len() / (1024 * 1024),
         hart.instret,
         total_instret,
         session.mips,
         machine.bus.clint.mtime,
     ));
+    if !allow_delta {
+        out.push_str(&format!(
+            ",\"smp\":{},\"machine\":\"{}\",\"ram_mb\":{},\"exts\":{{\"c\":{},\"f\":{},\"d\":{},\"b\":{},\"zicond\":{},\"custom\":{}}}",
+            machine.harts.len(),
+            if matches!(machine.bus.machine, crate::bus::MachineKind::Virt) {
+                "virt"
+            } else {
+                "mini"
+            },
+            machine.bus.ram.len() / (1024 * 1024),
+            hart.enable_c,
+            hart.enable_f,
+            hart.enable_d,
+            hart.enable_b,
+            hart.enable_zicond,
+            hart.extension.is_some(),
+        ));
+    }
     out.push_str(&format!(
-        "\"exts\":{{\"c\":{},\"f\":{},\"d\":{},\"b\":{},\"zicond\":{},\"custom\":{}}},",
-        hart.enable_c,
-        hart.enable_f,
-        hart.enable_d,
-        hart.enable_b,
-        hart.enable_zicond,
-        hart.extension.is_some(),
-    ));
-    out.push_str(&format!(
-        "\"tt\":{{\"oldest\":{},\"max\":{},\"checkpoints\":{}}},",
+        ",\"tt\":{{\"oldest\":{},\"max\":{},\"checkpoints\":{}}},\"cow\":{{\"ready\":{},\"last_restored_pages\":{}}}",
         session.tt.oldest_instret(),
         session.tt.recorded_max_instret,
         session.tt.checkpoint_count(),
-    ));
-    out.push_str(&format!(
-        "\"cow\":{{\"ready\":{},\"last_restored_pages\":{}}},",
         session.cow_baseline.is_some(),
         session.cow_last_restored_pages,
     ));
 
-    // Watchpoints
-    out.push_str("\"watchpoints\":[");
-    for (i, wp) in hart.watchpoints.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
+    // Dynamic GPR + optional heavy CSR/PMP sub-objects
+    let mut csrs_sec = String::with_capacity(512);
+    let c = &hart.csr;
+    let satp_mode = if (c.satp >> 31) != 0 { "Sv32" } else { "Bare" };
+    let asid = (c.satp >> 22) & 0x1FF;
+    let root_ppn = c.satp & 0x3F_FFFF;
+    csrs_sec.push_str(&format!(
+        "\"csrs\":{{\"mstatus\":{},\"misa\":{},\"mie\":{},\"mip\":{},\"mtvec\":{},\"mepc\":{},\"mcause\":{},\"mcause_str\":\"{}\",\"mtval\":{},\"satp\":{},\"satp_mode\":\"{}\",\"asid\":{},\"root_ppn\":{},\"stvec\":{},\"sepc\":{},\"scause\":{},\"scause_str\":\"{}\",\"stval\":{},\"stimecmp\":\"{:#018x}\",\"fcsr\":{}}}",
+        c.mstatus, c.misa, c.mie, c.mip, c.mtvec, c.mepc, c.mcause,
+        cause_desc(c.mcause), c.mtval, c.satp, satp_mode, asid, root_ppn,
+        c.stvec, c.sepc, c.scause, cause_desc(c.scause), c.stval, c.stimecmp, c.fcsr,
+    ));
+    let mut pmp_sec = String::with_capacity(512);
+    pmp_sec.push_str("\"pmp\":[");
+    for (idx, (cfg, lo, hi)) in c.pmp.decoded_entries().iter().enumerate() {
+        if idx > 0 {
+            pmp_sec.push(',');
         }
-        let ks = match wp.kind {
-            1 => "W",
-            2 => "R",
-            _ => "RW",
+        let mode = match cfg & (3 << 3) {
+            8 => "TOR",
+            16 => "NA4",
+            24 => "NAPOT",
+            _ => "OFF",
         };
-        out.push_str(&format!(
-            "{{\"addr\":\"{:#010x}\",\"len\":{},\"kind\":\"{ks}\"}}",
-            wp.addr, wp.len
+        let perms = format!(
+            "{}{}{}{}",
+            if (cfg & 1) != 0 { 'R' } else { '-' },
+            if (cfg & 2) != 0 { 'W' } else { '-' },
+            if (cfg & 4) != 0 { 'X' } else { '-' },
+            if (cfg & 0x80) != 0 { 'L' } else { '-' },
+        );
+        pmp_sec.push_str(&format!(
+            "{{\"idx\":{idx},\"cfg\":{cfg},\"mode\":\"{mode}\",\"perms\":\"{perms}\",\"lo\":\"{lo:#010x}\",\"hi\":\"{hi:#010x}\"}}"
         ));
     }
-    out.push_str("],");
+    pmp_sec.push(']');
 
     out.push_str(&format!(
-        "\"cov\":{{\"enabled\":{},\"unique\":{},\"total\":{},\"buckets\":[",
-        cov_enabled, cov_unique, cov_total
-    ));
-    for (i, b) in buckets.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str(&b.to_string());
-    }
-    out.push_str("]},");
-
-    out.push_str(&format!(
-        "\"hart\":{{\"id\":{},\"pc\":\"{:#010x}\",\"pc_u32\":{},\"priv\":\"{}\",\"regs\":[",
+        ",\"hart\":{{\"id\":{},\"pc\":\"{:#010x}\",\"pc_u32\":{},\"priv\":\"{}\",\"regs\":[",
         hart.hart_id,
         hart.pc,
         hart.pc,
@@ -1229,58 +1499,13 @@ fn build_state_json(machine: &Machine, session: &UiSession, q: &StateQuery) -> S
             out.push_str(&format!("\"{f:#018x}\""));
         }
     }
-    let c = &hart.csr;
-    let satp_mode = if (c.satp >> 31) != 0 { "Sv32" } else { "Bare" };
-    let asid = (c.satp >> 22) & 0x1FF;
-    let root_ppn = c.satp & 0x3F_FFFF;
-    out.push_str(&format!(
-        "],\"csrs\":{{\"mstatus\":{},\"misa\":{},\"mie\":{},\"mip\":{},\"mtvec\":{},\"mepc\":{},\"mcause\":{},\"mcause_str\":\"{}\",\"mtval\":{},\"satp\":{},\"satp_mode\":\"{}\",\"asid\":{},\"root_ppn\":{},\"stvec\":{},\"sepc\":{},\"scause\":{},\"scause_str\":\"{}\",\"stval\":{},\"stimecmp\":\"{:#018x}\",\"fcsr\":{}}},\"pmp\":[",
-        c.mstatus,
-        c.misa,
-        c.mie,
-        c.mip,
-        c.mtvec,
-        c.mepc,
-        c.mcause,
-        cause_desc(c.mcause),
-        c.mtval,
-        c.satp,
-        satp_mode,
-        asid,
-        root_ppn,
-        c.stvec,
-        c.sepc,
-        c.scause,
-        cause_desc(c.scause),
-        c.stval,
-        c.stimecmp,
-        c.fcsr,
-    ));
-    for (idx, (cfg, lo, hi)) in c.pmp.decoded_entries().iter().enumerate() {
-        if idx > 0 {
-            out.push(',');
-        }
-        let mode = match cfg & (3 << 3) {
-            8 => "TOR",
-            16 => "NA4",
-            24 => "NAPOT",
-            _ => "OFF",
-        };
-        let perms = format!(
-            "{}{}{}{}",
-            if (cfg & 1) != 0 { 'R' } else { '-' },
-            if (cfg & 2) != 0 { 'W' } else { '-' },
-            if (cfg & 4) != 0 { 'X' } else { '-' },
-            if (cfg & 0x80) != 0 { 'L' } else { '-' },
-        );
-        out.push_str(&format!(
-            "{{\"idx\":{idx},\"cfg\":{cfg},\"mode\":\"{mode}\",\"perms\":\"{perms}\",\"lo\":\"{lo:#010x}\",\"hi\":\"{hi:#010x}\"}}"
-        ));
-    }
-    out.push_str("]},");
+    out.push(']');
+    emit_delta_section(&mut out, &csrs_sec, &mut session.delta.csrs, allow_delta);
+    emit_delta_section(&mut out, &pmp_sec, &mut session.delta.pmp, allow_delta);
+    out.push('}');
 
     out.push_str(&format!(
-        "\"plic\":{{\"virtio_blk\":{},\"virtio_rng\":{},\"virtio_9p\":{},\"virtio_net\":{},\"uart\":{},\"rtc\":{}}},",
+        ",\"plic\":{{\"virtio_blk\":{},\"virtio_rng\":{},\"virtio_9p\":{},\"virtio_net\":{},\"uart\":{},\"rtc\":{}}}",
         machine.bus.virtio.irq_pending(),
         machine.bus.virtio_rng.irq_pending(),
         machine.bus.virtio_9p.irq_pending(),
@@ -1289,36 +1514,203 @@ fn build_state_json(machine: &Machine, session: &UiSession, q: &StateQuery) -> S
         machine.bus.rtc.irq_enabled && machine.bus.rtc.irq_status,
     ));
 
-    append_peripherals_json(&mut out, machine);
-    out.push(',');
+    // Watchpoints section
+    let mut wp_sec = String::with_capacity(128);
+    wp_sec.push_str("\"watchpoints\":[");
+    for (i, wp) in hart.watchpoints.iter().enumerate() {
+        if i > 0 {
+            wp_sec.push(',');
+        }
+        let ks = match wp.kind {
+            1 => "W",
+            2 => "R",
+            _ => "RW",
+        };
+        wp_sec.push_str(&format!(
+            "{{\"addr\":\"{:#010x}\",\"len\":{},\"kind\":\"{ks}\"}}",
+            wp.addr, wp.len
+        ));
+    }
+    wp_sec.push(']');
+    emit_delta_section(
+        &mut out,
+        &wp_sec,
+        &mut session.delta.watchpoints,
+        allow_delta,
+    );
 
+    // Coverage section
+    let cov_enabled = machine.harts.iter().any(|h| h.coverage.is_some());
+    let mut cov_unique = 0usize;
+    let mut cov_total = 0u64;
+    let mut buckets = [0u8; 64];
+    if cov_enabled {
+        let step = COVERAGE_MAP_SIZE / 64;
+        for h in &machine.harts {
+            if let Some(cov) = &h.coverage {
+                cov_unique = cov_unique.max(cov.unique_edges);
+                cov_total = cov_total.saturating_add(cov.total_edges);
+                for (bi, slot) in buckets.iter_mut().enumerate() {
+                    let start = bi * step;
+                    let max_val = cov.bitmap[start..start + step]
+                        .iter()
+                        .copied()
+                        .max()
+                        .unwrap_or(0);
+                    *slot = (*slot).max(max_val);
+                }
+            }
+        }
+    }
+    let mut cov_sec = format!(
+        "\"cov\":{{\"enabled\":{cov_enabled},\"unique\":{cov_unique},\"total\":{cov_total},\"buckets\":["
+    );
+    for (i, b) in buckets.iter().enumerate() {
+        if i > 0 {
+            cov_sec.push(',');
+        }
+        cov_sec.push_str(&b.to_string());
+    }
+    cov_sec.push_str("]}");
+    emit_delta_section(&mut out, &cov_sec, &mut session.delta.cov, allow_delta);
+
+    // Peripherals section
+    let mut dev_sec = String::with_capacity(512);
+    append_peripherals_json(&mut dev_sec, machine);
+    emit_delta_section(
+        &mut out,
+        &dev_sec,
+        &mut session.delta.peripherals,
+        allow_delta,
+    );
+
+    // Disassembly section
+    let mut dis_sec = String::with_capacity(1536);
     let disasm_base = q.disasm_addr.unwrap_or(hart.pc);
-    out.push_str(&format!(
+    dis_sec.push_str(&format!(
         "\"disasm_base\":\"{disasm_base:#010x}\",\"disasm_follow\":{},\"disasm_virt\":{},\"disasm\":[",
         q.disasm_addr.is_none(),
         q.disasm_virt
     ));
-    append_disasm_json(&mut out, hart, &machine.bus.ram, &session.breakpoints, q);
-    out.push_str("],");
+    append_disasm_json(
+        &mut dis_sec,
+        hart,
+        &machine.bus.ram,
+        &machine.bus.symbols,
+        &session.breakpoints,
+        q,
+    );
+    dis_sec.push(']');
+    emit_delta_section(&mut out, &dis_sec, &mut session.delta.disasm, allow_delta);
 
-    append_mem_json(&mut out, hart, &machine.bus.ram, q);
-    out.push(',');
+    // Memory section
+    let mut mem_sec = String::with_capacity(768);
+    append_mem_json(&mut mem_sec, hart, &machine.bus.ram, q);
+    emit_delta_section(&mut out, &mem_sec, &mut session.delta.mem, allow_delta);
+
+    // Profiler + Flamegraph section
+    let mut prof_sec = String::with_capacity(1024);
+    append_prof_json(&mut prof_sec, hart, &machine.bus.symbols);
+    emit_delta_section(&mut out, &prof_sec, &mut session.delta.prof, allow_delta);
+
+    // Fuzz crash bundles section
+    let mut crash_sec = String::with_capacity(512);
+    append_crashes_json(&mut crash_sec, session.fuzz_dir.as_deref());
+    emit_delta_section(
+        &mut out,
+        &crash_sec,
+        &mut session.delta.crashes,
+        allow_delta,
+    );
+
+    // Events section
+    let mut ev_sec = String::from("\"events\":[");
+    for (i, ev) in session.events.iter().enumerate() {
+        if i > 0 {
+            ev_sec.push(',');
+        }
+        ev_sec.push('"');
+        push_json_escaped(&mut ev_sec, ev);
+        ev_sec.push('"');
+    }
+    ev_sec.push(']');
+    emit_delta_section(&mut out, &ev_sec, &mut session.delta.events, allow_delta);
+
+    session.delta.has_baseline = true;
 
     out.push_str(&format!(
-        "\"uart\":{{\"start\":{u_start},\"end\":{u_end},\"text\":\""
+        ",\"uart\":{{\"start\":{u_start},\"end\":{u_end},\"text\":\""
     ));
     push_json_escaped(&mut out, &uart_text);
-    out.push_str("\"},\"events\":[");
-    for (i, ev) in session.events.iter().enumerate() {
+    out.push_str("\"}}");
+    out
+}
+
+fn append_prof_json(out: &mut String, hart: &Hart, syms: &[crate::elf::ElfSymbol]) {
+    let Some(prof) = &hart.profiler else {
+        out.push_str(
+            "\"prof\":{\"enabled\":false,\"samples\":0,\"steps\":0,\"hotspots\":[],\"flame\":[]}",
+        );
+        return;
+    };
+    let hotspots = prof.top_hotspots(syms, 12);
+    let flame = prof.build_flame_nodes(syms, 0.5);
+    out.push_str(&format!(
+        "\"prof\":{{\"enabled\":true,\"samples\":{},\"steps\":{},\"hotspots\":[",
+        prof.total_samples, prof.steps_seen
+    ));
+    for (i, h) in hotspots.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
-        out.push('"');
-        push_json_escaped(&mut out, ev);
-        out.push('"');
+        out.push_str(&format!("{{\"addr\":\"{:#010x}\",\"name\":\"", h.addr));
+        push_json_escaped(out, &h.name);
+        out.push_str(&format!(
+            "\",\"samples\":{},\"pct\":{:.2}}}",
+            h.samples, h.pct
+        ));
+    }
+    out.push_str("],\"flame\":[");
+    for (i, f) in flame.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            "{{\"d\":{},\"x\":{:.2},\"w\":{:.2},\"addr\":\"{:#010x}\",\"name\":\"",
+            f.depth, f.x0, f.width, f.addr
+        ));
+        push_json_escaped(out, &f.name);
+        out.push_str(&format!("\",\"s\":{}}}", f.samples));
     }
     out.push_str("]}");
-    out
+}
+
+fn append_crashes_json(out: &mut String, fuzz_dir: Option<&Path>) {
+    let Some(dir) = fuzz_dir else {
+        out.push_str("\"crashes\":[]");
+        return;
+    };
+    let list = fuzz::list_crash_bundles(dir);
+    out.push_str("\"crashes\":[");
+    for (i, (dir_name, meta)) in list.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let has_replay = dir
+            .join("crashes")
+            .join(dir_name)
+            .join("repro.rec")
+            .exists()
+            && dir
+                .join("crashes")
+                .join(dir_name)
+                .join("seed.snap")
+                .exists();
+        out.push_str("{\"dir\":\"");
+        push_json_escaped(out, dir_name);
+        out.push_str(&format!("\",\"has_replay\":{has_replay},\"meta\":{meta}}}"));
+    }
+    out.push(']');
 }
 
 fn append_peripherals_json(out: &mut String, machine: &Machine) {
@@ -1388,6 +1780,7 @@ fn append_disasm_json(
     out: &mut String,
     hart: &Hart,
     ram: &[u8],
+    syms: &[crate::elf::ElfSymbol],
     breakpoints: &HashSet<u32>,
     q: &StateQuery,
 ) {
@@ -1447,7 +1840,17 @@ fn append_disasm_json(
             }
         ));
         push_json_escaped(out, &text);
-        out.push_str(&format!("\",\"is_pc\":{is_pc},\"bp\":{has_bp}}}"));
+        out.push_str(&format!("\",\"is_pc\":{is_pc},\"bp\":{has_bp}"));
+        if let Some((sym_name, off, _)) = crate::elf::resolve_symbol(syms, cur_addr) {
+            out.push_str(",\"sym\":\"");
+            if off == 0 {
+                push_json_escaped(out, sym_name);
+            } else {
+                push_json_escaped(out, &format!("{sym_name}+{off:#x}"));
+            }
+            out.push('"');
+        }
+        out.push('}');
         cur_addr = cur_addr.wrapping_add(len);
     }
 }
