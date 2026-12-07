@@ -3,6 +3,7 @@
 use crate::block::{DecodedBlock, BLOCK_CACHE_SIZE};
 use crate::clint::{Clint, MAX_HARTS};
 use crate::cpu::DecodedOp;
+use crate::elf::ElfSymbol;
 use crate::jit::JitCache;
 use crate::plic::Plic;
 use crate::replay::ReplayTape;
@@ -110,6 +111,7 @@ pub struct Bus {
     pub dirty_tracking: bool,
     pub dirty_bitmap: Vec<u64>,
     pub recorder: ReplayTape,
+    pub symbols: Vec<ElfSymbol>,
 }
 
 impl Default for Bus {
@@ -162,6 +164,7 @@ impl Bus {
             dirty_tracking: false,
             dirty_bitmap: vec![0u64; ram_size.div_ceil(4096).div_ceil(64)],
             recorder: ReplayTape::off(),
+            symbols: Vec::new(),
         }
     }
 

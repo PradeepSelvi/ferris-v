@@ -175,6 +175,15 @@
   .term-input-bar input { flex: 1; }
   .ev-item { font-family: var(--mono); font-size: 11px; padding: 4px 6px; border-bottom: 1px solid #162033; color: #cbd5e1; }
   .kbd-hint { font-size: 10px; color: var(--muted); font-family: var(--mono); }
+  .dis-sym { color: #fbbf24; font-size: 10px; background: rgba(245,158,11,0.12); padding: 0 4px; border-radius: 3px; margin-right: 5px; }
+  .flame-box { position: relative; background: #070b13; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; margin: 6px 0; min-height: 54px; }
+  .flame-bar {
+    position: absolute; height: 17px; border-radius: 3px; border: 1px solid rgba(0,0,0,0.45);
+    font-family: var(--mono); font-size: 10px; line-height: 15px; padding: 0 4px; color: #0b101b; font-weight: 700;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer;
+  }
+  .flame-bar:hover { filter: brightness(1.16); z-index: 2; }
+  .crash-card { background: #0b101b; border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; margin-bottom: 6px; font-family: var(--mono); font-size: 11px; }
 </style>
 </head>
 <body>
@@ -185,6 +194,7 @@
       <span id="pill-arch" class="pill">RV32IMA</span>
       <span id="pill-status" class="pill pause">PAUSED</span>
       <span id="pill-priv" class="pill privM">M-MODE</span>
+      <span id="pill-sse" class="pill" title="Delta SSE Push / Poll">POLL</span>
     </div>
 
     <div class="controls">
@@ -198,6 +208,7 @@
       <button onclick="downloadSnapshot()" title="Download FVSNAP03 VM snapshot">⬇ .snap</button>
       <button id="btn-blk" class="active" onclick="sendCmd({cmd:'toggle_block'})" title="Toggle DecodedBlock cache">⚡ Block</button>
       <button id="btn-cov" onclick="sendCmd({cmd:'toggle_cov'})" title="Toggle 64 KiB edge coverage">📊 Cov</button>
+      <button id="btn-prof" onclick="sendCmd({cmd:'toggle_prof'})" title="Toggle Flamegraph call profiler">🔥 Prof</button>
       <select id="sel-hart" onchange="onSelectHart(this.value)" style="display:none"></select>
     </div>
 
@@ -227,6 +238,7 @@
           <div class="tab" onclick="switchLeftTab('csr', this)">CSR · PMP</div>
           <div class="tab" onclick="switchLeftTab('dev', this)">Devices</div>
           <div class="tab" onclick="switchLeftTab('cov', this)">Cov · Events</div>
+          <div class="tab" onclick="switchLeftTab('prof', this)">Prof · Fuzz</div>
         </div>
       </div>
       <div id="left-regs" class="card-body">
@@ -270,6 +282,20 @@
         <div class="cov-grid" id="cov-grid"></div>
         <div class="kbd-hint" style="margin-top:8px">VM Events & Traps</div>
         <div id="events-list"></div>
+      </div>
+      <div id="left-prof" class="card-body" style="display:none">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+          <span class="kbd-hint">Live Flamegraph &amp; Hotspots</span>
+          <div style="display:flex;gap:4px">
+            <button class="mini" onclick="sendCmd({cmd:'clear_prof'})">Clear</button>
+            <button class="mini" onclick="window.open('/api/profile.folded','_blank')">⬇ .folded</button>
+          </div>
+        </div>
+        <div id="prof-stats" class="kv-list" style="margin-top:4px"></div>
+        <div id="flame-box" class="flame-box"></div>
+        <div id="hotspot-list" class="kv-list"></div>
+        <div class="kbd-hint" style="margin-top:10px">Fuzz Crash Triage Bundles (--fuzz-out)</div>
+        <div id="crash-list" style="margin-top:4px"></div>
       </div>
     </div>
 
@@ -380,9 +406,17 @@ function hex32(v) { return "0x" + (v >>> 0).toString(16).padStart(8, "0"); }
 function switchLeftTab(name, tabEl) {
   document.querySelectorAll(".tab").forEach(t => t.classList.remove("active"));
   tabEl.classList.add("active");
-  ["regs", "csr", "dev", "cov"].forEach(k => {
+  ["regs", "csr", "dev", "cov", "prof"].forEach(k => {
     document.getElementById("left-" + k).style.display = (k === name) ? "block" : "none";
   });
+}
+
+function jumpDisasmAddr(addr) {
+  disasmFollow = false;
+  document.getElementById("disasm-addr").value = addr;
+  updateDisasmControls();
+  reconnectStream();
+  refreshState(true);
 }
 
 let disasmFollow = true;
@@ -617,28 +651,34 @@ function editReg(idx, cur) {
   if (v !== null && v.trim() !== "") sendCmd({ cmd: "set_reg", reg: idx, val: v.trim() });
 }
 
-function renderState(s) {
-  if (s.uart && s.uart.text) appendUart(s.uart.text);
-  if (s.uart) uartSeq = s.uart.end;
-  if (s.ver) clientVer = s.ver;
-  if (s.unchanged) return;
+function renderState(raw) {
+  if (raw.uart && raw.uart.text) appendUart(raw.uart.text);
+  if (raw.uart) uartSeq = raw.uart.end;
+  if (raw.ver) clientVer = raw.ver;
+  if (raw.unchanged) return;
 
+  const s = (raw.delta && lastState) ? Object.assign({}, lastState, raw) : raw;
+  if (raw.delta && lastState && raw.hart) {
+    s.hart = Object.assign({}, lastState.hart, raw.hart);
+  }
   lastState = s;
   window._running = s.running;
   pollDelayMs = (s.running && !s.wfi && !s.halted) ? 75 : 220;
 
-  const exts = [];
-  if (s.exts.c) exts.push("C");
-  if (s.exts.f) exts.push("F");
-  if (s.exts.d) exts.push("D");
-  if (s.exts.b) exts.push("B");
-  if (s.exts.zicond) exts.push("Zicond");
-  if (s.exts.custom) exts.push("Custom");
-  patchText(
-    "arch",
-    "pill-arch",
-    s.machine.toUpperCase() + " · RV32IMA" + exts.join("") + (s.smp > 1 ? " ×" + s.smp : "")
-  );
+  if (s.exts && s.machine) {
+    const exts = [];
+    if (s.exts.c) exts.push("C");
+    if (s.exts.f) exts.push("F");
+    if (s.exts.d) exts.push("D");
+    if (s.exts.b) exts.push("B");
+    if (s.exts.zicond) exts.push("Zicond");
+    if (s.exts.custom) exts.push("Custom");
+    patchText(
+      "arch",
+      "pill-arch",
+      s.machine.toUpperCase() + " · RV32IMA" + exts.join("") + (s.smp > 1 ? " ×" + s.smp : "")
+    );
+  }
 
   const stPill = document.getElementById("pill-status");
   const runBtn = document.getElementById("btn-run");
@@ -696,8 +736,9 @@ function renderState(s) {
     ? ("CoW: ready (" + s.cow.last_restored_pages + "p)")
     : "CoW: off");
 
-  document.getElementById("btn-blk").classList.toggle("active", s.block_cache);
-  document.getElementById("btn-cov").classList.toggle("active", s.cov.enabled);
+  document.getElementById("btn-blk").classList.toggle("active", !!s.block_cache);
+  if (s.cov) document.getElementById("btn-cov").classList.toggle("active", !!s.cov.enabled);
+  document.getElementById("btn-prof").classList.toggle("active", !!s.prof_enabled);
 
   // Registers (diff-cached)
   let rHtml = "";
@@ -711,7 +752,7 @@ function renderState(s) {
   patchHtml("regs", "reg-grid", rHtml);
 
   const fpuSec = document.getElementById("fpu-section");
-  if (s.exts.f || s.exts.d) {
+  if (s.exts && (s.exts.f || s.exts.d)) {
     fpuSec.style.display = "block";
     let fHtml = "";
     for (let i = 0; i < 32; i++) {
@@ -721,18 +762,6 @@ function renderState(s) {
   } else {
     fpuSec.style.display = "none";
   }
-
-  const ms = s.hart.csrs.mstatus >>> 0;
-  const mflags = [
-    ["MIE", (ms >> 3) & 1], ["SIE", (ms >> 1) & 1], ["MPIE", (ms >> 7) & 1], ["SPIE", (ms >> 5) & 1],
-    ["MPRV", (ms >> 17) & 1], ["SUM", (ms >> 18) & 1], ["MXR", (ms >> 19) & 1],
-    ["TVM", (ms >> 20) & 1], ["TW", (ms >> 21) & 1], ["TSR", (ms >> 22) & 1]
-  ];
-  patchHtml(
-    "mflags",
-    "mstatus-flags",
-    mflags.map(([n, on]) => `<span class="flag${on ? " on" : ""}">${n}</span>`).join("")
-  );
 
   const pflags = [
     ["blk", s.plic.virtio_blk], ["rng", s.plic.virtio_rng], ["9p", s.plic.virtio_9p],
@@ -744,27 +773,43 @@ function renderState(s) {
     pflags.map(([n, on]) => `<span class="flag${on ? " on" : ""}">${n}</span>`).join("")
   );
 
-  const c = s.hart.csrs;
-  const rows = [
-    ["satp", `${hex32(c.satp)} (${c.satp_mode} asid=${c.asid} ppn=${hex32(c.root_ppn)})`],
-    ["misa", hex32(c.misa)], ["mie / mip", `${hex32(c.mie)} / ${hex32(c.mip)}`],
-    ["mtvec", hex32(c.mtvec)], ["mepc", hex32(c.mepc)],
-    ["mcause", `${hex32(c.mcause)} (${c.mcause_str})`], ["mtval", hex32(c.mtval)],
-    ["stvec", hex32(c.stvec)], ["sepc", hex32(c.sepc)],
-    ["scause", `${hex32(c.scause)} (${c.scause_str})`], ["stval", hex32(c.stval)],
-    ["stimecmp", c.stimecmp], ["fcsr", hex32(c.fcsr)]
-  ];
-  const csrHtml = rows.map(
-    ([k, v]) => `<div class="kv-row"><span class="kv-k">${k}</span><span class="kv-v">${v}</span></div>`
-  ).join("");
-  patchHtml("csr", "csr-list", csrHtml);
+  if (raw.hart && raw.hart.csrs) {
+    const c = s.hart.csrs;
+    const ms = c.mstatus >>> 0;
+    const mflags = [
+      ["MIE", (ms >> 3) & 1], ["SIE", (ms >> 1) & 1], ["MPIE", (ms >> 7) & 1], ["SPIE", (ms >> 5) & 1],
+      ["MPRV", (ms >> 17) & 1], ["SUM", (ms >> 18) & 1], ["MXR", (ms >> 19) & 1],
+      ["TVM", (ms >> 20) & 1], ["TW", (ms >> 21) & 1], ["TSR", (ms >> 22) & 1]
+    ];
+    patchHtml(
+      "mflags",
+      "mstatus-flags",
+      mflags.map(([n, on]) => `<span class="flag${on ? " on" : ""}">${n}</span>`).join("")
+    );
 
-  const pmpHtml = s.hart.pmp.map(
-    p => `<tr><td>${p.idx}</td><td>${p.mode}</td><td>${p.perms}</td><td>${p.lo}–${p.hi}</td></tr>`
-  ).join("");
-  patchHtml("pmp", "pmp-body", pmpHtml);
+    const rows = [
+      ["satp", `${hex32(c.satp)} (${c.satp_mode} asid=${c.asid} ppn=${hex32(c.root_ppn)})`],
+      ["misa", hex32(c.misa)], ["mie / mip", `${hex32(c.mie)} / ${hex32(c.mip)}`],
+      ["mtvec", hex32(c.mtvec)], ["mepc", hex32(c.mepc)],
+      ["mcause", `${hex32(c.mcause)} (${c.mcause_str})`], ["mtval", hex32(c.mtval)],
+      ["stvec", hex32(c.stvec)], ["sepc", hex32(c.sepc)],
+      ["scause", `${hex32(c.scause)} (${c.scause_str})`], ["stval", hex32(c.stval)],
+      ["stimecmp", c.stimecmp], ["fcsr", hex32(c.fcsr)]
+    ];
+    const csrHtml = rows.map(
+      ([k, v]) => `<div class="kv-row"><span class="kv-k">${k}</span><span class="kv-v">${v}</span></div>`
+    ).join("");
+    patchHtml("csr", "csr-list", csrHtml);
+  }
 
-  if (s.peripherals) {
+  if (raw.hart && raw.hart.pmp) {
+    const pmpHtml = s.hart.pmp.map(
+      p => `<tr><td>${p.idx}</td><td>${p.mode}</td><td>${p.perms}</td><td>${p.lo}–${p.hi}</td></tr>`
+    ).join("");
+    patchHtml("pmp", "pmp-body", pmpHtml);
+  }
+
+  if (raw.peripherals) {
     const p = s.peripherals;
     const kb = p.blk.bytes ? (p.blk.bytes / 1024).toFixed(0) + " KiB" : "0 B";
     const esc = v => String(v).replace(/</g, "&lt;");
@@ -783,78 +828,148 @@ function renderState(s) {
   }
 
   // Watchpoints + Coverage + Events
-  patchHtml(
-    "wp",
-    "wp-list",
-    s.watchpoints.length
-      ? s.watchpoints.map(w => `<span class="flag on">${w.kind} @ ${w.addr}</span>`).join("")
-      : `<span class="kbd-hint">(none)</span>`
-  );
-
-  patchHtml(
-    "covStats",
-    "cov-stats",
-    `<div class="kv-row"><span class="kv-k">State</span><span class="kv-v">${s.cov.enabled ? "ACTIVE" : "OFF (click 📊 Cov)"}</span></div>`
-    + `<div class="kv-row"><span class="kv-k">Unique Edges</span><span class="kv-v">${s.cov.unique.toLocaleString()} / 65,536</span></div>`
-    + `<div class="kv-row"><span class="kv-k">Total Transitions</span><span class="kv-v">${s.cov.total.toLocaleString()}</span></div>`
-  );
-  const covHtml = s.cov.buckets.map(b => {
-    const a = b > 0 ? Math.min(1, 0.22 + b / 255) : 0;
-    return `<div class="cov-cell" style="${a > 0 ? "background:rgba(16,185,129," + a.toFixed(2) + ")" : ""}"></div>`;
-  }).join("");
-  patchHtml("cov", "cov-grid", covHtml);
-
-  const evHtml = s.events.slice().reverse().map(
-    ev => `<div class="ev-item">${ev.replace(/</g, "&lt;")}</div>`
-  ).join("");
-  patchHtml("events", "events-list", evHtml);
-
-  const disHtml = s.disasm.map(d =>
-    `<div class="dis-row${d.is_pc ? " pc" : ""}">`
-    + `<span class="bp-dot${d.bp ? " on" : ""}" onclick="sendCmd({cmd:'bp_toggle',addr:'${d.va}'})" title="Toggle breakpoint"></span>`
-    + `<span class="dis-va" onclick="sendCmd({cmd:'bp_toggle',addr:'${d.va}'})">${d.va}</span>`
-    + `<span class="dis-raw">${d.raw}</span>`
-    + `<span class="dis-asm">${d.text.replace(/</g, "&lt;")}</span>`
-    + `<button class="mini runto-btn" onclick="sendCmd({cmd:'run_to',addr:'${d.va}'})" title="Run until ${d.va}">▶ To</button></div>`
-  ).join("");
-  patchHtml("disasm", "disasm-body", disHtml);
-
-  patchText("memPa", "mem-pa-badge", s.mem.ok ? ("PA: " + s.mem.pa) : "UNMAPPED");
-  patchText("memPte", "mem-pte-badge", s.mem.pte || "");
-  let memHtml = "";
-  if (!s.mem.ok) {
-    memHtml = "(Address unreadable or unmapped page in current mode)";
-  } else {
-    const hex = s.mem.hex;
-    const base = s.mem.addr >>> 0;
-    for (let off = 0; off < hex.length; off += 32) {
-      const a = hex32(base + (off >> 1));
-      let bStr = "", aStr = "";
-      for (let j = 0; j < 16 && (off + j * 2 + 1) < hex.length; j++) {
-        const byteHex = hex.slice(off + j * 2, off + j * 2 + 2);
-        const val = parseInt(byteHex, 16);
-        bStr += byteHex + (j === 7 ? "  " : " ");
-        aStr += (val >= 32 && val <= 126) ? String.fromCharCode(val) : ".";
-      }
-      memHtml += `<div class="hex-row"><span class="hex-addr">${a}</span>`
-        + `<span class="hex-bytes">${bStr.padEnd(49, " ")}</span>`
-        + `<span class="hex-ascii">|${aStr.replace(/</g, "&lt;")}|</span></div>`;
-    }
+  if (raw.watchpoints) {
+    patchHtml(
+      "wp",
+      "wp-list",
+      s.watchpoints.length
+        ? s.watchpoints.map(w => `<span class="flag on">${w.kind} @ ${w.addr}</span>`).join("")
+        : `<span class="kbd-hint">(none)</span>`
+    );
   }
-  patchHtml("mem", "mem-body", memHtml);
+
+  if (raw.cov) {
+    patchHtml(
+      "covStats",
+      "cov-stats",
+      `<div class="kv-row"><span class="kv-k">State</span><span class="kv-v">${s.cov.enabled ? "ACTIVE" : "OFF (click 📊 Cov)"}</span></div>`
+      + `<div class="kv-row"><span class="kv-k">Unique Edges</span><span class="kv-v">${s.cov.unique.toLocaleString()} / 65,536</span></div>`
+      + `<div class="kv-row"><span class="kv-k">Total Transitions</span><span class="kv-v">${s.cov.total.toLocaleString()}</span></div>`
+    );
+    const covHtml = s.cov.buckets.map(b => {
+      const a = b > 0 ? Math.min(1, 0.22 + b / 255) : 0;
+      return `<div class="cov-cell" style="${a > 0 ? "background:rgba(16,185,129," + a.toFixed(2) + ")" : ""}"></div>`;
+    }).join("");
+    patchHtml("cov", "cov-grid", covHtml);
+  }
+
+  if (raw.events) {
+    const evHtml = s.events.slice().reverse().map(
+      ev => `<div class="ev-item">${ev.replace(/</g, "&lt;")}</div>`
+    ).join("");
+    patchHtml("events", "events-list", evHtml);
+  }
+
+  if (raw.prof) renderProf(s.prof);
+  if (raw.crashes) renderCrashes(s.crashes);
+
+  if (raw.disasm) {
+    const disHtml = s.disasm.map(d =>
+      `<div class="dis-row${d.is_pc ? " pc" : ""}">`
+      + `<span class="bp-dot${d.bp ? " on" : ""}" onclick="sendCmd({cmd:'bp_toggle',addr:'${d.va}'})" title="Toggle breakpoint"></span>`
+      + `<span class="dis-va" onclick="sendCmd({cmd:'bp_toggle',addr:'${d.va}'})">${d.va}</span>`
+      + `<span class="dis-raw">${d.raw}</span>`
+      + `<span class="dis-asm">${d.sym ? `<span class="dis-sym">${d.sym.replace(/</g, "&lt;")}</span>` : ""}${d.text.replace(/</g, "&lt;")}</span>`
+      + `<button class="mini runto-btn" onclick="sendCmd({cmd:'run_to',addr:'${d.va}'})" title="Run until ${d.va}">▶ To</button></div>`
+    ).join("");
+    patchHtml("disasm", "disasm-body", disHtml);
+  }
+
+  if (raw.mem) {
+    patchText("memPa", "mem-pa-badge", s.mem.ok ? ("PA: " + s.mem.pa) : "UNMAPPED");
+    patchText("memPte", "mem-pte-badge", s.mem.pte || "");
+    let memHtml = "";
+    if (!s.mem.ok) {
+      memHtml = "(Address unreadable or unmapped page in current mode)";
+    } else {
+      const hex = s.mem.hex;
+      const base = s.mem.addr >>> 0;
+      for (let off = 0; off < hex.length; off += 32) {
+        const a = hex32(base + (off >> 1));
+        let bStr = "", aStr = "";
+        for (let j = 0; j < 16 && (off + j * 2 + 1) < hex.length; j++) {
+          const byteHex = hex.slice(off + j * 2, off + j * 2 + 2);
+          const val = parseInt(byteHex, 16);
+          bStr += byteHex + (j === 7 ? "  " : " ");
+          aStr += (val >= 32 && val <= 126) ? String.fromCharCode(val) : ".";
+        }
+        memHtml += `<div class="hex-row"><span class="hex-addr">${a}</span>`
+          + `<span class="hex-bytes">${bStr.padEnd(49, " ")}</span>`
+          + `<span class="hex-ascii">|${aStr.replace(/</g, "&lt;")}|</span></div>`;
+      }
+    }
+    patchHtml("mem", "mem-body", memHtml);
+  }
+}
+
+const FLAME_PALETTE = ["#f97316","#fb923c","#fbbf24","#facc15","#f59e0b","#ef4444","#fb7185"];
+function renderProf(prof) {
+  patchHtml(
+    "profStats",
+    "prof-stats",
+    `<div class="kv-row"><span class="kv-k">Profiler</span><span class="kv-v">${prof.enabled ? "ACTIVE" : "OFF (click 🔥 Prof)"} · ${prof.samples.toLocaleString()} samples</span></div>`
+  );
+  const fBox = document.getElementById("flame-box");
+  if (!prof.flame || prof.flame.length === 0) {
+    patchHtml("flame", "flame-box", `<div class="kbd-hint" style="padding:14px;text-align:center">${prof.enabled ? "Run steps to collect call stacks..." : "Enable 🔥 Prof to record live Flamegraph stacks"}</div>`);
+    fBox.style.height = "54px";
+  } else {
+    let maxD = 0;
+    for (const n of prof.flame) if (n.d > maxD) maxD = n.d;
+    fBox.style.height = ((maxD + 1) * 20 + 8) + "px";
+    const fHtml = prof.flame.map((n, idx) => {
+      const col = FLAME_PALETTE[(n.d + idx) % FLAME_PALETTE.length];
+      const top = 4 + n.d * 20;
+      const nm = n.name.replace(/</g, "&lt;");
+      return `<div class="flame-bar" style="left:${n.x.toFixed(2)}%;width:${Math.max(1.2, n.w).toFixed(2)}%;top:${top}px;background:${col}" title="${nm} (${n.addr}) · ${n.s} samples (${n.w.toFixed(1)}%)" onclick="jumpDisasmAddr('${n.addr}')">${nm}</div>`;
+    }).join("");
+    patchHtml("flame", "flame-box", fHtml);
+  }
+  const hHtml = (prof.hotspots || []).map(h =>
+    `<div class="kv-row" style="cursor:pointer" onclick="jumpDisasmAddr('${h.addr}')">`
+    + `<span class="kv-k">${h.name.replace(/</g, "&lt;")} <small>(${h.addr})</small></span>`
+    + `<span class="kv-v">${h.pct.toFixed(1)}% (${h.samples})</span></div>`
+  ).join("");
+  patchHtml("hotspots", "hotspot-list", hHtml || `<div class="kbd-hint">(no hotspot samples)</div>`);
+}
+
+function renderCrashes(crashes) {
+  if (!crashes || crashes.length === 0) {
+    patchHtml("crashes", "crash-list", `<div class="kbd-hint">(none — attach --fuzz-out &lt;dir&gt; to inspect crash bundles)</div>`);
+    return;
+  }
+  const cHtml = crashes.map(c => {
+    const m = c.meta || {};
+    const dEsc = c.dir.replace(/'/g, "");
+    return `<div class="crash-card">`
+      + `<div style="display:flex;justify-content:space-between;align-items:center"><b>#${m.id || "?"} ${String(m.reason || c.dir).replace(/</g, "&lt;")}</b><span>${m.pc || ""}</span></div>`
+      + `<div class="kbd-hint" style="margin:3px 0">iter=${m.iter || 0} · tval=${m.tval || "0x0"} · in=${(m.input_hex || "").slice(0, 32)}</div>`
+      + `<div style="display:flex;gap:5px;margin-top:4px">`
+      + `<button class="mini cow" onclick="sendCmd({cmd:'load_crash',dir:'${dEsc}',mode:'state'})">🔍 Inspect .snap</button>`
+      + (c.has_replay ? `<button class="mini warn" onclick="sendCmd({cmd:'load_crash',dir:'${dEsc}',mode:'replay'})">⏮ Replay .rec</button>` : "")
+      + `</div></div>`;
+  }).join("");
+  patchHtml("crashes", "crash-list", cHtml);
 }
 
 let inFlight = false;
 let pollDelayMs = 90;
 let pollTimer = null;
+let sse = null;
+
+function buildQuery(force) {
+  const verArg = force ? 0 : clientVer;
+  const deltaArg = force ? 0 : 1;
+  const addr = encodeURIComponent(document.getElementById("mem-addr").value.trim() || "0x80000000");
+  const disAddr = disasmFollow ? "" : encodeURIComponent(document.getElementById("disasm-addr").value.trim());
+  return `ver=${verArg}&delta=${deltaArg}&uart_from=${uartSeq}&mem_addr=${addr}&mem_len=256&mem_virt=${memVirt ? 1 : 0}&disasm_addr=${disAddr}&disasm_virt=${disasmVirt ? 1 : 0}`;
+}
+
 async function refreshState(force = false) {
   if (inFlight && !force) return;
   inFlight = true;
   try {
-    const verArg = force ? 0 : clientVer;
-    const addr = encodeURIComponent(document.getElementById("mem-addr").value.trim() || "0x80000000");
-    const disAddr = disasmFollow ? "" : encodeURIComponent(document.getElementById("disasm-addr").value.trim());
-    const r = await fetch(`/api/state?ver=${verArg}&uart_from=${uartSeq}&mem_addr=${addr}&mem_len=256&mem_virt=${memVirt ? 1 : 0}&disasm_addr=${disAddr}&disasm_virt=${disasmVirt ? 1 : 0}`);
+    const r = await fetch("/api/state?" + buildQuery(force));
     if (r.ok) {
       const data = await r.json();
       renderState(data);
@@ -863,13 +978,33 @@ async function refreshState(force = false) {
   inFlight = false;
 }
 
-async function pollLoop() {
-  clearTimeout(pollTimer);
-  await refreshState(false);
-  pollTimer = setTimeout(pollLoop, pollDelayMs);
+function reconnectStream() {
+  if (!window.EventSource) return;
+  if (sse) { try { sse.close(); } catch (_) {} }
+  sse = new EventSource("/api/stream?" + buildQuery(true));
+  sse.addEventListener("state", (ev) => {
+    try { renderState(JSON.parse(ev.data)); } catch (_) {}
+    patchText("sseTxt", "pill-sse", "● SSE");
+  });
+  sse.onerror = () => {
+    patchText("sseTxt", "pill-sse", "POLL");
+    if (!pollTimer) pollTimer = setTimeout(pollLoop, pollDelayMs);
+  };
 }
 
-refreshState(true).then(() => { pollTimer = setTimeout(pollLoop, pollDelayMs); });
+async function pollLoop() {
+  clearTimeout(pollTimer);
+  pollTimer = null;
+  if (!sse || sse.readyState === 2) {
+    await refreshState(false);
+    pollTimer = setTimeout(pollLoop, pollDelayMs);
+  }
+}
+
+refreshState(true).then(() => {
+  if (window.EventSource) reconnectStream();
+  else pollTimer = setTimeout(pollLoop, pollDelayMs);
+});
 </script>
 </body>
 </html>

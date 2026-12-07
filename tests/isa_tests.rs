@@ -22,9 +22,11 @@ use rv32ima_rs::elf;
 use rv32ima_rs::ext::{CoverageMap, CustomDemoExt, OPCODE_CUSTOM0};
 use rv32ima_rs::fdt::{self, FdtConfig};
 use rv32ima_rs::fpu;
+use rv32ima_rs::fuzz::{FuzzConfig, FuzzOutcome, FuzzerEngine};
 use rv32ima_rs::gdb;
 use rv32ima_rs::mmu::{AccessType, Mmu};
 use rv32ima_rs::pmp::Pmp;
+use rv32ima_rs::profile::CallProfiler;
 use rv32ima_rs::replay::{ReplayTape, TimeTravelEngine};
 use rv32ima_rs::rvc;
 use rv32ima_rs::slirp::{self, NetMode, GATEWAY_IP, GATEWAY_MAC, GUEST_IP, GUEST_MAC};
@@ -3861,4 +3863,261 @@ fn phase_f_jit_tail_chain_bare_sv32_and_smc_parity() {
     assert_eq!(sv_cpu.reg(10), sv_expected);
     assert_eq!(sv_cpu.reg(15), sv_expected);
     assert_eq!(sv_cpu.bus.read32(RAM_BASE + 0x10_000).unwrap(), sv_expected);
+}
+
+#[test]
+fn phase_h_cow_snapshot_fuzzer_finds_crash_and_saves_repro_bundle() {
+    // Harness at RAM_BASE (a0 = input buffer ptr):
+    // +0x00: lbu t0, 0(a0)
+    // +0x04: li  t1, 0x42
+    // +0x08: bne t0, t1, +0x18 (to stop @ +0x20)
+    // +0x0c: lbu t0, 1(a0)
+    // +0x10: li  t1, 0x55
+    // +0x14: bne t0, t1, +0x0c (to stop @ +0x20)
+    // +0x18: lw  x0, 0(x0)     (LoadAccessFault crash!)
+    // +0x1c: j   0
+    // +0x20: j   0             (clean stop_pc)
+    let prog = [
+        enc_i(0, 10, 4, 5, 0x03),   // lbu t0, 0(a0)
+        enc_i(0x42, 0, 0, 6, 0x13), // li t1, 0x42
+        enc_b(24, 6, 5, 1),         // bne t0, t1, +0x18 -> +0x20
+        enc_i(1, 10, 4, 5, 0x03),   // lbu t0, 1(a0)
+        enc_i(0x55, 0, 0, 6, 0x13), // li t1, 0x55
+        enc_b(12, 6, 5, 1),         // bne t0, t1, +0x0c -> +0x20
+        enc_i(0, 0, 2, 0, 0x03),    // lw zero, 0(zero) -> trap LoadAccessFault (cause=5)
+        enc_j(0, 0),                // +0x1c
+        enc_j(0, 0),                // +0x20 stop_pc
+    ];
+    let (cpu, _) = make_cpu(&prog);
+    let mut machine = Machine {
+        harts: vec![cpu.hart],
+        bus: cpu.bus,
+    };
+
+    let tmp = std::env::temp_dir().join("ferris_v_phase_h_fuzz_test");
+    let _ = fs::remove_dir_all(&tmp);
+    let cfg = FuzzConfig {
+        ram_addr: Some(RAM_BASE + 0x1_0000),
+        addr_reg: Some(10),
+        len_reg: Some(11),
+        stop_pc: Some(RAM_BASE + 0x20),
+        max_input_len: 32,
+        max_steps: 256,
+        iterations: Some(300),
+        seed: 1337,
+        out_dir: Some(tmp.clone()),
+        ..Default::default()
+    };
+
+    let mut fuzzer = FuzzerEngine::new(&mut machine, cfg, vec![vec![0x00, 0x00]]).unwrap();
+    let stats = fuzzer.run_campaign(&mut machine, None);
+    assert!(stats.unique_edges >= 1, "expected recorded branch edges");
+    assert_eq!(stats.iterations, 300);
+
+    // Explicitly exercise coverage plateau & exact crash discovery -> repro bundle check.
+    assert!(matches!(
+        fuzzer.run_one(&mut machine, &[0x42, 0x00]),
+        FuzzOutcome::Ok { .. }
+    ));
+    let crash = fuzzer.run_one(&mut machine, &[0x42, 0x55]);
+    match crash {
+        FuzzOutcome::Crash { cause, pc, .. } => {
+            assert_eq!(cause, 5, "expected LoadAccessFault cause 5");
+            assert_eq!(pc, RAM_BASE + 0x18);
+        }
+        other => panic!("expected Crash outcome, got {other:?}"),
+    }
+
+    let bundles = rv32ima_rs::fuzz::list_crash_bundles(&tmp);
+    assert!(!bundles.is_empty(), "expected saved crash triage bundle");
+    let crash_dir = tmp.join("crashes").join(&bundles[0].0);
+    assert!(crash_dir.join("input.bin").exists());
+    assert!(crash_dir.join("state.snap").exists());
+    assert!(crash_dir.join("seed.snap").exists());
+    assert!(crash_dir.join("repro.rec").exists());
+    assert!(crash_dir.join("meta.json").exists());
+
+    // Reload `seed.snap` + `repro.rec` and verify exact deterministic crash replay.
+    let mut rep_machine = Machine::new(Bus::new(), 1);
+    snapshot::load_machine_snapshot(&mut rep_machine, crash_dir.join("seed.snap")).unwrap();
+    rep_machine.bus.recorder = ReplayTape::load_file(crash_dir.join("repro.rec")).unwrap();
+    rep_machine.harts[0].coverage = None;
+    for _ in 0..32 {
+        if rep_machine.harts[0].csr.mcause != 0 {
+            break;
+        }
+        rep_machine.step_hart(0);
+    }
+    assert_eq!(rep_machine.harts[0].csr.mcause, 5);
+    assert_eq!(rep_machine.harts[0].csr.mepc, RAM_BASE + 0x18);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn phase_h_profiler_flamegraph_and_symbol_resolution() {
+    // main (+0x00): calls helper (+0x10) 4 times then halts (+0x0c)
+    // +0x00: li s0, 4
+    // +0x04: jal ra, +0x0c (helper @ +0x10)
+    // +0x08: addi s0, s0, -1
+    // +0x0c: bne s0, zero, -8 (+0x04)
+    // +0x10..: wait place halt at +0x10 and helper at +0x20:
+    let prog = [
+        enc_i(4, 0, 0, 8, 0x13),  // +0x00: li s0, 4
+        enc_j(0x1c, 1),           // +0x04: jal ra, +0x20
+        enc_i(-1, 8, 0, 8, 0x13), // +0x08: addi s0, s0, -1
+        enc_b(-8, 0, 8, 1),       // +0x0c: bne s0, x0, +0x04
+        enc_j(0, 0),              // +0x10: halt loop
+        0,
+        0,
+        0,
+        // +0x20: helper: loop 3 iterations then return
+        enc_i(3, 0, 0, 5, 0x13),  // +0x20: li t0, 3
+        enc_i(-1, 5, 0, 5, 0x13), // +0x24: addi t0, t0, -1
+        enc_b(-4, 0, 5, 1),       // +0x28: bne t0, x0, +0x24
+        enc_i(0, 1, 0, 0, 0x67),  // +0x2c: jalr x0, 0(ra)
+    ];
+    let (mut cpu, _) = make_cpu(&prog);
+    cpu.bus.symbols = elf::parse_symbol_map("80000000 T main\n80000020 T hot_helper\n");
+    cpu.hart.profiler = Some(Box::new(CallProfiler::new(1)));
+    cpu.run_steps(120);
+
+    let prof = cpu.hart.profiler.as_ref().unwrap();
+    assert!(prof.total_samples >= 50);
+    let folded = prof.export_folded(&cpu.bus.symbols);
+    assert!(
+        folded.contains("main;hot_helper "),
+        "expected folded call stack 'main;hot_helper' in:\n{folded}"
+    );
+    let hotspots = prof.top_hotspots(&cpu.bus.symbols, 4);
+    assert!(hotspots.iter().any(|h| h.name == "hot_helper"));
+    assert!(hotspots.iter().any(|h| h.name == "main"));
+    let flame = prof.build_flame_nodes(&cpu.bus.symbols, 0.1);
+    assert!(flame.iter().any(|n| n.depth == 0 && n.name == "main"));
+    assert!(flame.iter().any(|n| n.depth == 1 && n.name == "hot_helper"));
+}
+
+#[test]
+fn phase_h_ui_delta_sse_flamegraph_and_crash_load() {
+    let prog = [
+        enc_i(5, 0, 0, 10, 0x13),  // addi a0, x0, 5
+        enc_j(12, 1),              // jal ra, +0x10
+        enc_i(1, 10, 0, 10, 0x13), // addi a0, a0, 1
+        enc_j(0, 0),               // +0x0c halt loop
+        enc_i(2, 10, 0, 10, 0x13), // +0x10 helper
+        enc_i(0, 1, 0, 0, 0x67),   // +0x14 ret
+    ];
+    let (cpu, _) = make_cpu(&prog);
+    let mut machine = Machine {
+        harts: vec![cpu.hart],
+        bus: cpu.bus,
+    };
+    machine.bus.symbols = elf::parse_symbol_map("80000000 T entry\n80000010 T helper_fn\n");
+
+    // Prepare a synthetic crash bundle under a temp --fuzz-out directory.
+    let tmp = std::env::temp_dir().join("ferris_v_phase_h_ui_crash_test");
+    let _ = fs::remove_dir_all(&tmp);
+    let crash_dir = tmp.join("crashes").join("crash_0001_ill_pc_80000000");
+    fs::create_dir_all(&crash_dir).unwrap();
+    fs::write(crash_dir.join("input.bin"), b"ABCD").unwrap();
+    fs::write(
+        crash_dir.join("meta.json"),
+        "{\"id\":1,\"reason\":\"ill\",\"cause\":2,\"pc\":\"0x80000000\",\"tval\":\"0x0\",\"iter\":7,\"input_hex\":\"41424344\"}\n",
+    )
+    .unwrap();
+    snapshot::save_machine_snapshot(&machine, crash_dir.join("state.snap")).unwrap();
+    snapshot::save_machine_snapshot(&machine, crash_dir.join("seed.snap")).unwrap();
+    ReplayTape::record()
+        .save_file(crash_dir.join("repro.rec"))
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let fuzz_arg = tmp.clone();
+    let srv = thread::spawn(move || {
+        ui::serve_machine_ui_listener_with_fuzz(listener, &mut machine, true, Some(&fuzz_arg))
+            .unwrap();
+    });
+
+    // Helper closure for single HTTP requests on fresh connection.
+    let http_get = |path_q: &str| -> String {
+        let mut s = TcpStream::connect(addr).unwrap();
+        let req = format!("GET {path_q} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        resp
+    };
+    let http_post = |body: &str| {
+        let mut s = TcpStream::connect(addr).unwrap();
+        let req = format!(
+            "POST /api/cmd HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+    };
+
+    // 1. Full initial GET /api/state
+    let full_resp = http_get("/api/state?ver=0");
+    assert!(full_resp.contains("\"delta\":false"));
+    assert!(full_resp.contains("\"crashes\":[{\"dir\":\"crash_0001_ill_pc_80000000\""));
+    assert!(full_resp.contains("\"sym\":\"entry\""));
+
+    // Enable profiler + step through helper_fn, then check delta GET + folded export.
+    http_post("{\"cmd\":\"toggle_prof\"}");
+    http_post("{\"cmd\":\"step\",\"n\":6}");
+
+    // Seed baseline inside delta cache, advance once, and verify delta omission works cleanly.
+    let _ = http_get("/api/state?ver=0&delta=1");
+    http_post("{\"cmd\":\"step\",\"n\":1}");
+    let delta_resp = http_get("/api/state?ver=3&delta=1");
+    assert!(delta_resp.contains("\"delta\":true"), "resp={delta_resp}");
+    assert!(
+        !delta_resp.contains("\"pmp\":["),
+        "unchanged pmp array should be omitted in delta JSON"
+    );
+
+    let folded_resp = http_get("/api/profile.folded");
+    assert!(
+        folded_resp.contains("entry;helper_fn "),
+        "folded={folded_resp}"
+    );
+
+    // 2. Test SSE endpoint `/api/stream` pushes initial `event: state` packet.
+    {
+        let mut sse = TcpStream::connect(addr).unwrap();
+        sse.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        sse.write_all(b"GET /api/stream?uart_from=0 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut buf = [0u8; 4096];
+        let mut collected = String::new();
+        for _ in 0..8 {
+            if let Ok(n) = sse.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                collected.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if collected.contains("\n\n") && collected.contains("event: state") {
+                    break;
+                }
+            }
+        }
+        assert!(collected.contains("text/event-stream"));
+        assert!(collected.contains("event: state\ndata: {"));
+    }
+
+    // 3. Test 1-click crash replay load from UI
+    http_post(
+        "{\"cmd\":\"load_crash\",\"dir\":\"crash_0001_ill_pc_80000000\",\"mode\":\"replay\"}",
+    );
+    let after_load = http_get("/api/state?ver=0");
+    assert!(after_load.contains("Loaded crash replay"));
+
+    http_post("{\"cmd\":\"quit\"}");
+    srv.join().unwrap();
+    let _ = fs::remove_dir_all(&tmp);
 }

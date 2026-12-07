@@ -38,8 +38,8 @@ Most RISC-V emulators force a tradeoff: toy single-file interpreters cannot boot
 | **User-mode TCP/UDP/ICMP/DHCP NAT + 9P2000.L** | ✗ | ✗ | External libs | **✓** Built-in pure-Rust SLIRP + VirtIO |
 | **Cached Basic-Block + Opt-in JIT** | ✗ | ✗ | TCG / JIT | **✓** `DecodedBlock` (**86.45 MIPS**) & `--features jit` (**142.94 MIPS**) |
 | **Pluggable Custom ISA (`custom-0..3`) + Coverage** | Hack core | Hack core | Complex | **✓** Safe `IsaExtension` trait + `64 KiB` edge map |
-| **Microsecond CoW Dirty-Page Snapshots** | ✗ | ✗ | Heavy migration | **✓** `CowSnapshot` + `CowTimeline` |
-| **Deterministic Record/Replay + Time-Travel GDB** | ✗ | ✗ | Separate plugins | **✓** `FVREC01` tape + GDB `bs` / `bc` |
+| **Microsecond CoW Dirty-Page Snapshots** | ✗ | ✗ | Heavy migration | **✓** `CowSnapshot` + `CowTimeline` + built-in **`ferris-v fuzz`** |
+| **Deterministic Record/Replay + Time-Travel + Flamegraph** | ✗ | ✗ | Separate plugins | **✓** `FVREC01` tape, GDB `bs`/`bc`, SSE UI, Flamegraph profiler |
 
 ---
 
@@ -52,8 +52,8 @@ Most RISC-V emulators force a tradeoff: toy single-file interpreters cannot boot
   - Machine (`M`), Supervisor (`S`), and User (`U`) modes with full trap delegation, `Sv32` 4 KiB pages + 4 MiB megapages + `ASID` + `G` bit + 3-slot inline micro-TLB, precomputed 16-entry `PMP` (`TOR`/`NA4`/`NAPOT`/`L`), `Sstc` (`stimecmp`), and `Sdtrig` (`tselect`/`tdata1..3`).
 - **Complete VirtIO & System Peripherals (`src/bus.rs`, `src/slirp.rs`, `src/virtio*.rs`)**:
   - `8250/16550` UART (with `Condvar` low-CPU `WFI` sleep and `Ctrl+A` monitor shortcuts), multi-hart `CLINT`, 16-context `PLIC`, `SiFive Test`/`SYSCON`, `Goldfish RTC`, streaming file-backed `virtio-blk` (`INDIRECT` + `FLUSH`), `virtio-rng`, `virtio-9p` (`9P2000.L` host folder sharing), and `virtio-net` with built-in pure-Rust **SLIRP NAT** (Ethernet, ARP, DHCP, ICMP, UDP, TCP + `--net user,hostfwd=...`) and `loopback`.
-- **Research, Fuzzing & Time-Travel Tooling (`src/ext.rs`, `src/cow_snap.rs`, `src/replay.rs`, `src/gdb.rs`)**:
-  - Pluggable `IsaExtension` trait (`custom-0..3` & custom CSRs) + `CustomDemoExt`, `64 KiB` edge-coverage bitmap (`CoverageMap`), `FVSNAP01–03` portable binary snapshots, `CowSnapshot` / `CowTimeline` 4 KiB dirty-page resets, `FVREC01` deterministic I/O recording/replay, and multi-hart GDB RSP (`fpu.xml`, `csr.xml`, `Z1–Z4` watchpoints, `bs`/`bc` reverse debugging).
+- **Research, Fuzzing & Time-Travel Tooling (`src/ext.rs`, `src/cow_snap.rs`, `src/fuzz.rs`, `src/profile.rs`, `src/replay.rs`, `src/gdb.rs`)**:
+  - Pluggable `IsaExtension` trait (`custom-0..3` & custom CSRs) + `CustomDemoExt`, `64 KiB` edge-coverage bitmap (`CoverageMap`), `FVSNAP01–03` portable binary snapshots, `CowSnapshot` / `CowTimeline` 4 KiB dirty-page resets, built-in coverage-guided **`ferris-v fuzz`** micro-fuzzer (saving `.snap` + `.rec` crash triage bundles), symbol-aware **Flamegraph call-stack profiler** (`--profile` / Web UI), **Delta SSE** browser cockpit (`--ui`), `FVREC01` deterministic I/O recording/replay, and multi-hart GDB RSP (`fpu.xml`, `csr.xml`, `Z1–Z4` watchpoints, `bs`/`bc` reverse debugging).
 
 ---
 
@@ -289,6 +289,9 @@ flowchart LR
 | `--ext-b` / `--ext-zicond` | Enable `Zba`/`Zbb`/`Zbs` bit-manipulation and `Zicond` conditional instructions |
 | `--ext-custom` | Enable built-in `CustomDemoExt` on `custom-0` (`mac4`/`crc32c`/`mix` + CSR `0x800`) |
 | `--coverage <path>` | Record 64 KiB edge-coverage bitmap (`CoverageMap`) and write raw map on exit |
+| `--syms <path>` / `--profile <path>` | Load `nm`/`System.map` symbols & export folded Flamegraph stack trace (`--profile-stride N`) |
+| `fuzz ... --fuzz-out <dir>` | Run CoW snapshot-reset micro-fuzzer (`--fuzz-ram`, `--fuzz-uart`, `--fuzz-iters`, `--fuzz-seed`) |
+| `--fuzz-out <dir> --ui <addr>` | Inspect saved fuzz crash bundles (`.snap` + `.rec`) directly in the Web UI |
 | `--strict-align` / `--strict-pmp` | Trap on unaligned RAM accesses / enforce default-deny PMP before software config |
 | `--no-cache` | Disable decoded instruction cache and basic-block cache |
 | `--trace` / `--log <cats>` | Print disassembled instruction trace / category diagnostics (`trap,irq,mmio,mmu`) |
@@ -309,7 +312,7 @@ flowchart LR
 
 | Check | Scope | Result |
 | :--- | :--- | :--- |
-| **`cargo test`** (default & `--features jit`, Windows & WSL `rustc 1.75.0`) | Integration suite (`tests/isa_tests.rs`) + library doc-test (`src/lib.rs`) | **46 / 46** passed + **1 / 1** doc-test passed |
+| **`cargo test`** (default & `--features jit`, Windows & WSL `rustc 1.75.0`) | Integration suite (`tests/isa_tests.rs`) + library doc-test (`src/lib.rs`) | **49 / 49** passed + **1 / 1** doc-test passed |
 | **`cargo clippy --all-targets -- -D warnings`** | Strict linting (`default` & `--features jit`, Windows `1.99.1` & Linux `1.75.0`) | **0 warnings** |
 | **`cargo fmt --all -- --check`** | Workspace formatting check | **Passed** |
 | **Official `riscv-tests` ISA Suite** | `rv32{ui,um,ua,uc,uf,ud,mi,si}-(p\|v)-*` (`--tohost --ext-c --ext-d`) | **180 / 180** ELFs passed |
