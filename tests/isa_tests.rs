@@ -6,16 +6,18 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use rv32ima_rs::bus::{
-    Bus, MachineKind, CLINT_BASE, PLIC_BASE, RAM_BASE, RTC_BASE, SIFIVE_TEST_BASE, SYSCON_BASE,
-    SYSCON_POWEROFF, SYSCON_REBOOT, UART_BASE, VIRTIO_9P_BASE, VIRTIO_BASE, VIRTIO_NET_BASE,
-    VIRTIO_RNG_BASE, VIRT_CLINT_BASE,
+    Bus, MachineKind, CLINT_BASE, PLIC_BASE, RAM_BASE, RTC_BASE, SIFIVE_TEST_BASE, SIMPLEFB_BASE,
+    SYSCON_BASE, SYSCON_POWEROFF, SYSCON_REBOOT, UART_BASE, VIRTIO_9P_BASE, VIRTIO_BASE,
+    VIRTIO_GPU_BASE, VIRTIO_INPUT_BASE, VIRTIO_NET_BASE, VIRTIO_RNG_BASE, VIRT_CLINT_BASE,
 };
 use rv32ima_rs::cow_snap::{CowSnapshot, CowTimeline};
 use rv32ima_rs::cpu::{Cpu, Machine, PRIV_MACHINE, PRIV_SUPERVISOR, PRIV_USER};
+use rv32ima_rs::cpu64::{Cpu64, Machine64};
 use rv32ima_rs::csr::{
     addr as csr_addr, MCONTROL_EXEC, MCONTROL_LOAD, MENVCFGH_STCE, MIP_SEIP, MIP_STIP,
     MSTATUS_FS_DIRTY, MSTATUS_FS_MASK, MSTATUS_TSR, MSTATUS_TVM, MSTATUS_TW,
 };
+use rv32ima_rs::csr64::{SATP64_MODE_SHIFT, SATP64_MODE_SV39, SATP64_MODE_SV48};
 use rv32ima_rs::decode;
 use rv32ima_rs::disasm;
 use rv32ima_rs::elf;
@@ -24,6 +26,7 @@ use rv32ima_rs::fdt::{self, FdtConfig};
 use rv32ima_rs::fpu;
 use rv32ima_rs::fuzz::{FuzzConfig, FuzzOutcome, FuzzerEngine};
 use rv32ima_rs::gdb;
+use rv32ima_rs::gpu::{EV_KEY, EV_SYN};
 use rv32ima_rs::mmu::{AccessType, Mmu};
 use rv32ima_rs::pmp::Pmp;
 use rv32ima_rs::profile::CallProfiler;
@@ -1266,6 +1269,7 @@ fn fdt_auto_generates_valid_mini_and_virt_dtbs() {
         has_net: true,
         bootargs: Some("console=ttyS0 root=/dev/vda rw"),
         initrd: Some((0x8300_0000, 0x8310_0000)),
+        ..Default::default()
     });
     // Verify FDT v17 header magic and totalsize
     assert_eq!(
@@ -1300,6 +1304,7 @@ fn fdt_auto_generates_valid_mini_and_virt_dtbs() {
         has_net: false,
         bootargs: None,
         initrd: None,
+        ..Default::default()
     });
     assert_eq!(
         u32::from_be_bytes(dtb_mini[0..4].try_into().unwrap()),
@@ -2228,6 +2233,7 @@ fn smp_multi_hart_ipi_lr_sc_plic_snapshot_fdt_and_gdb() {
         has_net: false,
         bootargs: None,
         initrd: None,
+        ..Default::default()
     });
     for node in [b"cpu@0", b"cpu@1", b"cpu@2", b"cpu@3"] {
         assert!(dtb.windows(5).any(|w| w == node));
@@ -4360,4 +4366,500 @@ fn phase_i_ui_cid_isolated_delta_and_fuzz_outputs() {
 
     http_post("{\"cmd\":\"quit\"}");
     srv.join().unwrap();
+}
+
+#[test]
+fn phase_g_rv64imafdc_b_zicond_elf64_and_fdt() {
+    let bus = Bus::with_ram_size(4 * 1024 * 1024, Uart8250::new_headless(None, None));
+    let mut cpu = Cpu64::new(bus);
+    cpu.set_enable_c(true);
+    cpu.set_enable_d(true);
+    cpu.set_enable_b(true);
+    cpu.set_enable_zicond(true);
+    cpu.csr.mstatus |= 1 << 13; // Enable FS = Initial
+
+    // Program at 0x8000_0000 exercising RV64I, 6-bit shifts, W-ops, M64, A64, F64/D, B64, Zicond, RVC64
+    let prog: Vec<u32> = vec![
+        enc_u(0x8000_0000, 5, 0x37), // lui t0, 0x80000 -> 0xFFFF_FFFF_8000_0000
+        enc_i(1, 0, 0x0, 6, 0x13),   // li t1, 1
+        enc_i(40, 6, 0x1, 7, 0x13),  // slli t2, t1, 40 -> 1 << 40
+        enc_i(0x400 | 35, 7, 0x5, 8, 0x13), // srai s0, t2, 35 -> 32
+        enc_i(0x7FF, 0, 0x0, 9, 0x1B), // addiw s1, zero, 0x7ff -> 2047
+        enc_r(0x00, 9, 8, 0x0, 10, 0x3B), // addw a0, s0, s1 -> 2079
+        enc_i(0x6B8, 7, 0x5, 11, 0x13), // rev8 a1, t2 -> bswap(1<<40) = 1<<16 = 0x10000
+        enc_i((0x14 << 5) | 45, 0, 0x1, 12, 0x13), // bseti a2, x0, 45 -> 1 << 45
+        enc_i(0x080 | 4, 5, 0x1, 13, 0x1B), // slli.uw a3, t0, 4 -> 0x8_0000_0000
+        enc_i(0x600, 6, 0x1, 14, 0x1B), // clzw a4, t1 -> 31
+        enc_r(0x07, 0, 11, 0x5, 15, 0x33), // czero.eqz a5, a1, x0 -> 0
+        enc_r(0x01, 12, 7, 0x3, 16, 0x33), // mulhu a6, t2, a2 -> (1<<40 * 1<<45) >> 64 = 1<<21
+        enc_r(0x01, 9, 8, 0x0, 17, 0x3B), // mulw a7, s0, s1 -> 32*2047 = 65504
+        // Store 64-bit value at 0x8001_0000, AMOADD.D, LD/SD, LR.D/SC.D
+        enc_u(0x8001_0000, 18, 0x37), // lui s2, 0x80010 (sext if <0x80000000 else need add.uw / zero-ext)
+        enc_r(0x04, 0, 18, 0x0, 18, 0x3B), // add.uw s2, s2, x0 -> 0x0000_0000_8001_0000!
+        enc_s(0, 12, 18, 0x3, 0x23),  // sd a2, 0(s2)
+        enc_r(0x00, 7, 18, 0x3, 19, 0x2F), // amoadd.d s3, t2, (s2) -> s3=(1<<45), mem=(1<<45)+(1<<40)
+        enc_r(0x08, 0, 18, 0x3, 20, 0x2F), // lr.d s4, (s2)
+        enc_r(0x0C, 12, 18, 0x3, 21, 0x2F), // sc.d s5, a2, (s2) -> s5 = 0 (success)
+        enc_i(0, 18, 0x3, 22, 0x03),       // ld s6, 0(s2) -> 1 << 45
+        // RV64D FPU: fcvt.d.l + fcvt.l.d + fmv.x.d
+        enc_r(0x69, 2, 12, 0x0, 1, 0x53), // fcvt.d.l f1, a2
+        enc_r(0x61, 2, 1, 0x1, 23, 0x53), // fcvt.l.d s7, f1 -> 1 << 45
+        // Compressed RVC64 sequence: C.ADDIW s7, 1 (0x2B85 -> sext32 truncates bit 45 to 1) + C.SLLI s7, 33 (0x1B86 -> 1<<33)
+        0x1B86_2B85,
+        enc_j(0, 0),
+    ];
+    for (idx, &w) in prog.iter().enumerate() {
+        cpu.bus.write32(RAM_BASE + (idx as u32) * 4, w).unwrap();
+    }
+    cpu.run_steps(200);
+
+    assert_eq!(cpu.reg(5), 0xFFFF_FFFF_8000_0000);
+    assert_eq!(cpu.reg(7), 1u64 << 40);
+    assert_eq!(cpu.reg(8), 32);
+    assert_eq!(cpu.reg(10), 2079);
+    assert_eq!(cpu.reg(11), 0x1_0000);
+    assert_eq!(cpu.reg(12), 1u64 << 45);
+    assert_eq!(cpu.reg(13), 0x8_0000_0000);
+    assert_eq!(cpu.reg(14), 31);
+    assert_eq!(cpu.reg(15), 0);
+    assert_eq!(cpu.reg(16), 1u64 << 21);
+    assert_eq!(cpu.reg(17), 65504);
+    assert_eq!(cpu.reg(19), 1u64 << 45);
+    assert_eq!(cpu.reg(20), (1u64 << 45) + (1u64 << 40));
+    assert_eq!(cpu.reg(21), 0);
+    assert_eq!(cpu.reg(22), 1u64 << 45);
+    assert_eq!(cpu.reg(23), 1u64 << 33);
+
+    // Verify synthetic ELF64 loader + 64-bit tohost termination
+    let mut elf64 = vec![0u8; 0x300];
+    elf64[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+    elf64[4] = 2; // ELFCLASS64
+    elf64[5] = 1; // ELFDATA2LSB
+    elf64[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    elf64[18..20].copy_from_slice(&0xF3u16.to_le_bytes()); // EM_RISCV
+    elf64[24..32].copy_from_slice(&(RAM_BASE as u64).to_le_bytes()); // e_entry
+    elf64[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+    elf64[40..48].copy_from_slice(&120u64.to_le_bytes()); // e_shoff
+    elf64[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+    elf64[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+    elf64[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+    elf64[60..62].copy_from_slice(&3u16.to_le_bytes()); // e_shnum
+                                                        // Phdr @ 64: PT_LOAD from offset 0x200 -> RAM_BASE
+    let ph = 64;
+    elf64[ph..ph + 4].copy_from_slice(&1u32.to_le_bytes());
+    elf64[ph + 8..ph + 16].copy_from_slice(&0x200u64.to_le_bytes());
+    elf64[ph + 16..ph + 24].copy_from_slice(&(RAM_BASE as u64).to_le_bytes());
+    elf64[ph + 24..ph + 32].copy_from_slice(&(RAM_BASE as u64).to_le_bytes());
+    elf64[ph + 32..ph + 40].copy_from_slice(&16u64.to_le_bytes());
+    elf64[ph + 40..ph + 48].copy_from_slice(&16u64.to_le_bytes());
+    // Shdr[1] @ 120+64=184: SHT_SYMTAB (off=0x220, size=24, link=2, entsize=24)
+    let sh1 = 184;
+    elf64[sh1 + 4..sh1 + 8].copy_from_slice(&2u32.to_le_bytes());
+    elf64[sh1 + 24..sh1 + 32].copy_from_slice(&0x220u64.to_le_bytes());
+    elf64[sh1 + 32..sh1 + 40].copy_from_slice(&24u64.to_le_bytes());
+    elf64[sh1 + 40..sh1 + 44].copy_from_slice(&2u32.to_le_bytes());
+    elf64[sh1 + 56..sh1 + 64].copy_from_slice(&24u64.to_le_bytes());
+    // Shdr[2] @ 248: STRTAB (off=0x240, size=16)
+    let sh2 = 248;
+    elf64[sh2 + 4..sh2 + 8].copy_from_slice(&3u32.to_le_bytes());
+    elf64[sh2 + 24..sh2 + 32].copy_from_slice(&0x240u64.to_le_bytes());
+    elf64[sh2 + 32..sh2 + 40].copy_from_slice(&16u64.to_le_bytes());
+    // Code @ 0x200: write 1 to 0x8000_0100 (tohost), j 0
+    let code = [
+        enc_u(0x8000_0000, 10, 0x37),
+        enc_r(0x04, 0, 10, 0x0, 10, 0x3B),
+        enc_i(1, 0, 0x0, 11, 0x13),
+        enc_s(0x100, 11, 10, 0x3, 0x23), // sd a1, 0x100(a0)
+    ];
+    for (i, w) in code.iter().enumerate() {
+        elf64[0x200 + i * 4..0x204 + i * 4].copy_from_slice(&w.to_le_bytes());
+    }
+    // Sym "tohost" -> RAM_BASE + 0x100
+    elf64[0x220..0x224].copy_from_slice(&1u32.to_le_bytes()); // st_name = 1
+    elf64[0x228..0x230].copy_from_slice(&(RAM_BASE as u64 + 0x100).to_le_bytes());
+    elf64[0x241..0x248].copy_from_slice(b"tohost\0");
+
+    assert!(elf::is_elf64(&elf64));
+    let mut b2 = Bus::with_ram_size(1024 * 1024, Uart8250::new_headless(None, None));
+    let info = elf::load_elf64(&mut b2, &elf64).unwrap();
+    assert_eq!(info.entry, RAM_BASE as u64);
+    assert_eq!(info.tohost_addr, Some(RAM_BASE as u64 + 0x100));
+    b2.tohost_addr64 = info.tohost_addr;
+    let mut c2 = Cpu64::new(b2);
+    c2.set_enable_b(true);
+    c2.run_steps(20);
+    assert_eq!(c2.bus.tohost_value64, Some(1));
+
+    // RV64 Sv39 / Sv48 + GPU DTBs
+    let dtb39 = fdt::generate_dtb(&FdtConfig {
+        machine: MachineKind::Virt,
+        is_rv64: true,
+        mmu_sv48: false,
+        enable_c: true,
+        enable_d: true,
+        has_gpu: true,
+        ..Default::default()
+    });
+    assert!(dtb39.windows(9).any(|w| w == b"rv64imafd"));
+    assert!(dtb39.windows(10).any(|w| w == b"riscv,sv39"));
+    assert!(dtb39.windows(18).any(|w| w == b"simple-framebuffer"));
+
+    let dtb48 = fdt::generate_dtb(&FdtConfig {
+        machine: MachineKind::Virt,
+        is_rv64: true,
+        mmu_sv48: true,
+        ..Default::default()
+    });
+    assert!(dtb48.windows(10).any(|w| w == b"riscv,sv48"));
+}
+
+#[test]
+fn phase_g_rv64_sv39_sv48_mmu_pmp64_and_gdb64() {
+    let mut m = Machine64::new(
+        Bus::with_ram_size(2 * 1024 * 1024, Uart8250::new_headless(None, None)),
+        1,
+    );
+    let ram = RAM_BASE as u64;
+    // Build Sv39 3-level PT mapping canonical VA 0xFFFF_FFFF_C000_0000 -> 0x8000_0000 (4 KiB leaf + 1 GiB kernel gigapage at VPN[2]=511 -> PPN=0x80000)
+    // Wait: PPN of 0x8000_0000 is 0x80000; 1 GiB aligned means low 18 bits of PPN must be 0 -> 0x80000 & 0x3_FFFF == 0! Exact 1 GiB boundary!
+    let l2_pa = ram + 0x2000;
+    let l1_pa = ram + 0x3000;
+    let l0_pa = ram + 0x4000;
+    // Sv39 VPN[2]=511 (0xFFFF_FFFF_C000_0000 bits[38:30]=511): leaf R|W|X|A|D|V at PPN=0x80000
+    let giga_pte = (0x80000u64 << 10) | 0xCF;
+    m.bus.write64(l2_pa + 511 * 8, giga_pte).unwrap();
+    // Sv39 VPN[2]=2 (0x8000_0000..): pointer to l1_pa, l1[0] -> l0_pa, l0[0] -> PA 0x8000_0000 (code), l0[1] -> PA 0x8000_1000 (S-mode R/W/X data)
+    m.bus
+        .write64(l2_pa + 2 * 8, ((l1_pa >> 12) << 10) | 0x01)
+        .unwrap();
+    m.bus.write64(l1_pa, ((l0_pa >> 12) << 10) | 0x01).unwrap();
+    m.bus.write64(l0_pa, ((ram >> 12) << 10) | 0xCF).unwrap();
+    m.bus
+        .write64(l0_pa + 8, (((ram + 0x1000) >> 12) << 10) | 0xCF)
+        .unwrap();
+
+    // Test Sv39 via Mmu64 directly + via S-mode CPU execution
+    let satp39 = (SATP64_MODE_SV39 << SATP64_MODE_SHIFT) | (l2_pa >> 12);
+    let canon_hi = 0xFFFF_FFFF_C000_0040u64;
+    let pa_hi = m.harts[0]
+        .mmu
+        .translate_checked(
+            canon_hi,
+            AccessType::Load,
+            PRIV_SUPERVISOR,
+            0,
+            satp39,
+            &mut m.bus.ram,
+            None,
+        )
+        .unwrap();
+    assert_eq!(pa_hi, ram + 0x40);
+
+    // Non-canonical VA (bit 38 = 0, bit 40 = 1) must raise LoadPageFault!
+    let bad_va = 0x0000_0100_0000_0000u64;
+    let err = m.harts[0].mmu.translate_checked(
+        bad_va,
+        AccessType::Load,
+        PRIV_SUPERVISOR,
+        0,
+        satp39,
+        &mut m.bus.ram,
+        None,
+    );
+    assert!(matches!(err, Err(rv32ima_rs::trap::Trap64::LoadPageFault(v)) if v == bad_va));
+
+    // Build Sv48 4-level PT: PML4 @ 0x8000_5000, index 256 (canonical VA 0xFFFF_8000_0000_1040 -> sign-extended bit 47 = 1, VPN[3]=256)
+    // Wait: for 512 GiB terapage at VPN[3]=256, PPN[2..0] (27 bits) must be 0. Instead point PML4[256] -> l2_pa -> l1_pa -> l0_pa -> 0x8000_1000!
+    let l3_pa = ram + 0x5000;
+    let l2_48 = ram + 0x6000;
+    m.bus
+        .write64(l3_pa + 256 * 8, ((l2_48 >> 12) << 10) | 0x01)
+        .unwrap();
+    m.bus.write64(l2_48, ((l1_pa >> 12) << 10) | 0x01).unwrap();
+    let satp48 = (SATP64_MODE_SV48 << SATP64_MODE_SHIFT) | (l3_pa >> 12);
+    let va48 = 0xFFFF_8000_0000_1040u64;
+    let pa48 = m.harts[0]
+        .mmu
+        .translate_checked(
+            va48,
+            AccessType::Store,
+            PRIV_SUPERVISOR,
+            0,
+            satp48,
+            &mut m.bus.ram,
+            None,
+        )
+        .unwrap();
+    assert_eq!(pa48, ram + 0x1040);
+
+    // Non-canonical bit-47 fault in Sv48
+    let bad48 = 0x0000_8000_0000_0000u64;
+    assert!(m.harts[0]
+        .mmu
+        .translate_checked(
+            bad48,
+            AccessType::Load,
+            PRIV_SUPERVISOR,
+            0,
+            satp48,
+            &mut m.bus.ram,
+            None
+        )
+        .is_err());
+
+    // Execute instruction in S-mode under Sv39 + PMP64
+    m.bus.write64(ram + 0x1040, 0xCAFE_BABE_1234_5678).unwrap();
+    m.bus
+        .write32(RAM_BASE, enc_i(0x13, 0, 0, 10, 0x13))
+        .unwrap(); // placeholder overwritten below:
+                   // Use ld a0, 0x1040(x0)... load base in a1 first: lui a1, 0x80001; add.uw a1, a1, x0; ld a0, 0x40(a1)
+    let s_prog = [
+        enc_u(0x8000_1000, 11, 0x37),
+        enc_r(0x04, 0, 11, 0x0, 11, 0x3B),
+        enc_i(0x40, 11, 0x3, 10, 0x03),
+        enc_i(1, 10, 0x0, 10, 0x13),
+        enc_j(0, 0),
+    ];
+    for (idx, w) in s_prog.iter().enumerate() {
+        m.bus.write32(RAM_BASE + (idx as u32) * 4, *w).unwrap();
+    }
+    m.harts[0].enable_b = true;
+    m.harts[0].priv_mode = PRIV_SUPERVISOR;
+    m.harts[0].csr.satp = satp39;
+    m.harts[0].pc = 0x8000_0000;
+    // Allow S-mode RWX over [0x8000_0000, 0x8020_0000) via PMP0 (NAPOT)
+    let pmp_napot = ((0x8000_0000u64) >> 2) | ((2 * 1024 * 1024u64 / 8) - 1);
+    m.harts[0].csr.pmp.write_addr64(0, pmp_napot);
+    m.harts[0].csr.pmp.write_cfg64(0, 0x1F); // NAPOT + R|W|X
+
+    m.run_round(4);
+    assert_eq!(m.harts[0].reg(10), 0xCAFE_BABE_1234_5679);
+
+    // GDB RSP 64-bit integration check (`target.xml` = riscv:rv64, 64-bit `g` regs, `s` step, `m` virtual mem)
+    m.harts[0].pc = 0x8000_0000;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client = TcpStream::connect(addr).unwrap();
+    let (server_stream, _) = listener.accept().unwrap();
+    let srv = thread::spawn(move || {
+        gdb::serve_machine64_stream(&mut m, server_stream).unwrap();
+    });
+
+    let gdb_xfer = |s: &mut TcpStream, cmd: &str| -> String {
+        let csum: u8 = cmd.bytes().fold(0u8, |a, b| a.wrapping_add(b));
+        s.write_all(format!("${cmd}#{csum:02x}").as_bytes())
+            .unwrap();
+        let mut buf = [0u8; 4096];
+        let mut acc = Vec::new();
+        loop {
+            let n = s.read(&mut buf).unwrap();
+            if n == 0 {
+                return String::new();
+            }
+            acc.extend_from_slice(&buf[..n]);
+            let st = String::from_utf8_lossy(&acc);
+            if let (Some(d), Some(h)) = (st.find('$'), st.rfind('#')) {
+                if st.len() >= h + 3 {
+                    return st[d + 1..h].to_string();
+                }
+            }
+        }
+    };
+
+    let mut c = client;
+    let txml = gdb_xfer(&mut c, "qXfer:features:read:target.xml:0,200");
+    assert!(txml.contains("riscv:rv64"));
+    let gregs = gdb_xfer(&mut c, "g");
+    assert_eq!(gregs.len(), 33 * 16);
+    let step_r = gdb_xfer(&mut c, "s");
+    assert_eq!(step_r, "S05");
+    let vmem = gdb_xfer(&mut c, &format!("m{canon_hi:x},4"));
+    assert_eq!(vmem.len(), 8);
+    let _ = gdb_xfer(&mut c, "k");
+    srv.join().unwrap();
+}
+
+#[test]
+fn phase_g_simplefb_virtio_gpu_input_and_ui_canvas() {
+    let mut bus = Bus::with_ram_size(2 * 1024 * 1024, Uart8250::new_headless(None, None));
+    bus.enable_gpu(640, 480);
+
+    // 1. SimpleFB direct pixel coherence ([B, G, R, A] -> [R, G, B, 255])
+    bus.write32(SIMPLEFB_BASE + 8, 0x00AA_5511).unwrap();
+    assert_eq!(&bus.display.fb[8..12], &[0xAA, 0x55, 0x11, 0xFF]);
+
+    // 2. VirtIO-GPU 2D pipeline via queue 0 MMIO descriptors
+    let ram = RAM_BASE;
+    let desc_gpu = ram + 0x1_0000;
+    let avail_gpu = ram + 0x1_1000;
+    let used_gpu = ram + 0x1_2000;
+    let req_pa = ram + 0x2_0000;
+    let resp_pa = ram + 0x2_1000;
+    let pix_pa = ram + 0x4_0000;
+
+    // Helper: write VirtIO-GPU controlq request + kick + verify OK response
+    let setup_virtq = |bus: &mut Bus, base: u32, q_sel: u32, d: u32, a: u32, u: u32| {
+        bus.write32(base + 0x070, 0).unwrap(); // reset
+        bus.write32(base + 0x070, 7).unwrap(); // ACK | DRIVER | DRIVER_OK
+        bus.write32(base + 0x030, q_sel).unwrap();
+        bus.write32(base + 0x038, 16).unwrap();
+        bus.write32(base + 0x080, d).unwrap();
+        bus.write32(base + 0x090, a).unwrap();
+        bus.write32(base + 0x0A0, u).unwrap();
+        bus.write32(base + 0x044, 1).unwrap();
+    };
+    let push_gpu_cmd = |bus: &mut Bus, idx_seq: u16, req: &[u8], resp_len: u32| {
+        for (i, &b) in req.iter().enumerate() {
+            bus.write8(req_pa + i as u32, b).unwrap();
+        }
+        // desc 0: readable cmd
+        bus.write64(desc_gpu as u64, req_pa as u64).unwrap();
+        bus.write32(desc_gpu + 8, req.len() as u32).unwrap();
+        bus.write16(desc_gpu + 12, 1).unwrap(); // NEXT
+        bus.write16(desc_gpu + 14, 1).unwrap();
+        // desc 1: writable resp
+        bus.write64((desc_gpu + 16) as u64, resp_pa as u64).unwrap();
+        bus.write32(desc_gpu + 24, resp_len).unwrap();
+        bus.write16(desc_gpu + 28, 2).unwrap(); // WRITE
+        bus.write16(desc_gpu + 30, 0).unwrap();
+
+        let slot = (idx_seq % 16) as u32;
+        bus.write16(avail_gpu + 4 + slot * 2, 0).unwrap();
+        bus.write16(avail_gpu + 2, idx_seq + 1).unwrap();
+        bus.write32(VIRTIO_GPU_BASE + 0x050, 0).unwrap(); // notify queue 0
+    };
+
+    setup_virtq(&mut bus, VIRTIO_GPU_BASE, 0, desc_gpu, avail_gpu, used_gpu);
+
+    // GET_DISPLAY_INFO (0x0100)
+    let mut cmd = [0u8; 24];
+    cmd[0..4].copy_from_slice(&0x0100u32.to_le_bytes());
+    push_gpu_cmd(&mut bus, 0, &cmd, 24 + 16 * 24);
+    assert_eq!(bus.read32(resp_pa).unwrap(), 0x1101); // RESP_OK_DISPLAY_INFO
+    assert_eq!(bus.read32(resp_pa + 32).unwrap(), 640);
+    assert_eq!(bus.read32(resp_pa + 36).unwrap(), 480);
+
+    // RESOURCE_CREATE_2D (id=1, fmt=1 B8G8R8A8, 4x4)
+    let mut create = [0u8; 40];
+    create[0..4].copy_from_slice(&0x0101u32.to_le_bytes());
+    create[24..28].copy_from_slice(&1u32.to_le_bytes());
+    create[28..32].copy_from_slice(&1u32.to_le_bytes());
+    create[32..36].copy_from_slice(&4u32.to_le_bytes());
+    create[36..40].copy_from_slice(&4u32.to_le_bytes());
+    push_gpu_cmd(&mut bus, 1, &create, 24);
+    assert_eq!(bus.read32(resp_pa).unwrap(), 0x1100);
+
+    // Paint green-ish pixel [B=0x33, G=0xEE, R=0x22, A=0xFF] = 0xFF22_EE33 at (0,0) of resource 1 backing
+    bus.write32(pix_pa, 0xFF22_EE33).unwrap();
+    let mut attach = [0u8; 48];
+    attach[0..4].copy_from_slice(&0x0106u32.to_le_bytes());
+    attach[24..28].copy_from_slice(&1u32.to_le_bytes());
+    attach[28..32].copy_from_slice(&1u32.to_le_bytes()); // nr_entries
+    attach[32..40].copy_from_slice(&(pix_pa as u64).to_le_bytes());
+    attach[40..44].copy_from_slice(&64u32.to_le_bytes());
+    push_gpu_cmd(&mut bus, 2, &attach, 24);
+    assert_eq!(bus.read32(resp_pa).unwrap(), 0x1100);
+
+    let mut xfer = [0u8; 56];
+    xfer[0..4].copy_from_slice(&0x0105u32.to_le_bytes());
+    xfer[32..36].copy_from_slice(&4u32.to_le_bytes());
+    xfer[36..40].copy_from_slice(&4u32.to_le_bytes());
+    xfer[48..52].copy_from_slice(&1u32.to_le_bytes());
+    push_gpu_cmd(&mut bus, 3, &xfer, 24);
+    assert_eq!(bus.read32(resp_pa).unwrap(), 0x1100);
+
+    let mut scan = [0u8; 48];
+    scan[0..4].copy_from_slice(&0x0103u32.to_le_bytes());
+    scan[32..36].copy_from_slice(&4u32.to_le_bytes());
+    scan[36..40].copy_from_slice(&4u32.to_le_bytes());
+    scan[44..48].copy_from_slice(&1u32.to_le_bytes());
+    push_gpu_cmd(&mut bus, 4, &scan, 24);
+    assert_eq!(bus.read32(resp_pa).unwrap(), 0x1100);
+
+    let mut flush = [0u8; 48];
+    flush[0..4].copy_from_slice(&0x0104u32.to_le_bytes());
+    flush[32..36].copy_from_slice(&4u32.to_le_bytes());
+    flush[36..40].copy_from_slice(&4u32.to_le_bytes());
+    flush[40..44].copy_from_slice(&1u32.to_le_bytes());
+    push_gpu_cmd(&mut bus, 5, &flush, 24);
+    assert_eq!(bus.read32(resp_pa).unwrap(), 0x1100);
+
+    assert_eq!(bus.display.frames_flushed, 1);
+    assert_eq!(&bus.display.fb[0..4], &[0x22, 0xEE, 0x33, 0xFF]);
+    assert_ne!(bus.read32(PLIC_BASE + 0x1000).unwrap() & (1 << 5), 0);
+
+    // 3. VirtIO-Input queue 0 setup + Web UI `/api/fb` & `/api/input` integration on Machine64
+    let desc_in = ram + 0x5_0000;
+    let avail_in = ram + 0x5_1000;
+    let used_in = ram + 0x5_2000;
+    let ev_buf = ram + 0x6_0000;
+    setup_virtq(&mut bus, VIRTIO_INPUT_BASE, 0, desc_in, avail_in, used_in);
+    for slot in 0..4u32 {
+        bus.write64((desc_in + slot * 16) as u64, (ev_buf + slot * 16) as u64)
+            .unwrap();
+        bus.write32(desc_in + slot * 16 + 8, 8).unwrap();
+        bus.write16(desc_in + slot * 16 + 12, 2).unwrap(); // WRITE
+        bus.write16(avail_in + 4 + slot * 2, slot as u16).unwrap();
+    }
+    bus.write16(avail_in + 2, 4).unwrap();
+
+    let mut machine = Machine64::new(bus, 1);
+    machine.harts[0].pc = ram as u64;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+        ui::serve_machine64_ui_listener(listener, &mut machine, true).unwrap();
+        machine
+    });
+
+    let http_req = |req_bytes: &[u8]| -> Vec<u8> {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(req_bytes).unwrap();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).unwrap();
+        buf
+    };
+
+    let state_raw =
+        http_req(b"GET /api/state?ver=0 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    let state_str = String::from_utf8_lossy(&state_raw);
+    assert!(state_str.contains("\"arch\":\"rv64\""));
+    assert!(state_str.contains("\"display\":{\"enabled\":true,\"width\":640,\"height\":480"));
+
+    let fb_raw =
+        http_req(b"GET /api/fb?seq=0 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    let hdr_end = fb_raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let fb_hdr = String::from_utf8_lossy(&fb_raw[..hdr_end]);
+    assert!(fb_hdr.contains("X-Fb-Width: 640"));
+    assert!(fb_hdr.contains("X-Fb-Height: 480"));
+    let rgba = &fb_raw[hdr_end + 4..];
+    assert_eq!(rgba.len(), 640 * 480 * 4);
+    assert_eq!(&rgba[0..4], &[0x22, 0xEE, 0x33, 0xFF]);
+
+    let key_json = "{\"kind\":\"key\",\"code\":30,\"down\":true}";
+    let key_req = format!(
+        "POST /api/input HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        key_json.len(),
+        key_json
+    );
+    let _ = http_req(key_req.as_bytes());
+
+    let quit_json = "{\"cmd\":\"quit\"}";
+    let quit_req = format!(
+        "POST /api/cmd HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        quit_json.len(),
+        quit_json
+    );
+    let _ = http_req(quit_req.as_bytes());
+    let mut machine = srv.join().unwrap();
+
+    // Verify guest evdev packets delivered into ev_buf (KEY_A=30 down, followed by SYN_REPORT)
+    assert_ne!(
+        machine.bus.read32(PLIC_BASE + 0x1000).unwrap() & (1 << 6),
+        0
+    );
+    assert_eq!(machine.bus.read16(ev_buf).unwrap(), EV_KEY);
+    assert_eq!(machine.bus.read16(ev_buf + 2).unwrap(), 30);
+    assert_eq!(machine.bus.read32(ev_buf + 4).unwrap(), 1);
+    assert_eq!(machine.bus.read16(ev_buf + 16).unwrap(), EV_SYN);
 }

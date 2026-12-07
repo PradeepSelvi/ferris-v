@@ -76,6 +76,15 @@ pub fn expand(inst: u16) -> Option<u32> {
 /// Expands a 16-bit RV32C instruction including optional compressed single- (`F`) and
 /// double-precision (`D`) floating-point loads and stores.
 pub fn expand_fd(inst: u16, enable_f: bool, enable_d: bool) -> Option<u32> {
+    expand_impl(inst, enable_f, enable_d, false)
+}
+
+/// Expands a 16-bit RV64C instruction (`C.LD`, `C.SD`, `C.LDSP`, `C.SDSP`, `C.ADDIW`, `C.ADDW`, `C.SUBW`, 6-bit shifts).
+pub fn expand64(inst: u16, enable_f: bool, enable_d: bool) -> Option<u32> {
+    expand_impl(inst, enable_f, enable_d, true)
+}
+
+fn expand_impl(inst: u16, enable_f: bool, enable_d: bool, rv64: bool) -> Option<u32> {
     let op = inst & 0x3;
     let f3 = (inst >> 13) & 0x7;
     let u = inst as u32;
@@ -111,7 +120,11 @@ pub fn expand_fd(inst: u16, enable_f: bool, enable_d: bool) -> Option<u32> {
                 let imm = (((u >> 5) & 0x3) << 6) | (((u >> 10) & 0x7) << 3);
                 Some(enc_i(imm, creg(inst >> 7), 0x3, creg(inst >> 2), 0x07))
             }
-            // C.FLW (RV32 F enabled)
+            // C.LD (RV64) / C.FLW (RV32 F enabled)
+            0b011 if rv64 => {
+                let imm = (((u >> 5) & 0x3) << 6) | (((u >> 10) & 0x7) << 3);
+                Some(enc_i(imm, creg(inst >> 7), 0x3, creg(inst >> 2), 0x03))
+            }
             0b011 if enable_f => {
                 let imm =
                     (((u >> 5) & 0x1) << 6) | (((u >> 10) & 0x7) << 3) | (((u >> 6) & 0x1) << 2);
@@ -131,7 +144,11 @@ pub fn expand_fd(inst: u16, enable_f: bool, enable_d: bool) -> Option<u32> {
                         | 0x27,
                 )
             }
-            // C.FSW (RV32 F enabled)
+            // C.SD (RV64) / C.FSW (RV32 F enabled)
+            0b111 if rv64 => {
+                let imm = (((u >> 5) & 0x3) << 6) | (((u >> 10) & 0x7) << 3);
+                Some(enc_s(imm, creg(inst >> 2), creg(inst >> 7), 0x3))
+            }
             0b111 if enable_f => {
                 let imm =
                     (((u >> 5) & 0x1) << 6) | (((u >> 10) & 0x7) << 3) | (((u >> 6) & 0x1) << 2);
@@ -157,7 +174,15 @@ pub fn expand_fd(inst: u16, enable_f: bool, enable_d: bool) -> Option<u32> {
                 let imm = sext((((u >> 12) & 1) << 5) | ((u >> 2) & 0x1F), 6);
                 Some(enc_i(imm, rd, 0x0, rd, 0x13))
             }
-            // C.JAL (rd = x1) / C.J (rd = x0)
+            // C.ADDIW (RV64) / C.JAL (RV32) / C.J
+            0b001 if rv64 => {
+                let rd = (u >> 7) & 0x1F;
+                if rd == 0 {
+                    return None;
+                }
+                let imm = sext((((u >> 12) & 1) << 5) | ((u >> 2) & 0x1F), 6);
+                Some(enc_i(imm, rd, 0x0, rd, 0x1B))
+            }
             0b001 | 0b101 => {
                 let raw = (((u >> 12) & 1) << 11)
                     | (((u >> 8) & 1) << 10)
@@ -207,17 +232,17 @@ pub fn expand_fd(inst: u16, enable_f: bool, enable_d: bool) -> Option<u32> {
                 let bit12 = (u >> 12) & 1;
                 match sub {
                     0b00 => {
-                        if bit12 != 0 {
+                        if !rv64 && bit12 != 0 {
                             return None;
                         }
-                        let shamt = (u >> 2) & 0x1F;
+                        let shamt = (bit12 << 5) | ((u >> 2) & 0x1F);
                         Some(enc_i(shamt, rdp, 0x5, rdp, 0x13))
                     }
                     0b01 => {
-                        if bit12 != 0 {
+                        if !rv64 && bit12 != 0 {
                             return None;
                         }
-                        let shamt = (u >> 2) & 0x1F;
+                        let shamt = (bit12 << 5) | ((u >> 2) & 0x1F);
                         Some(enc_i(0x400 | shamt, rdp, 0x5, rdp, 0x13))
                     }
                     0b10 => {
@@ -225,10 +250,17 @@ pub fn expand_fd(inst: u16, enable_f: bool, enable_d: bool) -> Option<u32> {
                         Some(enc_i(imm, rdp, 0x7, rdp, 0x13))
                     }
                     0b11 => {
-                        if bit12 != 0 {
-                            return None;
-                        }
                         let rs2p = creg(inst >> 2);
+                        if bit12 != 0 {
+                            if !rv64 {
+                                return None;
+                            }
+                            return match (u >> 5) & 0x3 {
+                                0b00 => Some(enc_r(0x20, rs2p, rdp, 0x0, rdp, 0x3B)), // C.SUBW
+                                0b01 => Some(enc_r(0x00, rs2p, rdp, 0x0, rdp, 0x3B)), // C.ADDW
+                                _ => None,
+                            };
+                        }
                         match (u >> 5) & 0x3 {
                             0b00 => Some(enc_r(0x20, rs2p, rdp, 0x0, rdp, 0x33)), // SUB
                             0b01 => Some(enc_r(0x00, rs2p, rdp, 0x4, rdp, 0x33)), // XOR
@@ -258,11 +290,12 @@ pub fn expand_fd(inst: u16, enable_f: bool, enable_d: bool) -> Option<u32> {
         0b10 => match f3 {
             // C.SLLI
             0b000 => {
-                if ((u >> 12) & 1) != 0 {
+                let bit12 = (u >> 12) & 1;
+                if !rv64 && bit12 != 0 {
                     return None;
                 }
                 let rd = (u >> 7) & 0x1F;
-                let shamt = (u >> 2) & 0x1F;
+                let shamt = (bit12 << 5) | ((u >> 2) & 0x1F);
                 Some(enc_i(shamt, rd, 0x1, rd, 0x13))
             }
             // C.LWSP
@@ -309,7 +342,16 @@ pub fn expand_fd(inst: u16, enable_f: bool, enable_d: bool) -> Option<u32> {
                     (((u >> 2) & 0x7) << 6) | (((u >> 12) & 1) << 5) | (((u >> 5) & 0x3) << 3);
                 Some(enc_i(imm, 2, 0x3, (u >> 7) & 0x1F, 0x07))
             }
-            // C.FLWSP (RV32 F enabled)
+            // C.LDSP (RV64) / C.FLWSP (RV32 F enabled)
+            0b011 if rv64 => {
+                let rd = (u >> 7) & 0x1F;
+                if rd == 0 {
+                    return None;
+                }
+                let imm =
+                    (((u >> 2) & 0x7) << 6) | (((u >> 12) & 1) << 5) | (((u >> 5) & 0x3) << 3);
+                Some(enc_i(imm, 2, 0x3, rd, 0x03))
+            }
             0b011 if enable_f => {
                 let imm =
                     (((u >> 2) & 0x3) << 6) | (((u >> 12) & 1) << 5) | (((u >> 4) & 0x7) << 2);
@@ -328,7 +370,12 @@ pub fn expand_fd(inst: u16, enable_f: bool, enable_d: bool) -> Option<u32> {
                         | 0x27,
                 )
             }
-            // C.FSWSP (RV32 F enabled)
+            // C.SDSP (RV64) / C.FSWSP (RV32 F enabled)
+            0b111 if rv64 => {
+                let rs2 = (u >> 2) & 0x1F;
+                let imm = (((u >> 7) & 0x7) << 6) | (((u >> 10) & 0x7) << 3);
+                Some(enc_s(imm, rs2, 2, 0x3))
+            }
             0b111 if enable_f => {
                 let rs2 = (u >> 2) & 0x1F;
                 let imm = (((u >> 7) & 0x3) << 6) | (((u >> 9) & 0xF) << 2);

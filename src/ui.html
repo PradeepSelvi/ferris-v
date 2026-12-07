@@ -177,6 +177,9 @@
   .kbd-hint { font-size: 10px; color: var(--muted); font-family: var(--mono); }
   .dis-sym { color: #fbbf24; font-size: 10px; background: rgba(245,158,11,0.12); padding: 0 4px; border-radius: 3px; margin-right: 5px; }
   .flame-box { position: relative; background: #070b13; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; margin: 6px 0; min-height: 54px; }
+  .disp-wrap { flex: 1; min-height: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; background: #05080e; padding: 8px; gap: 6px; overflow: auto; }
+  canvas#fb-canvas { border: 1px solid var(--border); border-radius: 6px; max-width: 100%; max-height: 100%; image-rendering: pixelated; background: #0b101b; outline: none; cursor: crosshair; }
+  .disp-wrap canvas#fb-canvas:focus { border-color: var(--accent); box-shadow: 0 0 0 1px rgba(56,189,248,0.35); }
   .flame-bar {
     position: absolute; height: 17px; border-radius: 3px; border: 1px solid rgba(0,0,0,0.45);
     font-family: var(--mono); font-size: 10px; line-height: 15px; padding: 0 4px; color: #0b101b; font-weight: 700;
@@ -346,20 +349,29 @@
       </div>
     </div>
 
-    <!-- Right Column: Interactive ANSI Serial Console -->
+    <!-- Right Column: Interactive ANSI Serial Console + Live Display Canvas -->
     <div class="card">
       <div class="card-hdr">
-        <span>Serial Console <span class="kbd-hint">(UART0 0x1000_0000)</span></span>
+        <div class="tabs">
+          <div class="tab active" onclick="switchRightTab('uart', this)">Serial (UART0)</div>
+          <div class="tab" onclick="switchRightTab('disp', this)">Display <span id="fb-tab-badge" class="kbd-hint">(off)</span></div>
+        </div>
         <div style="display:flex;gap:5px">
           <button class="mini" onclick="sendUartText('\x03')" title="Send Ctrl+C">^C</button>
           <button class="mini" onclick="sendUartText('\x0c')" title="Send Ctrl+L">^L</button>
           <button class="mini" onclick="clearTerminal()">Clear</button>
         </div>
       </div>
-      <div id="uart-term" class="term-wrap" tabindex="0" onkeydown="onTermKey(event)"></div>
-      <div class="term-input-bar">
-        <input id="uart-line" type="text" placeholder="Command + Enter (e.g. uname -a, ls /)" onkeydown="if(event.key==='Enter'){sendUartLine();}" />
-        <button onclick="sendUartLine()">Send ↵</button>
+      <div id="right-uart" style="display:flex;flex-direction:column;flex:1;min-height:0">
+        <div id="uart-term" class="term-wrap" tabindex="0" onkeydown="onTermKey(event)"></div>
+        <div class="term-input-bar">
+          <input id="uart-line" type="text" placeholder="Command + Enter (e.g. uname -a, ls /)" onkeydown="if(event.key==='Enter'){sendUartLine();}" />
+          <button onclick="sendUartLine()">Send ↵</button>
+        </div>
+      </div>
+      <div id="right-disp" class="disp-wrap" style="display:none">
+        <canvas id="fb-canvas" width="640" height="480" tabindex="0"></canvas>
+        <div id="fb-info" class="kbd-hint">Display disabled (start with --gpu or --fb)</div>
       </div>
     </div>
   </div>
@@ -404,11 +416,21 @@ termEl.addEventListener("scroll", () => {
 function hex32(v) { return "0x" + (v >>> 0).toString(16).padStart(8, "0"); }
 
 function switchLeftTab(name, tabEl) {
-  document.querySelectorAll(".tab").forEach(t => t.classList.remove("active"));
+  const hdr = tabEl.parentElement;
+  hdr.querySelectorAll(".tab").forEach(t => t.classList.remove("active"));
   tabEl.classList.add("active");
   ["regs", "csr", "dev", "cov", "prof"].forEach(k => {
     document.getElementById("left-" + k).style.display = (k === name) ? "block" : "none";
   });
+}
+
+function switchRightTab(name, tabEl) {
+  const hdr = tabEl.parentElement;
+  hdr.querySelectorAll(".tab").forEach(t => t.classList.remove("active"));
+  tabEl.classList.add("active");
+  document.getElementById("right-uart").style.display = (name === "uart") ? "flex" : "none";
+  document.getElementById("right-disp").style.display = (name === "disp") ? "flex" : "none";
+  if (name === "disp") fetchFbFrame(true);
 }
 
 function jumpDisasmAddr(addr) {
@@ -680,10 +702,11 @@ function renderState(raw) {
     if (s.exts.b) exts.push("B");
     if (s.exts.zicond) exts.push("Zicond");
     if (s.exts.custom) exts.push("Custom");
+    const archPrefix = (s.arch === "rv64") ? "RV64IMA" : "RV32IMA";
     patchText(
       "arch",
       "pill-arch",
-      s.machine.toUpperCase() + " · RV32IMA" + exts.join("") + (s.smp > 1 ? " ×" + s.smp : "")
+      s.machine.toUpperCase() + " · " + archPrefix + exts.join("") + (s.smp > 1 ? " ×" + s.smp : "")
     );
   }
 
@@ -749,12 +772,14 @@ function renderState(raw) {
 
   // Registers (diff-cached)
   let rHtml = "";
+  const hexArr = s.hart.regs_hex || null;
   for (let i = 0; i < 32; i++) {
     const v = s.hart.regs[i] >>> 0;
-    const chg = (v !== (s.hart.prev_regs[i] >>> 0)) && i !== 0;
+    const chg = (s.hart.regs[i] !== s.hart.prev_regs[i]) && i !== 0;
+    const disp = hexArr ? hexArr[i] : hex32(v);
     rHtml += `<div class="reg-cell${chg ? " changed" : ""}" title="Signed: ${v | 0}" onclick="editReg(${i},${v})">`
       + `<span class="reg-name"><b>${ABI[i]}</b> x${i}</span>`
-      + `<span class="reg-val${v === 0 ? " zero" : ""}">${hex32(v)}</span></div>`;
+      + `<span class="reg-val${s.hart.regs[i] === 0 ? " zero" : ""}">${disp}</span></div>`;
   }
   patchHtml("regs", "reg-grid", rHtml);
 
@@ -772,8 +797,15 @@ function renderState(raw) {
 
   const pflags = [
     ["blk", s.plic.virtio_blk], ["rng", s.plic.virtio_rng], ["9p", s.plic.virtio_9p],
-    ["net", s.plic.virtio_net], ["uart", s.plic.uart], ["rtc", s.plic.rtc]
+    ["net", s.plic.virtio_net], ["gpu", !!s.plic.virtio_gpu], ["in", !!s.plic.virtio_input],
+    ["uart", s.plic.uart], ["rtc", s.plic.rtc]
   ];
+  if (s.display) {
+    patchText("fbBadge", "fb-tab-badge", s.display.enabled ? `${s.display.width}x${s.display.height}` : "(off)");
+    if (s.display.enabled && s.display.seq !== lastFbSeq) {
+      fetchFbFrame(false);
+    }
+  }
   patchHtml(
     "pflags",
     "plic-flags",
@@ -825,6 +857,8 @@ function renderState(raw) {
       ["virtio-rng", p.rng.attached ? `attached · q=${p.rng.qnum}${p.rng.qready ? "✓" : ""}${p.rng.irq ? " · IRQ" : ""}` : "detached"],
       ["virtio-9p", p.p9.attached ? `tag=${esc(p.p9.tag)} · fids=${p.p9.fids} · ${esc(p.p9.root)}` : "detached"],
       ["virtio-net", p.net.attached ? `${p.net.mode} · ${p.net.ip} · rx=${p.net.rx_queued} udp=${p.net.udp} tcp=${p.net.tcp}` : "detached"],
+      ["virtio-gpu", p.gpu && p.gpu.attached ? `${p.gpu.width}x${p.gpu.height} · frames=${p.gpu.frames}${p.gpu.irq ? " · IRQ" : ""}` : "detached"],
+      ["virtio-input", p.input && p.input.attached ? `events=${p.input.events} · pending=${p.input.pending}${p.input.irq ? " · IRQ" : ""}` : "detached"],
       ["net MAC", p.net.mac],
       ["goldfish-rtc", `offset=${p.rtc.offset_ns}ns · alarm=${p.rtc.alarm_armed ? "armed" : "off"}${p.rtc.irq ? " · IRQ" : ""}`],
       ["clint", `mtime=${p.clint.mtime} · msip0=${p.clint.msip0} · cmp0=${p.clint.mtimecmp0}`]
@@ -1007,6 +1041,74 @@ async function pollLoop() {
     await refreshState(false);
     pollTimer = setTimeout(pollLoop, pollDelayMs);
   }
+}
+
+const fbCanvas = document.getElementById("fb-canvas");
+const fbCtx = fbCanvas ? fbCanvas.getContext("2d") : null;
+let lastFbSeq = -1;
+let fbInFlight = false;
+
+async function fetchFbFrame(force) {
+  if (!fbCanvas || !fbCtx || fbInFlight) return;
+  fbInFlight = true;
+  try {
+    const r = await fetch(`/api/fb?seq=${force ? 0 : Math.max(0, lastFbSeq)}`);
+    const w = parseInt(r.headers.get("X-Fb-Width") || "0", 10);
+    const h = parseInt(r.headers.get("X-Fb-Height") || "0", 10);
+    const seq = parseInt(r.headers.get("X-Fb-Seq") || "0", 10);
+    const frames = parseInt(r.headers.get("X-Fb-Frames") || "0", 10);
+    const en = r.headers.get("X-Fb-Enabled") === "true";
+    if (!en) {
+      patchText("fbInfo", "fb-info", "Display disabled (launch with --gpu or --fb)");
+    } else if (r.status === 200 && w > 0 && h > 0) {
+      const buf = await r.arrayBuffer();
+      if (buf.byteLength === w * h * 4) {
+        if (fbCanvas.width !== w || fbCanvas.height !== h) {
+          fbCanvas.width = w; fbCanvas.height = h;
+        }
+        fbCtx.putImageData(new ImageData(new Uint8ClampedArray(buf), w, h), 0, 0);
+        lastFbSeq = seq;
+      }
+      patchText("fbInfo", "fb-info", `${w}x${h} RGBA · ${frames} GPU flushes · Click canvas to send VirtIO keyboard/mouse`);
+    }
+  } catch (_) {}
+  fbInFlight = false;
+}
+
+const EV_KEY_CODES = {
+  Escape:1, Digit1:2, Digit2:3, Digit3:4, Digit4:5, Digit5:6, Digit6:7, Digit7:8, Digit8:9, Digit9:10, Digit0:11,
+  Minus:12, Equal:13, Backspace:14, Tab:15, KeyQ:16, KeyW:17, KeyE:18, KeyR:19, KeyT:20, KeyY:21, KeyU:22,
+  KeyI:23, KeyO:24, KeyP:25, BracketLeft:26, BracketRight:27, Enter:28, ControlLeft:29, KeyA:30, KeyS:31,
+  KeyD:32, KeyF:33, KeyG:34, KeyH:35, KeyJ:36, KeyK:37, KeyL:38, Semicolon:39, Quote:40, ShiftLeft:42,
+  KeyZ:44, KeyX:45, KeyC:46, KeyV:47, KeyB:48, KeyN:49, KeyM:50, Comma:51, Period:52, Slash:53, Space:57,
+  ArrowUp:103, ArrowLeft:105, ArrowRight:106, ArrowDown:108
+};
+async function postInput(obj) {
+  try {
+    await fetch("/api/input", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify(obj) });
+  } catch (_) {}
+}
+if (fbCanvas) {
+  fbCanvas.addEventListener("keydown", (e) => {
+    const c = EV_KEY_CODES[e.code];
+    if (c !== undefined) { e.preventDefault(); postInput({ kind: "key", code: c, down: true }); }
+  });
+  fbCanvas.addEventListener("keyup", (e) => {
+    const c = EV_KEY_CODES[e.code];
+    if (c !== undefined) { e.preventDefault(); postInput({ kind: "key", code: c, down: false }); }
+  });
+  fbCanvas.addEventListener("mousedown", (e) => {
+    fbCanvas.focus();
+    postInput({ kind: "mouse", dx: 0, dy: 0, btn: e.button, down: true });
+  });
+  fbCanvas.addEventListener("mouseup", (e) => {
+    postInput({ kind: "mouse", dx: 0, dy: 0, btn: e.button, down: false });
+  });
+  fbCanvas.addEventListener("mousemove", (e) => {
+    if (document.activeElement === fbCanvas && (e.movementX || e.movementY)) {
+      postInput({ kind: "mouse", dx: e.movementX, dy: e.movementY });
+    }
+  });
 }
 
 refreshState(true).then(() => {

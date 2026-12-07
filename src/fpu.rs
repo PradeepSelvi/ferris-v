@@ -862,3 +862,136 @@ pub fn f64_to_f32(rm: u8, a: u64) -> (u32, u32) {
     let (r, f) = convert_float(FMT_F64, FMT_F32, rm, a);
     (r as u32, f)
 }
+
+// --- Public 64-bit Integer Conversions (`RV64F` / `RV64D`) ---
+
+fn float_to_int64(fmt: Fmt, rm: u8, a_bits: u64, signed: bool) -> (u64, u32) {
+    match unpack(fmt, a_bits) {
+        Class::NaN { .. } => (if signed { i64::MAX as u64 } else { u64::MAX }, FFLAGS_NV),
+        Class::Inf(sign) => (
+            match (signed, sign) {
+                (true, true) => i64::MIN as u64,
+                (true, false) => i64::MAX as u64,
+                (false, true) => 0,
+                (false, false) => u64::MAX,
+            },
+            FFLAGS_NV,
+        ),
+        Class::Zero(_) => (0, 0),
+        Class::Finite { sign, exp, sig } => {
+            let e_unbiased = exp - fmt.bias;
+            let shift = (fmt.mant_bits as i32) - e_unbiased;
+            let (mag, frac_rem): (u128, u128) = if shift <= 0 {
+                let lsh = (-shift) as u32;
+                if lsh >= 66 {
+                    return (
+                        match (signed, sign) {
+                            (true, true) => i64::MIN as u64,
+                            (true, false) => i64::MAX as u64,
+                            (false, true) => 0,
+                            (false, false) => u64::MAX,
+                        },
+                        FFLAGS_NV,
+                    );
+                }
+                (sig << lsh, 0)
+            } else if shift >= 120 {
+                (0, 1)
+            } else {
+                let sh = shift as u32;
+                let g3 = shift_right_sticky(sig, sh.saturating_sub(3)) & 0x7;
+                (sig >> sh, g3)
+            };
+
+            let inc = if frac_rem != 0 {
+                let r = if shift >= 3 {
+                    frac_rem
+                } else {
+                    (sig & ((1u128 << (shift as u32)) - 1)) << (3 - (shift as u32))
+                };
+                round_increment(rm, sign, mag & 1, r)
+            } else {
+                false
+            };
+            let mag_rounded = mag + (inc as u128);
+            let nx = u32::from(frac_rem != 0) * FFLAGS_NX;
+
+            if signed {
+                let limit = if sign {
+                    0x8000_0000_0000_0000u128
+                } else {
+                    0x7FFF_FFFF_FFFF_FFFFu128
+                };
+                if mag_rounded > limit {
+                    return (
+                        if sign {
+                            i64::MIN as u64
+                        } else {
+                            i64::MAX as u64
+                        },
+                        FFLAGS_NV,
+                    );
+                }
+                let val = if sign {
+                    if mag_rounded == 0x8000_0000_0000_0000u128 {
+                        i64::MIN as u64
+                    } else {
+                        (-(mag_rounded as i64)) as u64
+                    }
+                } else {
+                    mag_rounded as u64
+                };
+                (val, nx)
+            } else {
+                if sign && mag_rounded > 0 {
+                    return (0, FFLAGS_NV);
+                }
+                if mag_rounded > (u64::MAX as u128) {
+                    return (u64::MAX, FFLAGS_NV);
+                }
+                (mag_rounded as u64, nx)
+            }
+        }
+    }
+}
+
+fn int64_to_float(fmt: Fmt, rm: u8, val: u64, signed: bool) -> (u64, u32) {
+    if val == 0 {
+        return (pack_zero(fmt, false), 0);
+    }
+    let (sign, mag) = if signed {
+        let s = (val as i64) < 0;
+        let m = (val as i64).unsigned_abs() as u128;
+        (s, m)
+    } else {
+        (false, val as u128)
+    };
+    round_and_pack(fmt, rm, sign, fmt.bias + (fmt.mant_bits as i32 + 3), mag)
+}
+
+pub fn f32_to_i64(rm: u8, a: u32) -> (u64, u32) {
+    float_to_int64(FMT_F32, rm, a as u64, true)
+}
+pub fn f32_to_u64(rm: u8, a: u32) -> (u64, u32) {
+    float_to_int64(FMT_F32, rm, a as u64, false)
+}
+pub fn i64_to_f32(rm: u8, v: u64) -> (u32, u32) {
+    let (r, f) = int64_to_float(FMT_F32, rm, v, true);
+    (r as u32, f)
+}
+pub fn u64_to_f32(rm: u8, v: u64) -> (u32, u32) {
+    let (r, f) = int64_to_float(FMT_F32, rm, v, false);
+    (r as u32, f)
+}
+pub fn f64_to_i64(rm: u8, a: u64) -> (u64, u32) {
+    float_to_int64(FMT_F64, rm, a, true)
+}
+pub fn f64_to_u64(rm: u8, a: u64) -> (u64, u32) {
+    float_to_int64(FMT_F64, rm, a, false)
+}
+pub fn i64_to_f64(rm: u8, v: u64) -> (u64, u32) {
+    int64_to_float(FMT_F64, rm, v, true)
+}
+pub fn u64_to_f64(rm: u8, v: u64) -> (u64, u32) {
+    int64_to_float(FMT_F64, rm, v, false)
+}

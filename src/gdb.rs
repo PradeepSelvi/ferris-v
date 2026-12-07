@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use crate::bus::Bus;
 use crate::cpu::{Cpu, Hart, Machine, Watchpoint};
+use crate::cpu64::{Hart64, Machine64, Watchpoint64};
 use crate::csr::addr as csr_addr;
+use crate::csr64::{MISA_BIT_D, MISA_BIT_F, SATP64_ASID_SHIFT, SATP64_MODE_SHIFT};
 use crate::replay::TimeTravelEngine;
 
 const TARGET_XML_BASE: &str = r#"<?xml version="1.0"?>
@@ -1175,4 +1177,721 @@ fn send_packet(stream: &mut TcpStream, data: &str) -> io::Result<()> {
     let framed = format!("${data}#{csum:02x}");
     stream.write_all(framed.as_bytes())?;
     stream.flush()
+}
+
+// --- RV64 GDB Remote Serial Protocol Support ---
+
+const TARGET64_XML_BASE: &str = r#"<?xml version="1.0"?>
+<!DOCTYPE target SYSTEM "gdb-target.dtd">
+<target version="1.0">
+  <architecture>riscv:rv64</architecture>
+  <xi:include href="csr.xml"/>
+</target>"#;
+
+const TARGET64_XML_FPU: &str = r#"<?xml version="1.0"?>
+<!DOCTYPE target SYSTEM "gdb-target.dtd">
+<target version="1.0">
+  <architecture>riscv:rv64</architecture>
+  <xi:include href="fpu.xml"/>
+  <xi:include href="csr.xml"/>
+</target>"#;
+
+const CSR64_XML: &str = r#"<?xml version="1.0"?>
+<!DOCTYPE feature SYSTEM "gdb-target.dtd">
+<feature name="org.gnu.gdb.riscv.csr">
+  <reg name="fflags" bitsize="64" regnum="66"/>
+  <reg name="frm" bitsize="64" regnum="67"/>
+  <reg name="fcsr" bitsize="64" regnum="68"/>
+  <reg name="sstatus" bitsize="64" regnum="321"/>
+  <reg name="sie" bitsize="64" regnum="325"/>
+  <reg name="stvec" bitsize="64" regnum="326"/>
+  <reg name="scounteren" bitsize="64" regnum="327"/>
+  <reg name="sscratch" bitsize="64" regnum="385"/>
+  <reg name="sepc" bitsize="64" regnum="386"/>
+  <reg name="scause" bitsize="64" regnum="387"/>
+  <reg name="stval" bitsize="64" regnum="388"/>
+  <reg name="sip" bitsize="64" regnum="389"/>
+  <reg name="stimecmp" bitsize="64" regnum="398"/>
+  <reg name="satp" bitsize="64" regnum="449"/>
+  <reg name="mstatus" bitsize="64" regnum="833"/>
+  <reg name="misa" bitsize="64" regnum="834"/>
+  <reg name="medeleg" bitsize="64" regnum="835"/>
+  <reg name="mideleg" bitsize="64" regnum="836"/>
+  <reg name="mie" bitsize="64" regnum="837"/>
+  <reg name="mtvec" bitsize="64" regnum="838"/>
+  <reg name="mcounteren" bitsize="64" regnum="839"/>
+  <reg name="menvcfg" bitsize="64" regnum="843"/>
+  <reg name="mscratch" bitsize="64" regnum="897"/>
+  <reg name="mepc" bitsize="64" regnum="898"/>
+  <reg name="mcause" bitsize="64" regnum="899"/>
+  <reg name="mtval" bitsize="64" regnum="900"/>
+  <reg name="mip" bitsize="64" regnum="901"/>
+  <reg name="pmpcfg0" bitsize="64" regnum="993"/>
+  <reg name="pmpcfg2" bitsize="64" regnum="995"/>
+  <reg name="pmpaddr0" bitsize="64" regnum="1009"/>
+  <reg name="tselect" bitsize="64" regnum="2017"/>
+  <reg name="tdata1" bitsize="64" regnum="2018"/>
+  <reg name="tdata2" bitsize="64" regnum="2019"/>
+  <reg name="cycle" bitsize="64" regnum="3137"/>
+  <reg name="time" bitsize="64" regnum="3138"/>
+  <reg name="instret" bitsize="64" regnum="3139"/>
+</feature>"#;
+
+/// Listens on `addr` and serves an RV64 `Machine64` over GDB RSP (`riscv:rv64`).
+pub fn serve_machine64(machine: &mut Machine64, addr: &str) -> io::Result<()> {
+    let listener = TcpListener::bind(addr)?;
+    eprintln!("GDB RSP (rv64) listening on {addr}...");
+    let (stream, peer) = listener.accept()?;
+    eprintln!("GDB client connected from {peer}");
+    serve_machine64_stream(machine, stream)
+}
+
+/// Drives an RV64 `Machine64` over an established GDB RSP `TcpStream`.
+pub fn serve_machine64_stream(machine: &mut Machine64, mut stream: TcpStream) -> io::Result<()> {
+    let harts = &mut machine.harts;
+    let bus = &mut machine.bus;
+    let mut breakpoints: HashSet<(u64, Option<u16>)> = HashSet::new();
+    let mut g_hart: usize = 0;
+    let mut c_hart: Option<usize> = None;
+    let smp = harts.len() > 1;
+
+    while let Some(raw_packet) = read_packet(&mut stream)? {
+        if raw_packet.starts_with(b"X") {
+            let reply = handle_binary_write64(&harts[g_hart], bus, &raw_packet[1..]);
+            send_packet(&mut stream, reply)?;
+            continue;
+        }
+        let packet = String::from_utf8_lossy(&raw_packet).into_owned();
+
+        if packet == "?" {
+            let reply = if smp {
+                format!("T05thread:{:x};", g_hart + 1)
+            } else {
+                "S05".to_string()
+            };
+            send_packet(&mut stream, &reply)?;
+        } else if packet == "g" {
+            let hart = &harts[g_hart];
+            let mut out = String::with_capacity(33 * 16);
+            for i in 0..32 {
+                out.push_str(&encode_hex(&hart.regs[i].to_le_bytes()));
+            }
+            out.push_str(&encode_hex(&hart.pc.to_le_bytes()));
+            send_packet(&mut stream, &out)?;
+        } else if let Some(hex_data) = packet.strip_prefix('G') {
+            if hex_data.len() < 33 * 16 {
+                send_packet(&mut stream, "E01")?;
+            } else {
+                let hart = &mut harts[g_hart];
+                let mut ok = true;
+                for i in 0..33 {
+                    let Some(v) = parse_le_u64(&hex_data[i * 16..(i + 1) * 16]) else {
+                        ok = false;
+                        break;
+                    };
+                    if i == 32 {
+                        hart.pc = v;
+                    } else {
+                        hart.set_reg(i, v);
+                    }
+                }
+                send_packet(&mut stream, if ok { "OK" } else { "E01" })?;
+            }
+        } else if let Some(reg_hex) = packet.strip_prefix('p') {
+            let hart = &mut harts[g_hart];
+            match u32::from_str_radix(reg_hex, 16) {
+                Ok(idx) if idx < 32 => {
+                    send_packet(
+                        &mut stream,
+                        &encode_hex(&hart.regs[idx as usize].to_le_bytes()),
+                    )?;
+                }
+                Ok(32) => {
+                    send_packet(&mut stream, &encode_hex(&hart.pc.to_le_bytes()))?;
+                }
+                Ok(idx @ 33..=64) => {
+                    let fval = hart.fprs[(idx - 33) as usize];
+                    let out = if (hart.csr.misa & MISA_BIT_D) != 0 {
+                        encode_hex(&fval.to_le_bytes())
+                    } else {
+                        encode_hex(&(fval as u32).to_le_bytes())
+                    };
+                    send_packet(&mut stream, &out)?;
+                }
+                Ok(idx) if idx >= CSR_REG_OFFSET => {
+                    let csr_id = idx - CSR_REG_OFFSET;
+                    hart.csr.clint_mtime = bus.clint.mtime;
+                    if let Some(val) = hart.csr.read(csr_id) {
+                        send_packet(&mut stream, &encode_hex(&val.to_le_bytes()))?;
+                    } else {
+                        send_packet(&mut stream, "E00")?;
+                    }
+                }
+                _ => send_packet(&mut stream, "E00")?,
+            }
+        } else if let Some(rest) = packet.strip_prefix('P') {
+            if let Some((reg_hex, val_hex)) = rest.split_once('=') {
+                let hart = &mut harts[g_hart];
+                match (u32::from_str_radix(reg_hex, 16), parse_le_u64(val_hex)) {
+                    (Ok(idx), Some(val)) if idx < 32 => {
+                        hart.set_reg(idx as usize, val);
+                        send_packet(&mut stream, "OK")?;
+                    }
+                    (Ok(32), Some(val)) => {
+                        hart.pc = val;
+                        send_packet(&mut stream, "OK")?;
+                    }
+                    _ if matches!(u32::from_str_radix(reg_hex, 16), Ok(33..=64)) => {
+                        let idx = u32::from_str_radix(reg_hex, 16).unwrap();
+                        if (hart.csr.misa & MISA_BIT_D) != 0 {
+                            if let Some(val) = parse_le_u64(val_hex) {
+                                hart.fprs[(idx - 33) as usize] = val;
+                                send_packet(&mut stream, "OK")?;
+                            } else {
+                                send_packet(&mut stream, "E01")?;
+                            }
+                        } else if let Some(val) = parse_le_u32(val_hex) {
+                            hart.fprs[(idx - 33) as usize] = 0xFFFF_FFFF_0000_0000 | (val as u64);
+                            send_packet(&mut stream, "OK")?;
+                        } else {
+                            send_packet(&mut stream, "E01")?;
+                        }
+                    }
+                    (Ok(idx), Some(val)) if idx >= CSR_REG_OFFSET => {
+                        let csr_id = idx - CSR_REG_OFFSET;
+                        if hart.csr.write(csr_id, val).is_ok() {
+                            if csr_id == csr_addr::SATP {
+                                hart.mmu.flush_all();
+                            }
+                            send_packet(&mut stream, "OK")?;
+                        } else {
+                            send_packet(&mut stream, "E00")?;
+                        }
+                    }
+                    _ => send_packet(&mut stream, "E00")?,
+                }
+            } else {
+                send_packet(&mut stream, "E00")?;
+            }
+        } else if let Some(rest) = packet.strip_prefix('m') {
+            if let Some((addr_hex, len_hex)) = rest.split_once(',') {
+                if let (Ok(addr), Ok(len)) = (
+                    u64::from_str_radix(addr_hex, 16),
+                    usize::from_str_radix(len_hex, 16),
+                ) {
+                    let hart = &harts[g_hart];
+                    let mut out = String::with_capacity(len * 2);
+                    let mut fault = false;
+                    for i in 0..len {
+                        let va = addr.wrapping_add(i as u64);
+                        let Some(pa) =
+                            hart.mmu
+                                .peek_translate(va, hart.priv_mode, hart.csr.satp, &bus.ram)
+                        else {
+                            fault = true;
+                            break;
+                        };
+                        match bus.read8_u64(pa) {
+                            Ok(b) => out.push_str(&format!("{b:02x}")),
+                            Err(_) => {
+                                fault = true;
+                                break;
+                            }
+                        }
+                    }
+                    send_packet(&mut stream, if fault { "E01" } else { &out })?;
+                } else {
+                    send_packet(&mut stream, "E01")?;
+                }
+            } else {
+                send_packet(&mut stream, "E01")?;
+            }
+        } else if let Some(rest) = packet.strip_prefix('M') {
+            if let Some((header, data_hex)) = rest.split_once(':') {
+                if let Some((addr_hex, len_hex)) = header.split_once(',') {
+                    if let (Ok(addr), Ok(len)) = (
+                        u64::from_str_radix(addr_hex, 16),
+                        usize::from_str_radix(len_hex, 16),
+                    ) {
+                        if data_hex.len() < len * 2 {
+                            send_packet(&mut stream, "E01")?;
+                        } else {
+                            let hart = &harts[g_hart];
+                            let mut ok = true;
+                            for i in 0..len {
+                                let va = addr.wrapping_add(i as u64);
+                                let Some(pa) = hart.mmu.peek_translate(
+                                    va,
+                                    hart.priv_mode,
+                                    hart.csr.satp,
+                                    &bus.ram,
+                                ) else {
+                                    ok = false;
+                                    break;
+                                };
+                                match u8::from_str_radix(&data_hex[i * 2..i * 2 + 2], 16) {
+                                    Ok(b) if bus.write8_u64(pa, b).is_ok() => {}
+                                    _ => {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            send_packet(&mut stream, if ok { "OK" } else { "E01" })?;
+                        }
+                    } else {
+                        send_packet(&mut stream, "E01")?;
+                    }
+                } else {
+                    send_packet(&mut stream, "E01")?;
+                }
+            } else {
+                send_packet(&mut stream, "E01")?;
+            }
+        } else if let Some(rest) = packet
+            .strip_prefix("Z0,")
+            .or_else(|| packet.strip_prefix("Z1,"))
+        {
+            if let Some((addr_hex, _)) = rest.split_once(',') {
+                if let Ok(addr) = u64::from_str_radix(addr_hex, 16) {
+                    let hart = &harts[g_hart];
+                    let asid = if hart.priv_mode == 0 && (hart.csr.satp >> SATP64_MODE_SHIFT) != 0 {
+                        Some(((hart.csr.satp >> SATP64_ASID_SHIFT) & 0xFFFF) as u16)
+                    } else {
+                        None
+                    };
+                    breakpoints.insert((addr, asid));
+                    send_packet(&mut stream, "OK")?;
+                } else {
+                    send_packet(&mut stream, "E01")?;
+                }
+            } else {
+                send_packet(&mut stream, "E01")?;
+            }
+        } else if let Some(rest) = packet
+            .strip_prefix("z0,")
+            .or_else(|| packet.strip_prefix("z1,"))
+        {
+            if let Some((addr_hex, _)) = rest.split_once(',') {
+                if let Ok(addr) = u64::from_str_radix(addr_hex, 16) {
+                    breakpoints.retain(|&(bp, _)| bp != addr);
+                    send_packet(&mut stream, "OK")?;
+                } else {
+                    send_packet(&mut stream, "E01")?;
+                }
+            } else {
+                send_packet(&mut stream, "E01")?;
+            }
+        } else if let Some(reply) = handle_watchpoint64(harts, &packet) {
+            send_packet(&mut stream, reply)?;
+        } else if packet == "vCont?" {
+            send_packet(&mut stream, "vCont;c;C;s;S")?;
+        } else if packet.starts_with("vCont;s") || packet.starts_with("vCont;S") {
+            let target = parse_vcont_tid(&packet, harts.len())
+                .or(c_hart)
+                .unwrap_or(g_hart);
+            g_hart = target;
+            let reply = step_once_harts64(harts, bus, target);
+            send_packet(&mut stream, &reply)?;
+        } else if packet.starts_with("vCont;c") || packet.starts_with("vCont;C") {
+            let target = parse_vcont_tid(&packet, harts.len()).or(c_hart);
+            let reply =
+                continue_harts64(harts, bus, &mut stream, &breakpoints, &mut g_hart, target)?;
+            send_packet(&mut stream, &reply)?;
+        } else if let Some(addr_hex) = packet.strip_prefix('s') {
+            let target = c_hart.unwrap_or(g_hart);
+            g_hart = target;
+            if !addr_hex.is_empty() {
+                if let Ok(addr) = u64::from_str_radix(addr_hex, 16) {
+                    harts[target].pc = addr;
+                }
+            }
+            let reply = step_once_harts64(harts, bus, target);
+            send_packet(&mut stream, &reply)?;
+        } else if let Some(addr_hex) = packet.strip_prefix('c') {
+            if !addr_hex.is_empty() {
+                if let Ok(addr) = u64::from_str_radix(addr_hex, 16) {
+                    let h = c_hart.unwrap_or(g_hart);
+                    harts[h].pc = addr;
+                }
+            }
+            let reply =
+                continue_harts64(harts, bus, &mut stream, &breakpoints, &mut g_hart, c_hart)?;
+            send_packet(&mut stream, &reply)?;
+        } else if packet.starts_with("qSupported") {
+            send_packet(
+                &mut stream,
+                "PacketSize=4096;swbreak+;hwbreak+;qXfer:features:read+;vContSupported+",
+            )?;
+        } else if let Some(rest) = packet.strip_prefix("qXfer:features:read:target.xml:") {
+            let hart = &harts[g_hart];
+            let xml = if (hart.csr.misa & (MISA_BIT_F | MISA_BIT_D)) != 0 {
+                TARGET64_XML_FPU
+            } else {
+                TARGET64_XML_BASE
+            };
+            send_packet(&mut stream, &serve_xfer(xml, rest))?;
+        } else if let Some(rest) = packet.strip_prefix("qXfer:features:read:fpu.xml:") {
+            let fpu_xml = build_fpu_xml((harts[g_hart].csr.misa & MISA_BIT_D) != 0);
+            send_packet(&mut stream, &serve_xfer(&fpu_xml, rest))?;
+        } else if let Some(rest) = packet.strip_prefix("qXfer:features:read:csr.xml:") {
+            send_packet(&mut stream, &serve_xfer(CSR64_XML, rest))?;
+        } else if let Some(cmd_hex) = packet.strip_prefix("qRcmd,") {
+            send_packet(&mut stream, &handle_rcmd64(&harts[g_hart], bus, cmd_hex))?;
+        } else if packet == "qAttached" {
+            send_packet(&mut stream, "1")?;
+        } else if packet == "qC" {
+            send_packet(&mut stream, &format!("QC{:x}", g_hart + 1))?;
+        } else if packet == "qfThreadInfo" {
+            let mut out = String::from("m");
+            for h in 0..harts.len() {
+                if h > 0 {
+                    out.push(',');
+                }
+                out.push_str(&format!("{:x}", h + 1));
+            }
+            send_packet(&mut stream, &out)?;
+        } else if packet == "qsThreadInfo" {
+            send_packet(&mut stream, "l")?;
+        } else if let Some(tid_hex) = packet.strip_prefix("Hg") {
+            match parse_gdb_tid(tid_hex) {
+                Some(0) | Some(-1) => {
+                    g_hart = 0;
+                    send_packet(&mut stream, "OK")?;
+                }
+                Some(t) if t >= 1 && (t as usize) <= harts.len() => {
+                    g_hart = (t - 1) as usize;
+                    send_packet(&mut stream, "OK")?;
+                }
+                _ => send_packet(&mut stream, "E01")?,
+            }
+        } else if let Some(tid_hex) = packet.strip_prefix("Hc") {
+            match parse_gdb_tid(tid_hex) {
+                Some(0) | Some(-1) => {
+                    c_hart = None;
+                    send_packet(&mut stream, "OK")?;
+                }
+                Some(t) if t >= 1 && (t as usize) <= harts.len() => {
+                    c_hart = Some((t - 1) as usize);
+                    send_packet(&mut stream, "OK")?;
+                }
+                _ => send_packet(&mut stream, "E01")?,
+            }
+        } else if packet == "D" {
+            send_packet(&mut stream, "OK")?;
+            break;
+        } else if packet == "k" {
+            for h in harts.iter_mut() {
+                h.halted = true;
+            }
+            break;
+        } else {
+            send_packet(&mut stream, "")?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_le_u64(hex: &str) -> Option<u64> {
+    if hex.len() != 16 {
+        return None;
+    }
+    let mut bytes = [0u8; 8];
+    for (i, slot) in bytes.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(u64::from_le_bytes(bytes))
+}
+
+fn handle_binary_write64(hart: &Hart64, bus: &mut Bus, rest: &[u8]) -> &'static str {
+    let Some(colon_pos) = rest.iter().position(|&b| b == b':') else {
+        return "E01";
+    };
+    let Ok(header) = std::str::from_utf8(&rest[..colon_pos]) else {
+        return "E01";
+    };
+    let Some((addr_hex, len_hex)) = header.split_once(',') else {
+        return "E01";
+    };
+    let (Ok(addr), Ok(len)) = (
+        u64::from_str_radix(addr_hex, 16),
+        usize::from_str_radix(len_hex, 16),
+    ) else {
+        return "E01";
+    };
+    let raw = &rest[colon_pos + 1..];
+    let mut data = Vec::with_capacity(len);
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == 0x7D {
+            i += 1;
+            if i >= raw.len() {
+                return "E01";
+            }
+            data.push(raw[i] ^ 0x20);
+        } else {
+            data.push(raw[i]);
+        }
+        i += 1;
+    }
+    if data.len() != len {
+        return "E01";
+    }
+    for (off, &b) in data.iter().enumerate() {
+        let va = addr.wrapping_add(off as u64);
+        let Some(pa) = hart
+            .mmu
+            .peek_translate(va, hart.priv_mode, hart.csr.satp, &bus.ram)
+        else {
+            return "E01";
+        };
+        if bus.write8_u64(pa, b).is_err() {
+            return "E01";
+        }
+    }
+    "OK"
+}
+
+fn handle_watchpoint64(harts: &mut [Hart64], packet: &str) -> Option<&'static str> {
+    let (insert, kind, rest) = if let Some(r) = packet.strip_prefix("Z2,") {
+        (true, 0x1u8, r)
+    } else if let Some(r) = packet.strip_prefix("Z3,") {
+        (true, 0x2u8, r)
+    } else if let Some(r) = packet.strip_prefix("Z4,") {
+        (true, 0x3u8, r)
+    } else if let Some(r) = packet.strip_prefix("z2,") {
+        (false, 0x1u8, r)
+    } else if let Some(r) = packet.strip_prefix("z3,") {
+        (false, 0x2u8, r)
+    } else {
+        let r = packet.strip_prefix("z4,")?;
+        (false, 0x3u8, r)
+    };
+    let (addr_hex, len_hex) = rest.split_once(',')?;
+    let Ok(addr) = u64::from_str_radix(addr_hex, 16) else {
+        return Some("E01");
+    };
+    let Ok(len) = u64::from_str_radix(len_hex, 16) else {
+        return Some("E01");
+    };
+    for hart in harts.iter_mut() {
+        if insert {
+            let wp = Watchpoint64 {
+                addr,
+                len: len.max(1),
+                kind,
+            };
+            if !hart.watchpoints.contains(&wp) {
+                hart.watchpoints.push(wp);
+            }
+        } else {
+            hart.watchpoints
+                .retain(|wp| !(wp.addr == addr && wp.len == len.max(1) && wp.kind == kind));
+        }
+    }
+    Some("OK")
+}
+
+fn format_watch_reply64(kind: u8, addr: u64, tid: Option<usize>) -> String {
+    let tag = match kind {
+        2 => "watch",
+        3 => "rwatch",
+        _ => "awatch",
+    };
+    match tid {
+        Some(t) => format!("T05{tag}:{addr:x};thread:{t:x};"),
+        None => format!("T05{tag}:{addr:x};"),
+    }
+}
+
+fn step_once_harts64(harts: &mut [Hart64], bus: &mut Bus, target: usize) -> String {
+    let smp = harts.len() > 1;
+    let hart = &mut harts[target];
+    hart.hit_watchpoint = None;
+    hart.step_with(bus, true);
+    if hart.csr.mcause == 3 && hart.csr.mtvec == 0 && hart.pc == 0 {
+        hart.pc = hart.csr.mepc;
+        hart.csr.mcause = 0;
+        if (hart.csr.mcountinhibit & 0x4) == 0 {
+            hart.csr.minstret = hart.csr.minstret.saturating_sub(1);
+        }
+    }
+    if hart.halted || bus.tohost_value64.is_some() {
+        "W00".to_string()
+    } else if let Some((kind, addr)) = hart.hit_watchpoint.take() {
+        format_watch_reply64(kind, addr, if smp { Some(target + 1) } else { None })
+    } else if smp {
+        format!("T05thread:{:x};", target + 1)
+    } else {
+        "S05".to_string()
+    }
+}
+
+fn breakpoint_matches64(breakpoints: &HashSet<(u64, Option<u16>)>, hart: &Hart64) -> bool {
+    let cur_asid = if (hart.csr.satp >> SATP64_MODE_SHIFT) != 0 {
+        Some(((hart.csr.satp >> SATP64_ASID_SHIFT) & 0xFFFF) as u16)
+    } else {
+        None
+    };
+    breakpoints.contains(&(hart.pc, None))
+        || (hart.priv_mode == 0
+            && cur_asid.is_some_and(|a| breakpoints.contains(&(hart.pc, Some(a)))))
+}
+
+fn continue_harts64(
+    harts: &mut [Hart64],
+    bus: &mut Bus,
+    stream: &mut TcpStream,
+    breakpoints: &HashSet<(u64, Option<u16>)>,
+    g_hart: &mut usize,
+    c_hart: Option<usize>,
+) -> io::Result<String> {
+    stream.set_nonblocking(true)?;
+    let smp = harts.len() > 1;
+    for h in harts.iter_mut() {
+        h.hit_watchpoint = None;
+    }
+    let mut hit_hart = c_hart.unwrap_or(*g_hart);
+    let mut hit_ebreak = false;
+    let mut hit_bp = false;
+    let mut watch_hit: Option<(u8, u64)> = None;
+    let mut exited = false;
+
+    let result = loop {
+        let all_wfi = match c_hart {
+            Some(h) => harts[h].wfi,
+            None => harts.iter().all(|h| h.wfi || h.halted),
+        };
+        if all_wfi {
+            thread::sleep(Duration::from_millis(1));
+            bus.clint.tick(1000);
+            if let Some(h) = c_hart {
+                harts[h].step_with(bus, false);
+            } else {
+                for h in harts.iter_mut() {
+                    h.step_with(bus, false);
+                }
+            }
+        } else {
+            'outer: for _ in 0..1024 {
+                let (start, end) = match c_hart {
+                    Some(h) => (h, h + 1),
+                    None => (0, harts.len()),
+                };
+                for (h, hart) in harts.iter_mut().enumerate().take(end).skip(start) {
+                    if hart.halted {
+                        continue;
+                    }
+                    hart.step_with(bus, false);
+                    if hart.csr.mcause == 3 && hart.csr.mtvec == 0 && hart.pc == 0 {
+                        hart.pc = hart.csr.mepc;
+                        hart.csr.mcause = 0;
+                        if (hart.csr.mcountinhibit & 0x4) == 0 {
+                            hart.csr.minstret = hart.csr.minstret.saturating_sub(1);
+                        }
+                        hit_hart = h;
+                        hit_ebreak = true;
+                        break 'outer;
+                    }
+                    if let Some(wp) = hart.hit_watchpoint.take() {
+                        hit_hart = h;
+                        watch_hit = Some(wp);
+                        break 'outer;
+                    }
+                    if hart.halted || bus.tohost_value64.is_some() {
+                        hit_hart = h;
+                        exited = true;
+                        break 'outer;
+                    }
+                    if breakpoint_matches64(breakpoints, hart) {
+                        hit_hart = h;
+                        hit_bp = true;
+                        break 'outer;
+                    }
+                }
+                bus.clint.tick(1);
+                if harts.iter().all(|h| h.wfi || h.halted) {
+                    break;
+                }
+            }
+        }
+
+        if exited || bus.tohost_value64.is_some() || harts.iter().all(|h| h.halted) {
+            break "W00".to_string();
+        }
+        if let Some((kind, addr)) = watch_hit.take() {
+            *g_hart = hit_hart;
+            break format_watch_reply64(kind, addr, if smp { Some(hit_hart + 1) } else { None });
+        }
+        if hit_ebreak || hit_bp {
+            *g_hart = hit_hart;
+            break if smp {
+                format!("T05thread:{:x};", hit_hart + 1)
+            } else {
+                "S05".to_string()
+            };
+        }
+
+        let mut b = [0u8; 1];
+        match stream.read(&mut b) {
+            Ok(1) if b[0] == 0x03 => {
+                break if smp {
+                    format!("T02thread:{:x};", *g_hart + 1)
+                } else {
+                    "S02".to_string()
+                };
+            }
+            Ok(0) => break "W00".to_string(),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => {
+                let _ = stream.set_nonblocking(false);
+                return Err(e);
+            }
+        }
+    };
+    stream.set_nonblocking(false)?;
+    Ok(result)
+}
+
+fn handle_rcmd64(hart: &Hart64, bus: &Bus, cmd_hex: &str) -> String {
+    let Some(bytes) = decode_hex(cmd_hex) else {
+        return "E01".to_string();
+    };
+    let cmd = String::from_utf8_lossy(&bytes);
+    let msg = match cmd.trim() {
+        "help" | "" => "monitor commands: stats | regs | csr | mmu\n".to_string(),
+        "stats" => format!(
+            "pc={:#018x} priv={} instret={} mtime={}\n",
+            hart.pc, hart.priv_mode, hart.csr.minstret, bus.clint.mtime
+        ),
+        "regs" => {
+            let mut s = format!("hart={} pc={:#018x} priv={}\n", hart.hart_id, hart.pc, hart.priv_mode);
+            for row in 0..8 {
+                let b = row * 4;
+                s.push_str(&format!(
+                    "x{:02}={:#018x} x{:02}={:#018x} x{:02}={:#018x} x{:02}={:#018x}\n",
+                    b, hart.regs[b], b + 1, hart.regs[b + 1], b + 2, hart.regs[b + 2], b + 3, hart.regs[b + 3]
+                ));
+            }
+            s
+        }
+        "csr" => format!(
+            "mstatus={:#018x} misa={:#018x} mie={:#018x} mip={:#018x}\nmtvec={:#018x} stvec={:#018x} satp={:#018x} stimecmp={:#018x}\n",
+            hart.csr.mstatus, hart.csr.misa, hart.csr.mie, hart.csr.effective_mip(),
+            hart.csr.mtvec, hart.csr.stvec, hart.csr.satp, hart.csr.stimecmp
+        ),
+        "mmu" => {
+            let mode = match hart.csr.satp >> SATP64_MODE_SHIFT {
+                8 => "Sv39",
+                9 => "Sv48",
+                _ => "Bare",
+            };
+            let asid = (hart.csr.satp >> SATP64_ASID_SHIFT) & 0xFFFF;
+            let ppn = hart.csr.satp & ((1u64 << 44) - 1);
+            format!("mode={mode} asid={asid} root_ppn={ppn:#013x}\n")
+        }
+        other => format!("unknown monitor command '{other}' (try 'help')\n"),
+    };
+    encode_hex(msg.as_bytes())
 }

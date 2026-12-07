@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 use crate::bus::RAM_BASE;
 use crate::cow_snap::CowSnapshot;
 use crate::cpu::{Cpu, Hart, Machine, Watchpoint, PRIV_MACHINE, PRIV_SUPERVISOR};
+use crate::cpu64::Machine64;
+use crate::csr64::{MISA_BIT_C, MISA_BIT_D, MISA_BIT_F, SATP64_ASID_SHIFT, SATP64_MODE_SHIFT};
 use crate::disasm;
 use crate::ext::{CoverageMap, COVERAGE_MAP_SIZE};
 use crate::fuzz;
@@ -69,8 +71,27 @@ pub enum UiCommand {
         bytes: Vec<u8>,
         virt: bool,
     },
+    InputKey {
+        code: u16,
+        down: bool,
+    },
+    InputMouse {
+        dx: i32,
+        dy: i32,
+        btn: Option<(u16, bool)>,
+    },
     SaveSnapshot(String),
     Quit,
+}
+
+#[derive(Debug, Clone)]
+struct FrameReply {
+    enabled: bool,
+    width: u32,
+    height: u32,
+    seq: u64,
+    frames: u64,
+    rgba: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,6 +117,10 @@ enum QueryPayload {
     },
     Snapshot {
         reply: Sender<io::Result<Vec<u8>>>,
+    },
+    Framebuffer {
+        last_seq: u64,
+        reply: Sender<FrameReply>,
     },
 }
 
@@ -167,6 +192,25 @@ impl UiMailbox {
         }
         rx.recv_timeout(Duration::from_secs(10))
             .map_err(|e| io::Error::new(io::ErrorKind::TimedOut, e))?
+    }
+
+    fn query_fb(&self, last_seq: u64) -> FrameReply {
+        let (reply, rx) = mpsc::channel();
+        if let Ok(mut g) = self.inner.lock() {
+            g.queries
+                .push_back(QueryPayload::Framebuffer { last_seq, reply });
+            self.has_work.store(true, Ordering::Release);
+            self.wake.notify_all();
+        }
+        rx.recv_timeout(Duration::from_secs(2))
+            .unwrap_or(FrameReply {
+                enabled: false,
+                width: 0,
+                height: 0,
+                seq: 0,
+                frames: 0,
+                rgba: Vec::new(),
+            })
     }
 
     fn drain_if_pending(&self) -> (Vec<CmdEnvelope>, Vec<QueryPayload>) {
@@ -912,6 +956,16 @@ fn process_batch(
                     Err(e) => session.push_event(format!("Snapshot save failed ({target}): {e}")),
                 }
             }
+            UiCommand::InputKey { code, down } => {
+                machine.bus.virtio_input.push_key(code, down);
+                machine.bus.sync_irqs(true);
+                session.bump_ver();
+            }
+            UiCommand::InputMouse { dx, dy, btn } => {
+                machine.bus.virtio_input.push_rel_mouse(dx, dy, btn);
+                machine.bus.sync_irqs(true);
+                session.bump_ver();
+            }
             UiCommand::Quit => {
                 should_quit = true;
             }
@@ -945,6 +999,18 @@ fn process_batch(
             }
             QueryPayload::Snapshot { reply } => {
                 let _ = reply.send(crate::snapshot::encode_machine_snapshot(machine));
+            }
+            QueryPayload::Framebuffer { last_seq, reply } => {
+                let d = &machine.bus.display;
+                let changed = d.enabled && d.dirty_seq != last_seq;
+                let _ = reply.send(FrameReply {
+                    enabled: d.enabled,
+                    width: d.width,
+                    height: d.height,
+                    seq: d.dirty_seq,
+                    frames: d.frames_flushed,
+                    rgba: if changed { d.fb.clone() } else { Vec::new() },
+                });
             }
         }
     }
@@ -1087,70 +1153,101 @@ fn handle_http_client(
             None => (target, ""),
         };
 
-        let (status, ctype, extra_hdr, payload): (&str, &str, String, Vec<u8>) =
-            match (method, path) {
-                ("GET", "/") | ("GET", "/index.html") => (
+        let (status, ctype, extra_hdr, payload): (&str, &str, String, Vec<u8>) = match (
+            method, path,
+        ) {
+            ("GET", "/") | ("GET", "/index.html") => (
+                "200 OK",
+                "text/html; charset=utf-8",
+                String::new(),
+                INDEX_HTML.as_bytes().to_vec(),
+            ),
+            ("GET", "/api/state") => {
+                let json = hub.query_state(parse_state_query(query));
+                (
                     "200 OK",
-                    "text/html; charset=utf-8",
+                    "application/json; charset=utf-8",
                     String::new(),
-                    INDEX_HTML.as_bytes().to_vec(),
+                    json.into_bytes(),
+                )
+            }
+            ("GET", "/api/stream") => {
+                return stream_sse(stream, hub, uart_tap, shutdown, parse_state_query(query));
+            }
+            ("GET", "/api/profile.folded") => {
+                let folded = hub.query_profile_folded();
+                (
+                    "200 OK",
+                    "text/plain; charset=utf-8",
+                    "Content-Disposition: attachment; filename=\"ferris-v.folded\"\r\n".to_string(),
+                    folded.into_bytes(),
+                )
+            }
+            ("GET", "/api/snapshot") => match hub.query_snapshot() {
+                Ok(bytes) => (
+                    "200 OK",
+                    "application/octet-stream",
+                    "Content-Disposition: attachment; filename=\"ferris-v.snap\"\r\n".to_string(),
+                    bytes,
                 ),
-                ("GET", "/api/state") => {
-                    let json = hub.query_state(parse_state_query(query));
-                    (
-                        "200 OK",
-                        "application/json; charset=utf-8",
-                        String::new(),
-                        json.into_bytes(),
-                    )
-                }
-                ("GET", "/api/stream") => {
-                    return stream_sse(stream, hub, uart_tap, shutdown, parse_state_query(query));
-                }
-                ("GET", "/api/profile.folded") => {
-                    let folded = hub.query_profile_folded();
-                    (
-                        "200 OK",
-                        "text/plain; charset=utf-8",
-                        "Content-Disposition: attachment; filename=\"ferris-v.folded\"\r\n"
-                            .to_string(),
-                        folded.into_bytes(),
-                    )
-                }
-                ("GET", "/api/snapshot") => match hub.query_snapshot() {
-                    Ok(bytes) => (
-                        "200 OK",
-                        "application/octet-stream",
-                        "Content-Disposition: attachment; filename=\"ferris-v.snap\"\r\n"
-                            .to_string(),
-                        bytes,
-                    ),
-                    Err(e) => (
-                        "500 Internal Server Error",
-                        "text/plain; charset=utf-8",
-                        String::new(),
-                        format!("Snapshot failed: {e}").into_bytes(),
-                    ),
-                },
-                ("POST", "/api/cmd") => {
-                    let body_str = String::from_utf8_lossy(&body);
-                    if let Some(cmd) = dispatch_cmd_json(&body_str, uart_tap) {
-                        hub.send_cmd(cmd);
-                    }
-                    (
-                        "200 OK",
-                        "application/json; charset=utf-8",
-                        String::new(),
-                        b"{\"ok\":true}".to_vec(),
-                    )
-                }
-                _ => (
-                    "404 Not Found",
+                Err(e) => (
+                    "500 Internal Server Error",
                     "text/plain; charset=utf-8",
                     String::new(),
-                    b"Not Found".to_vec(),
+                    format!("Snapshot failed: {e}").into_bytes(),
                 ),
-            };
+            },
+            ("GET", "/api/fb") => {
+                let seq_arg = query_param(query, "seq")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let f = hub.query_fb(seq_arg);
+                let hdr = format!(
+                        "X-Fb-Enabled: {}\r\nX-Fb-Width: {}\r\nX-Fb-Height: {}\r\nX-Fb-Seq: {}\r\nX-Fb-Frames: {}\r\n",
+                        f.enabled, f.width, f.height, f.seq, f.frames
+                    );
+                if !f.enabled || f.rgba.is_empty() {
+                    (
+                        "204 No Content",
+                        "application/octet-stream",
+                        hdr,
+                        Vec::new(),
+                    )
+                } else {
+                    ("200 OK", "application/octet-stream", hdr, f.rgba)
+                }
+            }
+            ("POST", "/api/input") => {
+                let body_str = String::from_utf8_lossy(&body);
+                if let Some(cmd) = dispatch_input_json(&body_str) {
+                    hub.send_cmd(cmd);
+                }
+                (
+                    "200 OK",
+                    "application/json; charset=utf-8",
+                    String::new(),
+                    b"{\"ok\":true}".to_vec(),
+                )
+            }
+            ("POST", "/api/cmd") => {
+                let body_str = String::from_utf8_lossy(&body);
+                if let Some(cmd) = dispatch_cmd_json(&body_str, uart_tap) {
+                    hub.send_cmd(cmd);
+                }
+                (
+                    "200 OK",
+                    "application/json; charset=utf-8",
+                    String::new(),
+                    b"{\"ok\":true}".to_vec(),
+                )
+            }
+            _ => (
+                "404 Not Found",
+                "text/plain; charset=utf-8",
+                String::new(),
+                b"Not Found".to_vec(),
+            ),
+        };
 
         let conn_hdr = if want_close { "close" } else { "keep-alive" };
         let header = format!(
@@ -1508,13 +1605,23 @@ fn build_state_json(machine: &Machine, session: &mut UiSession, q: &StateQuery) 
     out.push('}');
 
     out.push_str(&format!(
-        ",\"plic\":{{\"virtio_blk\":{},\"virtio_rng\":{},\"virtio_9p\":{},\"virtio_net\":{},\"uart\":{},\"rtc\":{}}}",
+        ",\"plic\":{{\"virtio_blk\":{},\"virtio_rng\":{},\"virtio_9p\":{},\"virtio_net\":{},\"virtio_gpu\":{},\"virtio_input\":{},\"uart\":{},\"rtc\":{}}}",
         machine.bus.virtio.irq_pending(),
         machine.bus.virtio_rng.irq_pending(),
         machine.bus.virtio_9p.irq_pending(),
         machine.bus.virtio_net.irq_pending(),
+        machine.bus.virtio_gpu.irq_pending(),
+        machine.bus.virtio_input.irq_pending(),
         machine.bus.uart.irq_pending(),
         machine.bus.rtc.irq_enabled && machine.bus.rtc.irq_status,
+    ));
+    out.push_str(&format!(
+        ",\"display\":{{\"enabled\":{},\"width\":{},\"height\":{},\"seq\":{},\"frames\":{}}}",
+        machine.bus.display.enabled,
+        machine.bus.display.width,
+        machine.bus.display.height,
+        machine.bus.display.dirty_seq,
+        machine.bus.display.frames_flushed,
     ));
 
     // Watchpoints section
@@ -1766,6 +1873,21 @@ fn append_peripherals_json(out: &mut String, machine: &Machine) {
         rtc.offset_ns,
         rtc.alarm_armed,
         rtc.irq_enabled && rtc.irq_status,
+    ));
+    out.push_str(&format!(
+        "\"gpu\":{{\"attached\":{},\"width\":{},\"height\":{},\"frames\":{},\"irq\":{}}},",
+        machine.bus.virtio_gpu.mmio.attached,
+        machine.bus.display.width,
+        machine.bus.display.height,
+        machine.bus.display.frames_flushed,
+        machine.bus.virtio_gpu.irq_pending(),
+    ));
+    out.push_str(&format!(
+        "\"input\":{{\"attached\":{},\"events\":{},\"pending\":{},\"irq\":{}}},",
+        machine.bus.virtio_input.mmio.attached,
+        machine.bus.virtio_input.total_events,
+        machine.bus.virtio_input.pending.len(),
+        machine.bus.virtio_input.irq_pending(),
     ));
     out.push_str(&format!(
         "\"clint\":{{\"mtime\":{},\"msip0\":{},\"mtimecmp0\":{}}}}}",
@@ -2135,6 +2257,495 @@ fn json_get_u64(json: &str, key: &str) -> Option<u64> {
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(rest.len());
     rest[..end].parse::<u64>().ok()
+}
+
+fn json_get_i64(json: &str, key: &str) -> Option<i64> {
+    let rest = find_json_field_value(json, key)?;
+    let mut chars = rest.char_indices();
+    let mut end = 0usize;
+    for (idx, ch) in &mut chars {
+        if (idx == 0 && (ch == '-' || ch == '+')) || ch.is_ascii_digit() {
+            end = idx + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if end == 0 {
+        None
+    } else {
+        rest[..end].parse::<i64>().ok()
+    }
+}
+
+fn parse_u64_flex(s: &str) -> Option<u64> {
+    let s = s.trim();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok()
+    } else {
+        s.parse::<u64>().ok()
+    }
+}
+
+fn dispatch_input_json(body: &str) -> Option<UiCommand> {
+    let kind = json_get_str(body, "kind")?;
+    match kind.as_str() {
+        "key" => {
+            let code = json_get_u64(body, "code")? as u16;
+            let down = json_get_bool(body, "down").unwrap_or(true);
+            Some(UiCommand::InputKey { code, down })
+        }
+        "mouse" => {
+            let dx = json_get_i64(body, "dx").unwrap_or(0) as i32;
+            let dy = json_get_i64(body, "dy").unwrap_or(0) as i32;
+            let btn = json_get_u64(body, "btn").map(|b| {
+                let code = match b {
+                    0 => crate::gpu::BTN_LEFT,
+                    2 => crate::gpu::BTN_RIGHT,
+                    _ => crate::gpu::BTN_LEFT,
+                };
+                (code, json_get_bool(body, "down").unwrap_or(true))
+            });
+            Some(UiCommand::InputMouse { dx, dy, btn })
+        }
+        _ => None,
+    }
+}
+
+/// Starts the live HTTP Visual UI server on `addr` for an RV64 `Machine64`.
+pub fn serve_machine64_ui(
+    machine: &mut Machine64,
+    addr: &str,
+    start_paused: bool,
+) -> io::Result<()> {
+    let listener = TcpListener::bind(addr)?;
+    let bound = listener.local_addr()?;
+    eprintln!("Web Inspector UI (rv64) listening at http://{bound}");
+    serve_machine64_ui_listener(listener, machine, start_paused)
+}
+
+struct UiSession64 {
+    running: bool,
+    state_ver: u64,
+    selected_hart: usize,
+    breakpoints: HashSet<u64>,
+    prev_regs: Vec<[u64; 32]>,
+    events: VecDeque<String>,
+    uart_tap: Arc<UiUartTap>,
+    mips: f64,
+    mips_window_start: Instant,
+    mips_window_instret: u64,
+}
+
+impl UiSession64 {
+    fn new(machine: &mut Machine64, start_paused: bool) -> Self {
+        let uart_tap = machine.bus.uart.attach_ui_tap();
+        let prev_regs = machine.harts.iter().map(|h| h.regs).collect();
+        let total_ins: u64 = machine.harts.iter().map(|h| h.csr.minstret).sum();
+        let mut events = VecDeque::with_capacity(32);
+        events.push_back(format!(
+            "RV64 UI session initialized (pc={:#018x}, state={})",
+            machine.harts[0].pc,
+            if start_paused { "PAUSED" } else { "RUNNING" }
+        ));
+        Self {
+            running: !start_paused,
+            state_ver: 1,
+            selected_hart: 0,
+            breakpoints: HashSet::new(),
+            prev_regs,
+            events,
+            uart_tap,
+            mips: 0.0,
+            mips_window_start: Instant::now(),
+            mips_window_instret: total_ins,
+        }
+    }
+
+    fn push_event(&mut self, msg: String) {
+        if self.events.len() >= 32 {
+            self.events.pop_front();
+        }
+        self.events.push_back(msg);
+        self.state_ver = self.state_ver.wrapping_add(1).max(1);
+    }
+}
+
+/// Drives the live HTTP UI server over a pre-bound `TcpListener` for RV64 `Machine64`.
+pub fn serve_machine64_ui_listener(
+    listener: TcpListener,
+    machine: &mut Machine64,
+    start_paused: bool,
+) -> io::Result<()> {
+    let mut session = UiSession64::new(machine, start_paused);
+    let hub = Arc::new(UiMailbox::new());
+    let tap = Arc::clone(&session.uart_tap);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let _ = listener.set_nonblocking(true);
+
+    let accept_hub = Arc::clone(&hub);
+    let accept_tap = Arc::clone(&tap);
+    let accept_shut = Arc::clone(&shutdown);
+    let accept_thread = thread::spawn(move || {
+        while !accept_shut.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let c_hub = Arc::clone(&accept_hub);
+                    let c_tap = Arc::clone(&accept_tap);
+                    let c_shut = Arc::clone(&accept_shut);
+                    thread::spawn(move || {
+                        let _ = handle_http_client(stream, &c_hub, &c_tap, &c_shut);
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(15));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let should_stop = |m: &Machine64| {
+        m.harts.iter().all(|h| h.halted)
+            || m.bus.tohost_value64.is_some()
+            || m.bus.syscon_action.is_some()
+    };
+
+    loop {
+        if session.running && !should_stop(machine) && !machine.bus.uart.host_exit_requested() {
+            let all_wfi = machine.harts.iter().all(|h| h.wfi || h.halted);
+            if all_wfi {
+                machine.bus.uart.wait_rx_timeout(Duration::from_millis(2));
+                machine.bus.clint.tick(50);
+                machine.run_round(1);
+            } else {
+                machine.run_round(8192);
+            }
+            session.state_ver = session.state_ver.wrapping_add(1).max(1);
+            let now = Instant::now();
+            let dt = now.duration_since(session.mips_window_start).as_secs_f64();
+            if dt >= 0.25 {
+                let total_ins: u64 = machine.harts.iter().map(|h| h.csr.minstret).sum();
+                let d = total_ins.saturating_sub(session.mips_window_instret);
+                session.mips = (d as f64 / 1e6) / dt.max(1e-6);
+                session.mips_window_start = now;
+                session.mips_window_instret = total_ins;
+            }
+            if should_stop(machine) {
+                session.running = false;
+                session.push_event("RV64 execution stopped".to_string());
+            }
+            hub.live_ver.store(session.state_ver, Ordering::Release);
+            if hub.has_work.load(Ordering::Acquire) {
+                let (cmds, queries) = hub.drain_if_pending();
+                if process_batch64(machine, &mut session, &hub, cmds, queries, &should_stop) {
+                    break;
+                }
+            }
+        } else {
+            let (cmds, queries) = hub.wait_for_work(Duration::from_millis(40));
+            if machine.bus.uart.host_exit_requested() {
+                break;
+            }
+            if process_batch64(machine, &mut session, &hub, cmds, queries, &should_stop) {
+                break;
+            }
+        }
+    }
+
+    shutdown.store(true, Ordering::Release);
+    let _ = accept_thread.join();
+    Ok(())
+}
+
+fn process_batch64(
+    machine: &mut Machine64,
+    session: &mut UiSession64,
+    hub: &UiMailbox,
+    cmds: Vec<CmdEnvelope>,
+    queries: Vec<QueryPayload>,
+    should_stop: &dyn Fn(&Machine64) -> bool,
+) -> bool {
+    let mut should_quit = false;
+    for env in cmds {
+        match env.cmd {
+            UiCommand::Run => {
+                if !should_stop(machine) {
+                    session.running = true;
+                    session.mips_window_start = Instant::now();
+                    session.mips_window_instret =
+                        machine.harts.iter().map(|h| h.csr.minstret).sum();
+                    session.push_event("RV64 execution resumed".to_string());
+                }
+            }
+            UiCommand::Pause => {
+                session.running = false;
+                session.push_event(format!(
+                    "Paused at pc={:#018x}",
+                    machine.harts[session.selected_hart].pc
+                ));
+            }
+            UiCommand::Step(n) => {
+                session.running = false;
+                session.prev_regs = machine.harts.iter().map(|h| h.regs).collect();
+                for _ in 0..n.clamp(1, 100_000) {
+                    if should_stop(machine) {
+                        break;
+                    }
+                    machine.run_round(1);
+                }
+                session.state_ver = session.state_ver.wrapping_add(1).max(1);
+            }
+            UiCommand::SelectHart(h) if h < machine.harts.len() => {
+                session.selected_hart = h;
+                session.state_ver = session.state_ver.wrapping_add(1).max(1);
+            }
+            UiCommand::SetReg { reg, val } => {
+                let target = session.selected_hart.min(machine.harts.len() - 1);
+                session.prev_regs = machine.harts.iter().map(|h| h.regs).collect();
+                machine.harts[target].set_reg(reg as usize, val as u64);
+                session.push_event(format!("Edited h{target}.x{reg} = {val:#010x}"));
+            }
+            UiCommand::InputKey { code, down } => {
+                machine.bus.virtio_input.push_key(code, down);
+                machine.bus.sync_irqs(true);
+                session.state_ver = session.state_ver.wrapping_add(1).max(1);
+            }
+            UiCommand::InputMouse { dx, dy, btn } => {
+                machine.bus.virtio_input.push_rel_mouse(dx, dy, btn);
+                machine.bus.sync_irqs(true);
+                session.state_ver = session.state_ver.wrapping_add(1).max(1);
+            }
+            UiCommand::Quit => should_quit = true,
+            _ => {}
+        }
+        let _ = env.ack.send(());
+        if should_quit {
+            break;
+        }
+    }
+    hub.live_ver.store(session.state_ver, Ordering::Release);
+
+    for item in queries {
+        match item {
+            QueryPayload::State { query: q, reply } => {
+                let _ = reply.send(build_state_json64(machine, session, &q, should_stop));
+            }
+            QueryPayload::Framebuffer { last_seq, reply } => {
+                let d = &machine.bus.display;
+                let changed = d.enabled && d.dirty_seq != last_seq;
+                let _ = reply.send(FrameReply {
+                    enabled: d.enabled,
+                    width: d.width,
+                    height: d.height,
+                    seq: d.dirty_seq,
+                    frames: d.frames_flushed,
+                    rgba: if changed { d.fb.clone() } else { Vec::new() },
+                });
+            }
+            QueryPayload::ProfileFolded { reply } => {
+                let _ = reply.send(String::new());
+            }
+            QueryPayload::Snapshot { reply } => {
+                let _ = reply.send(Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "snapshot export not yet implemented for rv64",
+                )));
+            }
+        }
+    }
+    should_quit
+}
+
+fn build_state_json64(
+    machine: &Machine64,
+    session: &UiSession64,
+    q: &StateQuery,
+    should_stop: &dyn Fn(&Machine64) -> bool,
+) -> String {
+    let sel = session
+        .selected_hart
+        .min(machine.harts.len().saturating_sub(1));
+    let hart = &machine.harts[sel];
+    let prev = session.prev_regs.get(sel).copied().unwrap_or(hart.regs);
+    let total_ins: u64 = machine.harts.iter().map(|h| h.csr.minstret).sum();
+    let wfi = machine.harts.iter().all(|h| h.wfi || h.halted) && !should_stop(machine);
+    let (u_start, u_end, u_bytes) = session.uart_tap.read_tx_since(q.uart_from);
+    let uart_text = String::from_utf8_lossy(&u_bytes);
+
+    let mut out = String::with_capacity(4096);
+    out.push('{');
+    out.push_str(&format!(
+        "\"arch\":\"rv64\",\"ver\":{},\"delta\":false,\"running\":{},\"halted\":{},\"wfi\":{},\"block_cache\":true,\"prof_enabled\":false,\"selected_hart\":{},\"instret\":{},\"total_instret\":{},\"mips\":{:.2},\"mtime\":{}",
+        session.state_ver,
+        session.running,
+        should_stop(machine),
+        wfi,
+        sel,
+        hart.csr.minstret,
+        total_ins,
+        session.mips,
+        machine.bus.clint.mtime,
+    ));
+    out.push_str(&format!(
+        ",\"smp\":{},\"machine\":\"{}\",\"ram_mb\":{},\"exts\":{{\"c\":{},\"f\":{},\"d\":{},\"b\":{},\"zicond\":{},\"custom\":false}}",
+        machine.harts.len(),
+        if matches!(machine.bus.machine, crate::bus::MachineKind::Virt) { "virt" } else { "mini" },
+        machine.bus.ram.len() / (1024 * 1024),
+        (hart.csr.misa & MISA_BIT_C) != 0,
+        (hart.csr.misa & MISA_BIT_F) != 0,
+        (hart.csr.misa & MISA_BIT_D) != 0,
+        hart.enable_b,
+        hart.enable_zicond,
+    ));
+    out.push_str(",\"tt\":{\"oldest\":0,\"max\":0,\"checkpoints\":0},\"cow\":{\"ready\":false,\"last_restored_pages\":0}");
+
+    let c = &hart.csr;
+    let satp_mode = match c.satp >> SATP64_MODE_SHIFT {
+        8 => "Sv39",
+        9 => "Sv48",
+        _ => "Bare",
+    };
+    let asid = (c.satp >> SATP64_ASID_SHIFT) & 0xFFFF;
+    let root_ppn = c.satp & ((1u64 << 44) - 1);
+    out.push_str(&format!(
+        ",\"hart\":{{\"id\":{},\"pc\":\"{:#018x}\",\"pc_u32\":{},\"priv\":\"{}\",\"regs\":[{}],\"prev_regs\":[{}],\"regs_hex\":[{}],\"fprs\":[{}],",
+        hart.hart_id,
+        hart.pc,
+        hart.pc as u32,
+        priv_label(hart.priv_mode),
+        hart.regs.iter().map(|r| r.to_string()).collect::<Vec<_>>().join(","),
+        prev.iter().map(|r| r.to_string()).collect::<Vec<_>>().join(","),
+        hart.regs.iter().map(|r| format!("\"{r:#018x}\"")).collect::<Vec<_>>().join(","),
+        if (hart.csr.misa & (MISA_BIT_F | MISA_BIT_D)) != 0 {
+            hart.fprs.iter().map(|f| format!("\"{f:#018x}\"")).collect::<Vec<_>>().join(",")
+        } else {
+            String::new()
+        },
+    ));
+    out.push_str(&format!(
+        "\"csrs\":{{\"mstatus\":{},\"misa\":{},\"mie\":{},\"mip\":{},\"mtvec\":{},\"mepc\":{},\"mcause\":{},\"mcause_str\":\"{}\",\"mtval\":{},\"satp\":{},\"satp_mode\":\"{}\",\"asid\":{},\"root_ppn\":{},\"stvec\":{},\"sepc\":{},\"scause\":{},\"scause_str\":\"{}\",\"stval\":{},\"stimecmp\":\"{:#018x}\",\"fcsr\":{}}},\"pmp\":[]}}",
+        c.mstatus as u32, c.misa as u32, c.mie as u32, c.effective_mip() as u32, c.mtvec as u32,
+        c.mepc as u32, c.mcause as u32, cause_desc(c.mcause as u32), c.mtval as u32,
+        c.satp as u32, satp_mode, asid, root_ppn as u32,
+        c.stvec as u32, c.sepc as u32, c.scause as u32, cause_desc(c.scause as u32),
+        c.stval as u32, c.stimecmp, c.fcsr,
+    ));
+
+    out.push_str(&format!(
+        ",\"plic\":{{\"virtio_blk\":{},\"virtio_rng\":{},\"virtio_9p\":{},\"virtio_net\":{},\"virtio_gpu\":{},\"virtio_input\":{},\"uart\":{},\"rtc\":{}}}",
+        machine.bus.virtio.irq_pending(),
+        machine.bus.virtio_rng.irq_pending(),
+        machine.bus.virtio_9p.irq_pending(),
+        machine.bus.virtio_net.irq_pending(),
+        machine.bus.virtio_gpu.irq_pending(),
+        machine.bus.virtio_input.irq_pending(),
+        machine.bus.uart.irq_pending(),
+        machine.bus.rtc.irq_enabled && machine.bus.rtc.irq_status,
+    ));
+    out.push_str(&format!(
+        ",\"display\":{{\"enabled\":{},\"width\":{},\"height\":{},\"seq\":{},\"frames\":{}}}",
+        machine.bus.display.enabled,
+        machine.bus.display.width,
+        machine.bus.display.height,
+        machine.bus.display.dirty_seq,
+        machine.bus.display.frames_flushed,
+    ));
+    out.push_str(",\"watchpoints\":[],\"cov\":{\"enabled\":false,\"unique\":0,\"total\":0,\"buckets\":[]},\"prof\":{\"enabled\":false,\"samples\":0,\"steps\":0,\"hotspots\":[],\"flame\":[]},\"crashes\":[]");
+
+    // Memory peek (RAM_BASE fallback + Sv39/Sv48 VA translation)
+    let mem_va = parse_u64_flex(&format!("{:#x}", q.mem_addr)).unwrap_or(RAM_BASE as u64);
+    let eff_priv = if q.mem_virt && (c.satp >> SATP64_MODE_SHIFT) != 0 {
+        hart.priv_mode.min(PRIV_SUPERVISOR)
+    } else {
+        PRIV_MACHINE
+    };
+    let pa = if q.mem_virt {
+        hart.mmu
+            .peek_translate(mem_va, eff_priv, c.satp, &machine.bus.ram)
+    } else {
+        Some(mem_va)
+    };
+    let mut hex = String::new();
+    let mut ok = false;
+    if let Some(p) = pa {
+        for off in 0..q.mem_len {
+            if let Some(ram_off) = machine.bus.ram_offset_u64(p.wrapping_add(off as u64), 1) {
+                hex.push_str(&format!("{:02x}", machine.bus.ram[ram_off]));
+                ok = true;
+            } else {
+                break;
+            }
+        }
+    }
+    out.push_str(&format!(
+        ",\"mem\":{{\"addr\":{mem_va},\"virt\":{},\"pa\":\"{:#018x}\",\"pte\":\"\",\"ok\":{ok},\"hex\":\"{hex}\"}}",
+        q.mem_virt, pa.unwrap_or(0)
+    ));
+
+    // Disassembly preview
+    out.push_str(&format!(
+        ",\"disasm_base\":\"{:#018x}\",\"disasm_follow\":{},\"disasm_virt\":{},\"disasm\":[",
+        q.disasm_addr.map_or(hart.pc, |v| v as u64),
+        q.disasm_addr.is_none(),
+        q.disasm_virt
+    ));
+    let mut d_pc = q.disasm_addr.map_or(hart.pc, |v| v as u64);
+    for i in 0..20 {
+        let Some(pa) = hart
+            .mmu
+            .peek_translate(d_pc, eff_priv, c.satp, &machine.bus.ram)
+        else {
+            break;
+        };
+        let Some(off0) = machine.bus.ram_offset_u64(pa, 2) else {
+            break;
+        };
+        let lo = u16::from_le_bytes([machine.bus.ram[off0], machine.bus.ram[off0 + 1]]);
+        let (ir, len, txt) = if (c.misa & MISA_BIT_C) != 0 && (lo & 3) != 3 {
+            let txt = rvc::expand64(lo, (c.misa & MISA_BIT_F) != 0, (c.misa & MISA_BIT_D) != 0)
+                .map(|w| disasm::disassemble64(w, d_pc))
+                .unwrap_or_else(|| format!("c.illegal {lo:#06x}"));
+            (lo as u32, 2u64, txt)
+        } else {
+            let Some(off4) = machine.bus.ram_offset_u64(pa, 4) else {
+                break;
+            };
+            let ir = u32::from_le_bytes(machine.bus.ram[off4..off4 + 4].try_into().unwrap());
+            (ir, 4u64, disasm::disassemble64(ir, d_pc))
+        };
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            "{{\"va\":\"{d_pc:#018x}\",\"pa\":\"{pa:#018x}\",\"raw\":\"{ir:#010x}\",\"len\":{len},\"text\":\"",
+        ));
+        push_json_escaped(&mut out, &txt);
+        out.push_str(&format!(
+            "\",\"is_pc\":{},\"bp\":{}}}",
+            d_pc == hart.pc,
+            session.breakpoints.contains(&d_pc)
+        ));
+        d_pc = d_pc.wrapping_add(len);
+    }
+    out.push(']');
+
+    out.push_str(",\"events\":[");
+    for (i, ev) in session.events.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push('"');
+        push_json_escaped(&mut out, ev);
+        out.push('"');
+    }
+    out.push(']');
+
+    out.push_str(&format!(
+        ",\"uart\":{{\"start\":{u_start},\"end\":{u_end},\"text\":\""
+    ));
+    push_json_escaped(&mut out, &uart_text);
+    out.push_str("\"}}");
+    out
 }
 
 fn json_get_bool(json: &str, key: &str) -> Option<bool> {
