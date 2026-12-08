@@ -102,6 +102,7 @@ pub enum DecodedOp64 {
         rs1: u8,
         rs2: u8,
     },
+    Fence,
     FenceI,
     Amo {
         f3: u8,
@@ -643,13 +644,7 @@ impl Hart64 {
                 rs1,
                 rs2,
             },
-            0x0F if f3 == 0 => DecodedOp64::System {
-                ir: word,
-                f3: 0xFF,
-                rd: 0,
-                rs1: 0,
-                csr: 0,
-            }, // NOP FENCE
+            0x0F if f3 == 0 => DecodedOp64::Fence,
             0x0F if f3 == 1 => DecodedOp64::FenceI,
             0x2F if f3 == 2 || f3 == 3 => DecodedOp64::Amo {
                 f3,
@@ -1666,6 +1661,7 @@ impl Hart64 {
                 self.set_reg(rd as usize, res);
                 Ok(next_pc)
             }
+            DecodedOp64::Fence => Ok(next_pc),
             DecodedOp64::FenceI => {
                 self.invalidate_caches();
                 bus.invalidate_icache_all();
@@ -1913,9 +1909,6 @@ impl Hart64 {
         csr: u32,
         next_pc: u64,
     ) -> Result<u64, Trap64> {
-        if f3 == 0xFF {
-            return Ok(next_pc); // FENCE
-        }
         if f3 == 0 {
             if (ir & 0xFE00_7FFF) == 0x1200_0073 {
                 if self.priv_mode < PRIV_SUPERVISOR

@@ -5931,3 +5931,278 @@ fn phase_l_aarch64_bitmanip_and_zicond_codegen_parity() {
     ]);
     assert_eq!(last_w, 0xD65F_03C0);
 }
+
+#[test]
+fn phase_m_cpu64_and_jit64_fence_coalescing() {
+    use rv32ima_rs::cpu64::Machine64;
+
+    let fence = 0x0FF0_000Fu32; // FENCE iorw, iorw
+    let prog = [
+        enc_i(30, 0, 0x0, 5, 0x13),  // li t0, 30
+        enc_i(3, 10, 0x0, 10, 0x13), // loop: addi a0, a0, 3
+        fence,                       // fence (coalesced inside block + JIT64!)
+        enc_i(-1, 5, 0x0, 5, 0x13),  // addi t0, t0, -1
+        enc_b(-12, 0, 5, 0x1),       // bne t0, x0, loop
+        enc_j(0, 0),                 // halt `j .`
+    ];
+    let end_pc = RAM_BASE as u64 + 20;
+
+    let mut bus = Bus::with_ram_size(512 * 1024, Uart8250::new_headless(None, None));
+    for (i, w) in prog.iter().enumerate() {
+        bus.write32(RAM_BASE + (i as u32) * 4, *w).unwrap();
+    }
+    let mut m = Machine64::new(bus, 1);
+    m.harts[0].pc = RAM_BASE as u64;
+    for _ in 0..20 {
+        if m.harts[0].pc == end_pc {
+            break;
+        }
+        m.run_round(1024);
+    }
+    assert_eq!(m.harts[0].pc, end_pc);
+    assert_eq!(m.harts[0].regs[10], 90);
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    {
+        assert!(m.harts[0].jit64.compiled_blocks > 0);
+        assert!(m.harts[0].jit64.jit_execs > 0);
+    }
+}
+
+#[test]
+fn phase_m_rv64_time_travel_and_gdb_bs_bc() {
+    use rv32ima_rs::cpu64::Machine64;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::thread;
+
+    let mut bus = Bus::with_ram_size(512 * 1024, Uart8250::new_headless(None, None));
+    let data_pa = RAM_BASE + 0x2000;
+    // +0: lui t1, 0x80002 (wait: negative in RV64! Use auipc + 0x2000 for 0x80002000)
+    let prog = [
+        enc_u(0x2000, 6, 0x17),     // +0: auipc t1, 0x2000 -> 0x8000_2000
+        enc_i(10, 0, 0x0, 5, 0x13), // +4: li t0, 10
+        enc_i(42, 0, 0x0, 7, 0x13), // +8: li t2, 42
+        enc_s(0, 7, 6, 0x3, 0x23),  // +12: sd t2, 0(t1)
+        enc_i(1, 5, 0x0, 5, 0x13),  // +16: addi t0, t0, 1 -> 11
+        0x0010_0073u32,             // +20: ebreak
+    ];
+    for (i, w) in prog.iter().enumerate() {
+        bus.write32(RAM_BASE + (i as u32) * 4, *w).unwrap();
+    }
+
+    let mut machine = Machine64::new(bus, 1);
+    machine.harts[0].pc = RAM_BASE as u64;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        gdb::serve_machine64_stream_time_travel(&mut machine, stream).unwrap();
+        machine
+    });
+
+    let mut cli = TcpStream::connect(addr).unwrap();
+    let send_pkt = |s: &mut TcpStream, body: &str| {
+        let sum: u8 = body.bytes().fold(0u8, |acc, b| acc.wrapping_add(b));
+        let pkt = format!("${body}#{sum:02x}");
+        s.write_all(pkt.as_bytes()).unwrap();
+    };
+    let read_pkt = |s: &mut TcpStream| -> String {
+        let mut buf = [0u8; 4096];
+        let mut collected = String::new();
+        loop {
+            let n = s.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            collected.push_str(&String::from_utf8_lossy(&buf[..n]));
+            if let Some(dollar) = collected.find('$') {
+                if let Some(hash) = collected[dollar + 1..].find('#') {
+                    let end = dollar + 1 + hash + 3;
+                    if collected.len() >= end {
+                        let _ = s.write_all(b"+");
+                        return collected[dollar + 1..dollar + 1 + hash].to_string();
+                    }
+                }
+            }
+        }
+        String::new()
+    };
+
+    send_pkt(&mut cli, "qSupported");
+    let qsup = read_pkt(&mut cli);
+    assert!(qsup.contains("ReverseStep+") && qsup.contains("ReverseContinue+"));
+
+    // Set breakpoint at +12 (`sd`) and continue to ebreak (+20), then `bs` and `bc`!
+    send_pkt(&mut cli, &format!("Z0,{:x},4", RAM_BASE + 12));
+    assert_eq!(read_pkt(&mut cli), "OK");
+    send_pkt(&mut cli, "c");
+    assert_eq!(read_pkt(&mut cli), "S05"); // stopped on Z0 @ +12
+    send_pkt(&mut cli, "c");
+    assert_eq!(read_pkt(&mut cli), "S05"); // stopped on ebreak @ +20
+
+    // Reverse step 1 instruction: should rewind addi t0 (t0 goes back 11 -> 10!)
+    send_pkt(&mut cli, "bs");
+    assert_eq!(read_pkt(&mut cli), "S05");
+    send_pkt(&mut cli, "p5");
+    let r5_after_bs = read_pkt(&mut cli);
+    let r5_val = u64::from_le_bytes(
+        (0..8)
+            .map(|k| u8::from_str_radix(&r5_after_bs[k * 2..k * 2 + 2], 16).unwrap())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(r5_val, 10, "bs did not roll back addi t0");
+
+    // Reverse continue: should roll back past `sd` to breakpoint at +12 (data_pa restored to 0!)
+    send_pkt(&mut cli, "bc");
+    assert_eq!(read_pkt(&mut cli), "S05");
+    send_pkt(&mut cli, "p20"); // pc
+    let pc_hex = read_pkt(&mut cli);
+    let pc_val = u64::from_le_bytes(
+        (0..8)
+            .map(|k| u8::from_str_radix(&pc_hex[k * 2..k * 2 + 2], 16).unwrap())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(pc_val, RAM_BASE as u64 + 12);
+
+    send_pkt(&mut cli, "D");
+    let _ = read_pkt(&mut cli);
+    drop(cli);
+    let mut final_m = srv.join().unwrap();
+    assert_eq!(final_m.bus.read64(data_pa as u64).unwrap(), 0);
+}
+
+#[test]
+fn phase_m_rv64_ui_time_travel_scrubber() {
+    use rv32ima_rs::cpu64::Machine64;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::thread;
+
+    let mut bus = Bus::with_ram_size(512 * 1024, Uart8250::new_headless(None, None));
+    let prog = [
+        enc_i(1, 10, 0x0, 10, 0x13), // addi a0, a0, 1
+        enc_i(1, 10, 0x0, 10, 0x13),
+        enc_i(1, 10, 0x0, 10, 0x13),
+        enc_i(1, 10, 0x0, 10, 0x13),
+        enc_j(0, (-16i32) as u32), // loop back to +0
+    ];
+    for (i, w) in prog.iter().enumerate() {
+        bus.write32(RAM_BASE + (i as u32) * 4, *w).unwrap();
+    }
+    let mut machine = Machine64::new(bus, 1);
+    machine.harts[0].pc = RAM_BASE as u64;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+        ui::serve_machine64_ui_listener(listener, &mut machine, true).unwrap();
+    });
+
+    let http_get = |path: &str| -> String {
+        let mut s = TcpStream::connect(addr).unwrap();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).unwrap();
+        let mut buf = String::new();
+        s.read_to_string(&mut buf).unwrap();
+        buf
+    };
+    let post_cmd = |json: &str| -> String {
+        let mut s = TcpStream::connect(addr).unwrap();
+        let req = format!(
+            "POST /api/cmd HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            json.len(),
+            json
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut buf = String::new();
+        s.read_to_string(&mut buf).unwrap();
+        buf
+    };
+
+    let _ = post_cmd("{\"cmd\":\"step\",\"n\":10}");
+    let s1 = http_get("/api/state?ver=0");
+    assert!(s1.contains("\"instret\":10"));
+
+    let _ = post_cmd("{\"cmd\":\"bs\",\"n\":3}");
+    let s2 = http_get("/api/state?ver=0");
+    assert!(s2.contains("\"instret\":7"));
+
+    let _ = post_cmd("{\"cmd\":\"seek\",\"instret\":2}");
+    let s3 = http_get("/api/state?ver=0");
+    assert!(s3.contains("\"instret\":2"));
+
+    let _ = post_cmd("{\"cmd\":\"quit\"}");
+    srv.join().unwrap();
+}
+
+#[test]
+fn phase_m_aarch64_div_rem_and_sv32_refill_codegen() {
+    use rv32ima_rs::block::DecodedBlock;
+    use rv32ima_rs::bus::CachedInst;
+    use rv32ima_rs::cpu::DecodedOp;
+    use rv32ima_rs::jit_aarch64::compile_block_aarch64;
+
+    let mut blk = DecodedBlock::empty();
+    blk.len = 6;
+    blk.insts[0].op = DecodedOp::Op {
+        kind: 14,
+        rd: 10,
+        rs1: 10,
+        rs2: 11,
+    }; // div
+    blk.insts[1].op = DecodedOp::Op {
+        kind: 15,
+        rd: 10,
+        rs1: 10,
+        rs2: 12,
+    }; // divu
+    blk.insts[2].op = DecodedOp::Op {
+        kind: 16,
+        rd: 10,
+        rs1: 10,
+        rs2: 11,
+    }; // rem
+    blk.insts[3].op = DecodedOp::Op {
+        kind: 17,
+        rd: 10,
+        rs1: 10,
+        rs2: 12,
+    }; // remu
+    blk.insts[4].op = DecodedOp::Load {
+        f3: 2,
+        rd: 10,
+        rs1: 2,
+        offset: 0,
+    }; // lw (Sv32 + refill path)
+    blk.insts[5] = CachedInst {
+        ir: 0,
+        len: 4,
+        op: DecodedOp::Jalr {
+            rd: 0,
+            rs1: 1,
+            offset: 0,
+        },
+    };
+    let (code, loop_top) = compile_block_aarch64(&blk).expect("A64 div/rem + Sv32 refill ok");
+    assert!(loop_top > 0 && (code.len() & 3) == 0);
+    // Verify `blr x9` (`0xD63F_0120`) is emitted for in-JIT Sv32 TLB refill
+    let has_blr_x9 = code
+        .chunks(4)
+        .any(|c| c.len() == 4 && u32::from_le_bytes([c[0], c[1], c[2], c[3]]) == 0xD63F_0120);
+    assert!(
+        has_blr_x9,
+        "expected in-JIT BLR X9 refill call in A64 codegen"
+    );
+    let last_w = u32::from_le_bytes([
+        code[code.len() - 4],
+        code[code.len() - 3],
+        code[code.len() - 2],
+        code[code.len() - 1],
+    ]);
+    assert_eq!(last_w, 0xD65F_03C0);
+}

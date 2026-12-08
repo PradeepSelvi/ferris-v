@@ -372,6 +372,79 @@ impl CowSnapshot64 {
     }
 }
 
+fn collect_dirty_undo_pages(
+    shadow_ram: &mut Vec<u8>,
+    bus: &mut Bus,
+) -> Vec<(usize, Box<[u8; PAGE_SIZE]>)> {
+    if shadow_ram.len() != bus.ram.len() {
+        shadow_ram.resize(bus.ram.len(), 0);
+    }
+    let ram_len = bus.ram.len();
+    let mut undo_pages = Vec::new();
+    for (word_idx, word) in bus.dirty_bitmap.iter_mut().enumerate() {
+        let mut w = *word;
+        if w == 0 {
+            continue;
+        }
+        *word = 0;
+        while w != 0 {
+            let bit = w.trailing_zeros() as usize;
+            w &= w - 1;
+            let page_idx = (word_idx << 6) | bit;
+            let start = page_idx << 12;
+            if start >= ram_len {
+                continue;
+            }
+            let end = (start + PAGE_SIZE).min(ram_len);
+            let mut prev = Box::new([0u8; PAGE_SIZE]);
+            prev[..(end - start)].copy_from_slice(&shadow_ram[start..end]);
+            shadow_ram[start..end].copy_from_slice(&bus.ram[start..end]);
+            undo_pages.push((page_idx, prev));
+        }
+    }
+    undo_pages
+}
+
+fn discard_dirty_from_shadow(shadow_ram: &[u8], bus: &mut Bus) {
+    let ram_len = bus.ram.len().min(shadow_ram.len());
+    for word_idx in 0..bus.dirty_bitmap.len() {
+        let mut w = bus.dirty_bitmap[word_idx];
+        if w == 0 {
+            continue;
+        }
+        bus.dirty_bitmap[word_idx] = 0;
+        while w != 0 {
+            let bit = w.trailing_zeros() as usize;
+            w &= w - 1;
+            let page_idx = (word_idx << 6) | bit;
+            let start = page_idx << 12;
+            if start < ram_len {
+                let end = (start + PAGE_SIZE).min(ram_len);
+                bus.ram[start..end].copy_from_slice(&shadow_ram[start..end]);
+                bus.invalidate_code_page(page_idx);
+            }
+        }
+    }
+}
+
+fn apply_undo_pages(
+    shadow_ram: &mut [u8],
+    bus: &mut Bus,
+    undo_pages: &[(usize, Box<[u8; PAGE_SIZE]>)],
+) {
+    let ram_len = bus.ram.len().min(shadow_ram.len());
+    for (page_idx, old_page) in undo_pages {
+        let start = page_idx << 12;
+        if start < ram_len {
+            let end = (start + PAGE_SIZE).min(ram_len);
+            let slice = &old_page[..(end - start)];
+            shadow_ram[start..end].copy_from_slice(slice);
+            bus.ram[start..end].copy_from_slice(slice);
+            bus.invalidate_code_page(*page_idx);
+        }
+    }
+}
+
 /// Incremental CoW checkpoint storing only the pre-modification 4 KiB pages for fast undo.
 #[derive(Clone)]
 pub struct CowDeltaCheckpoint {
@@ -440,32 +513,7 @@ impl CowTimeline {
     /// Captures a new incremental checkpoint at the current VM state.
     /// Returns the number of dirty 4 KiB pages recorded in this delta.
     pub fn capture(&mut self, harts: &[Hart], bus: &mut Bus) -> usize {
-        if self.shadow_ram.len() != bus.ram.len() {
-            self.shadow_ram.resize(bus.ram.len(), 0);
-        }
-        let ram_len = bus.ram.len();
-        let mut undo_pages = Vec::new();
-        for (word_idx, word) in bus.dirty_bitmap.iter_mut().enumerate() {
-            let mut w = *word;
-            if w == 0 {
-                continue;
-            }
-            *word = 0;
-            while w != 0 {
-                let bit = w.trailing_zeros() as usize;
-                w &= w - 1;
-                let page_idx = (word_idx << 6) | bit;
-                let start = page_idx << 12;
-                if start >= ram_len {
-                    continue;
-                }
-                let end = (start + PAGE_SIZE).min(ram_len);
-                let mut prev = Box::new([0u8; PAGE_SIZE]);
-                prev[..(end - start)].copy_from_slice(&self.shadow_ram[start..end]);
-                self.shadow_ram[start..end].copy_from_slice(&bus.ram[start..end]);
-                undo_pages.push((page_idx, prev));
-            }
-        }
+        let undo_pages = collect_dirty_undo_pages(&mut self.shadow_ram, bus);
         let recorded = undo_pages.len();
         let instret = harts.first().map_or(0, |h| h.instret);
         self.checkpoints.push_back(CowDeltaCheckpoint {
@@ -494,40 +542,113 @@ impl CowTimeline {
             .iter()
             .rposition(|c| c.instret <= target_instret)?;
 
-        // 1. Discard any RAM modifications made after `self.checkpoints.back()` (which `shadow_ram` mirrors).
-        let ram_len = bus.ram.len().min(self.shadow_ram.len());
-        for word_idx in 0..bus.dirty_bitmap.len() {
-            let mut w = bus.dirty_bitmap[word_idx];
-            if w == 0 {
-                continue;
-            }
-            bus.dirty_bitmap[word_idx] = 0;
-            while w != 0 {
-                let bit = w.trailing_zeros() as usize;
-                w &= w - 1;
-                let page_idx = (word_idx << 6) | bit;
-                let start = page_idx << 12;
-                if start < ram_len {
-                    let end = (start + PAGE_SIZE).min(ram_len);
-                    bus.ram[start..end].copy_from_slice(&self.shadow_ram[start..end]);
-                    bus.invalidate_code_page(page_idx);
-                }
+        discard_dirty_from_shadow(&self.shadow_ram, bus);
+
+        while self.checkpoints.len() - 1 > keep_idx {
+            if let Some(newer) = self.checkpoints.pop_back() {
+                apply_undo_pages(&mut self.shadow_ram, bus, &newer.undo_pages);
             }
         }
 
-        // 2. Pop and undo checkpoints strictly newer than `keep_idx` from back -> front.
+        let ckpt = &self.checkpoints[keep_idx];
+        for (snap, hart) in ckpt.harts.iter().zip(harts.iter_mut()) {
+            snap.restore(hart);
+        }
+        ckpt.devices.restore(bus);
+        bus.enable_dirty_tracking();
+        Some(ckpt.instret)
+    }
+}
+
+/// Incremental CoW checkpoint for RV64 harts storing pre-modification 4 KiB pages for fast undo.
+#[derive(Clone)]
+pub struct CowDeltaCheckpoint64 {
+    pub instret: u64,
+    pub harts: Vec<HartSnap64>,
+    pub devices: DeviceSnap,
+    pub undo_pages: Vec<(usize, Box<[u8; PAGE_SIZE]>)>,
+}
+
+/// Rolling in-memory delta timeline for RV64 `Hart64` instances.
+pub struct CowTimeline64 {
+    shadow_ram: Vec<u8>,
+    checkpoints: VecDeque<CowDeltaCheckpoint64>,
+    max_checkpoints: usize,
+}
+
+impl CowTimeline64 {
+    /// Initializes an RV64 timeline from the current VM state and enables dirty tracking.
+    pub fn new(harts: &[Hart64], bus: &mut Bus, max_checkpoints: usize) -> Self {
+        let mut checkpoints = VecDeque::new();
+        checkpoints.push_back(CowDeltaCheckpoint64 {
+            instret: harts.first().map_or(0, |h| h.csr.minstret),
+            harts: harts.iter().map(HartSnap64::capture).collect(),
+            devices: DeviceSnap::capture(bus),
+            undo_pages: Vec::new(),
+        });
+        let shadow_ram = bus.ram.clone();
+        bus.enable_dirty_tracking();
+        Self {
+            shadow_ram,
+            checkpoints,
+            max_checkpoints: max_checkpoints.max(2),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.checkpoints.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.checkpoints.is_empty()
+    }
+
+    pub fn oldest_instret(&self) -> Option<u64> {
+        self.checkpoints.front().map(|c| c.instret)
+    }
+
+    pub fn latest(&self) -> Option<&CowDeltaCheckpoint64> {
+        self.checkpoints.back()
+    }
+
+    pub fn instrets(&self) -> Vec<u64> {
+        self.checkpoints.iter().map(|c| c.instret).collect()
+    }
+
+    /// Captures a new incremental RV64 checkpoint, returning the dirty page count.
+    pub fn capture(&mut self, harts: &[Hart64], bus: &mut Bus) -> usize {
+        let undo_pages = collect_dirty_undo_pages(&mut self.shadow_ram, bus);
+        let recorded = undo_pages.len();
+        let instret = harts.first().map_or(0, |h| h.csr.minstret);
+        self.checkpoints.push_back(CowDeltaCheckpoint64 {
+            instret,
+            harts: harts.iter().map(HartSnap64::capture).collect(),
+            devices: DeviceSnap::capture(bus),
+            undo_pages,
+        });
+        while self.checkpoints.len() > self.max_checkpoints {
+            self.checkpoints.pop_front();
+        }
+        recorded
+    }
+
+    /// Rewinds RV64 `harts` and `bus` to the latest checkpoint at or before `target_instret`.
+    pub fn rewind_to_at_or_before(
+        &mut self,
+        target_instret: u64,
+        harts: &mut [Hart64],
+        bus: &mut Bus,
+    ) -> Option<u64> {
+        let keep_idx = self
+            .checkpoints
+            .iter()
+            .rposition(|c| c.instret <= target_instret)?;
+
+        discard_dirty_from_shadow(&self.shadow_ram, bus);
+
         while self.checkpoints.len() - 1 > keep_idx {
             if let Some(newer) = self.checkpoints.pop_back() {
-                for (page_idx, old_page) in newer.undo_pages {
-                    let start = page_idx << 12;
-                    if start < ram_len {
-                        let end = (start + PAGE_SIZE).min(ram_len);
-                        let slice = &old_page[..(end - start)];
-                        self.shadow_ram[start..end].copy_from_slice(slice);
-                        bus.ram[start..end].copy_from_slice(slice);
-                        bus.invalidate_code_page(page_idx);
-                    }
-                }
+                apply_undo_pages(&mut self.shadow_ram, bus, &newer.undo_pages);
             }
         }
 

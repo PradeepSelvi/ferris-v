@@ -11,7 +11,7 @@ use crate::cpu::{Cpu, Hart, Machine, Watchpoint};
 use crate::cpu64::{Hart64, Machine64, Watchpoint64};
 use crate::csr::addr as csr_addr;
 use crate::csr64::{MISA_BIT_D, MISA_BIT_F, SATP64_ASID_SHIFT, SATP64_MODE_SHIFT};
-use crate::replay::TimeTravelEngine;
+use crate::replay::{TimeTravelEngine, TimeTravelEngine64};
 
 const TARGET_XML_BASE: &str = r#"<?xml version="1.0"?>
 <!DOCTYPE target SYSTEM "gdb-target.dtd">
@@ -876,7 +876,7 @@ fn breakpoint_matches(breakpoints: &HashSet<(u32, Option<u16>)>, hart: &Hart) ->
 enum ReverseHitKind {
     Breakpoint,
     Ebreak,
-    Watchpoint(u8, u32),
+    Watchpoint(u8, u64),
 }
 
 fn reverse_continue_harts(
@@ -936,7 +936,7 @@ fn reverse_continue_harts(
                     }
                     step_hits.push((h, ReverseHitKind::Ebreak));
                 } else if let Some((kind, addr)) = hart.hit_watchpoint.take() {
-                    step_hits.push((h, ReverseHitKind::Watchpoint(kind, addr)));
+                    step_hits.push((h, ReverseHitKind::Watchpoint(kind, addr as u64)));
                 } else if breakpoint_matches(breakpoints, hart) {
                     step_hits.push((h, ReverseHitKind::Breakpoint));
                 }
@@ -963,7 +963,7 @@ fn reverse_continue_harts(
             *g_hart = hit_h;
             return match hit_kind {
                 ReverseHitKind::Watchpoint(kind, addr) => {
-                    format_watch_reply(kind, addr, if smp { Some(hit_h + 1) } else { None })
+                    format_watch_reply(kind, addr as u32, if smp { Some(hit_h + 1) } else { None })
                 }
                 ReverseHitKind::Ebreak | ReverseHitKind::Breakpoint => {
                     if smp {
@@ -1105,6 +1105,10 @@ fn continue_harts(
         }
     };
     stream.set_nonblocking(false)?;
+    if let Some(ref mut engine) = tt {
+        engine.maybe_checkpoint(harts, bus);
+        engine.sync_mode_for_forward(harts, bus);
+    }
     Ok(result)
 }
 
@@ -1239,21 +1243,58 @@ const CSR64_XML: &str = r#"<?xml version="1.0"?>
 
 /// Listens on `addr` and serves an RV64 `Machine64` over GDB RSP (`riscv:rv64`).
 pub fn serve_machine64(machine: &mut Machine64, addr: &str) -> io::Result<()> {
+    serve_machine64_listen(machine, addr, false)
+}
+
+/// Listens on `addr` and drives an RV64 `Machine64` with CoW reverse debugging (`bs`/`bc`).
+pub fn serve_machine64_time_travel(machine: &mut Machine64, addr: &str) -> io::Result<()> {
+    serve_machine64_listen(machine, addr, true)
+}
+
+fn serve_machine64_listen(
+    machine: &mut Machine64,
+    addr: &str,
+    time_travel: bool,
+) -> io::Result<()> {
     let listener = TcpListener::bind(addr)?;
-    eprintln!("GDB RSP (rv64) listening on {addr}...");
+    eprintln!(
+        "GDB RSP (rv64{}) listening on {addr}...",
+        if time_travel { ", time-travel" } else { "" }
+    );
     let (stream, peer) = listener.accept()?;
     eprintln!("GDB client connected from {peer}");
-    serve_machine64_stream(machine, stream)
+    serve_machine64_stream_opts(machine, stream, time_travel)
 }
 
 /// Drives an RV64 `Machine64` over an established GDB RSP `TcpStream`.
-pub fn serve_machine64_stream(machine: &mut Machine64, mut stream: TcpStream) -> io::Result<()> {
+pub fn serve_machine64_stream(machine: &mut Machine64, stream: TcpStream) -> io::Result<()> {
+    serve_machine64_stream_opts(machine, stream, false)
+}
+
+/// Drives an RV64 `Machine64` over an established GDB RSP `TcpStream` with CoW reverse debugging (`bs`/`bc`).
+pub fn serve_machine64_stream_time_travel(
+    machine: &mut Machine64,
+    stream: TcpStream,
+) -> io::Result<()> {
+    serve_machine64_stream_opts(machine, stream, true)
+}
+
+fn serve_machine64_stream_opts(
+    machine: &mut Machine64,
+    mut stream: TcpStream,
+    time_travel: bool,
+) -> io::Result<()> {
     let harts = &mut machine.harts;
     let bus = &mut machine.bus;
     let mut breakpoints: HashSet<(u64, Option<u16>)> = HashSet::new();
     let mut g_hart: usize = 0;
     let mut c_hart: Option<usize> = None;
     let smp = harts.len() > 1;
+    let mut tt = if time_travel {
+        Some(TimeTravelEngine64::new(harts, bus, 4096, 256))
+    } else {
+        None
+    };
 
     while let Some(raw_packet) = read_packet(&mut stream)? {
         if raw_packet.starts_with(b"X") {
@@ -1491,13 +1532,54 @@ pub fn serve_machine64_stream(machine: &mut Machine64, mut stream: TcpStream) ->
                 .or(c_hart)
                 .unwrap_or(g_hart);
             g_hart = target;
+            if let Some(ref mut engine) = tt {
+                engine.sync_mode_for_forward(harts, bus);
+            }
             let reply = step_once_harts64(harts, bus, target);
+            if let Some(ref mut engine) = tt {
+                engine.maybe_checkpoint(harts, bus);
+                engine.sync_mode_for_forward(harts, bus);
+            }
             send_packet(&mut stream, &reply)?;
         } else if packet.starts_with("vCont;c") || packet.starts_with("vCont;C") {
             let target = parse_vcont_tid(&packet, harts.len()).or(c_hart);
-            let reply =
-                continue_harts64(harts, bus, &mut stream, &breakpoints, &mut g_hart, target)?;
+            let reply = continue_harts64(
+                harts,
+                bus,
+                &mut stream,
+                &breakpoints,
+                &mut g_hart,
+                target,
+                tt.as_mut(),
+            )?;
             send_packet(&mut stream, &reply)?;
+        } else if packet == "bs" {
+            if let Some(ref mut engine) = tt {
+                let target = c_hart.unwrap_or(g_hart);
+                g_hart = target;
+                let cur = harts[0].csr.minstret;
+                let oldest = engine.oldest_instret();
+                if cur > oldest {
+                    let _ = engine.seek_exact(cur - 1, harts, bus);
+                }
+                let reply = if smp {
+                    format!("T05thread:{:x};", g_hart + 1)
+                } else {
+                    "S05".to_string()
+                };
+                send_packet(&mut stream, &reply)?;
+            } else {
+                send_packet(&mut stream, "")?;
+            }
+        } else if packet == "bc" {
+            if let Some(ref mut engine) = tt {
+                let target = c_hart;
+                let reply =
+                    reverse_continue_harts64(harts, bus, &breakpoints, &mut g_hart, target, engine);
+                send_packet(&mut stream, &reply)?;
+            } else {
+                send_packet(&mut stream, "")?;
+            }
         } else if let Some(addr_hex) = packet.strip_prefix('s') {
             let target = c_hart.unwrap_or(g_hart);
             g_hart = target;
@@ -1506,7 +1588,14 @@ pub fn serve_machine64_stream(machine: &mut Machine64, mut stream: TcpStream) ->
                     harts[target].pc = addr;
                 }
             }
+            if let Some(ref mut engine) = tt {
+                engine.sync_mode_for_forward(harts, bus);
+            }
             let reply = step_once_harts64(harts, bus, target);
+            if let Some(ref mut engine) = tt {
+                engine.maybe_checkpoint(harts, bus);
+                engine.sync_mode_for_forward(harts, bus);
+            }
             send_packet(&mut stream, &reply)?;
         } else if let Some(addr_hex) = packet.strip_prefix('c') {
             if !addr_hex.is_empty() {
@@ -1515,14 +1604,23 @@ pub fn serve_machine64_stream(machine: &mut Machine64, mut stream: TcpStream) ->
                     harts[h].pc = addr;
                 }
             }
-            let reply =
-                continue_harts64(harts, bus, &mut stream, &breakpoints, &mut g_hart, c_hart)?;
+            let reply = continue_harts64(
+                harts,
+                bus,
+                &mut stream,
+                &breakpoints,
+                &mut g_hart,
+                c_hart,
+                tt.as_mut(),
+            )?;
             send_packet(&mut stream, &reply)?;
         } else if packet.starts_with("qSupported") {
-            send_packet(
-                &mut stream,
-                "PacketSize=4096;swbreak+;hwbreak+;qXfer:features:read+;vContSupported+",
-            )?;
+            let reply = if tt.is_some() {
+                "PacketSize=4096;swbreak+;hwbreak+;qXfer:features:read+;vContSupported+;ReverseStep+;ReverseContinue+"
+            } else {
+                "PacketSize=4096;swbreak+;hwbreak+;qXfer:features:read+;vContSupported+"
+            };
+            send_packet(&mut stream, reply)?;
         } else if let Some(rest) = packet.strip_prefix("qXfer:features:read:target.xml:") {
             let hart = &harts[g_hart];
             let xml = if (hart.csr.misa & (MISA_BIT_F | MISA_BIT_D)) != 0 {
@@ -1738,6 +1836,112 @@ fn breakpoint_matches64(breakpoints: &HashSet<(u64, Option<u16>)>, hart: &Hart64
             && cur_asid.is_some_and(|a| breakpoints.contains(&(hart.pc, Some(a)))))
 }
 
+fn reverse_continue_harts64(
+    harts: &mut [Hart64],
+    bus: &mut Bus,
+    breakpoints: &HashSet<(u64, Option<u16>)>,
+    g_hart: &mut usize,
+    c_hart: Option<usize>,
+    engine: &mut TimeTravelEngine64,
+) -> String {
+    let smp = harts.len() > 1;
+    let cur_ins = harts[0].csr.minstret;
+    let oldest = engine.oldest_instret();
+    if cur_ins <= oldest {
+        return if smp {
+            format!("T05thread:{:x};", *g_hart + 1)
+        } else {
+            "S05".to_string()
+        };
+    }
+
+    let ckpts = engine.checkpoint_instrets();
+    for idx in (0..ckpts.len()).rev() {
+        let seg_start = ckpts[idx];
+        if seg_start >= cur_ins {
+            continue;
+        }
+        let seg_end = if idx + 1 < ckpts.len() {
+            ckpts[idx + 1].min(cur_ins)
+        } else {
+            cur_ins
+        };
+        if engine.rewind_to_checkpoint(seg_start, harts, bus).is_none() {
+            continue;
+        }
+
+        let mut last_hit: Option<(u64, usize, ReverseHitKind)> = None;
+        while harts[0].csr.minstret < seg_end {
+            for hart in harts.iter_mut() {
+                hart.hit_watchpoint = None;
+            }
+            let (start, end) = match c_hart {
+                Some(h) => (h, h + 1),
+                None => (0, harts.len()),
+            };
+            let mut step_hits: Vec<(usize, ReverseHitKind)> = Vec::new();
+            for (h, hart) in harts.iter_mut().enumerate().take(end).skip(start) {
+                if hart.halted {
+                    continue;
+                }
+                hart.step_with(bus, false);
+                if hart.csr.mcause == 3 && hart.csr.mtvec == 0 && hart.pc == 0 {
+                    hart.pc = hart.csr.mepc;
+                    hart.csr.mcause = 0;
+                    if (hart.csr.mcountinhibit & 0x4) == 0 {
+                        hart.csr.minstret = hart.csr.minstret.saturating_sub(1);
+                    }
+                    step_hits.push((h, ReverseHitKind::Ebreak));
+                } else if let Some((kind, addr)) = hart.hit_watchpoint.take() {
+                    step_hits.push((h, ReverseHitKind::Watchpoint(kind, addr)));
+                } else if breakpoint_matches64(breakpoints, hart) {
+                    step_hits.push((h, ReverseHitKind::Breakpoint));
+                }
+            }
+            let cur_h0_ins = harts[0].csr.minstret;
+            if cur_h0_ins < cur_ins {
+                if let Some((h, kind)) = step_hits.into_iter().next() {
+                    last_hit = Some((cur_h0_ins, h, kind));
+                }
+            }
+            bus.clint.tick(1);
+        }
+
+        if let Some((hit_ins, hit_h, hit_kind)) = last_hit {
+            let _ = engine.seek_exact(hit_ins, harts, bus);
+            if matches!(hit_kind, ReverseHitKind::Ebreak)
+                && harts[hit_h].csr.mcause == 3
+                && harts[hit_h].csr.mtvec == 0
+                && harts[hit_h].pc == 0
+            {
+                harts[hit_h].pc = harts[hit_h].csr.mepc;
+                harts[hit_h].csr.mcause = 0;
+            }
+            *g_hart = hit_h;
+            return match hit_kind {
+                ReverseHitKind::Watchpoint(kind, addr) => {
+                    format_watch_reply64(kind, addr, if smp { Some(hit_h + 1) } else { None })
+                }
+                ReverseHitKind::Ebreak | ReverseHitKind::Breakpoint => {
+                    if smp {
+                        format!("T05thread:{:x};", hit_h + 1)
+                    } else {
+                        "S05".to_string()
+                    }
+                }
+            };
+        }
+    }
+
+    let _ = engine.rewind_to_checkpoint(oldest, harts, bus);
+    engine.sync_mode_for_forward(harts, bus);
+    if smp {
+        format!("T05thread:{:x};", *g_hart + 1)
+    } else {
+        "S05".to_string()
+    }
+}
+
 fn continue_harts64(
     harts: &mut [Hart64],
     bus: &mut Bus,
@@ -1745,7 +1949,11 @@ fn continue_harts64(
     breakpoints: &HashSet<(u64, Option<u16>)>,
     g_hart: &mut usize,
     c_hart: Option<usize>,
+    mut tt: Option<&mut TimeTravelEngine64>,
 ) -> io::Result<String> {
+    if let Some(ref mut engine) = tt {
+        engine.sync_mode_for_forward(harts, bus);
+    }
     stream.set_nonblocking(true)?;
     let smp = harts.len() > 1;
     for h in harts.iter_mut() {
@@ -1810,6 +2018,9 @@ fn continue_harts64(
                     }
                 }
                 bus.clint.tick(1);
+                if let Some(ref mut engine) = tt {
+                    engine.maybe_checkpoint(harts, bus);
+                }
                 if harts.iter().all(|h| h.wfi || h.halted) {
                     break;
                 }
@@ -1851,6 +2062,10 @@ fn continue_harts64(
         }
     };
     stream.set_nonblocking(false)?;
+    if let Some(ref mut engine) = tt {
+        engine.maybe_checkpoint(harts, bus);
+        engine.sync_mode_for_forward(harts, bus);
+    }
     Ok(result)
 }
 

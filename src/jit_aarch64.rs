@@ -84,6 +84,8 @@ const CTX_PMP_BARE: u16 = 174;
 const CTX_ISA_FLAGS: u16 = 175;
 const CTX_ENABLE_B: u16 = 176;
 const CTX_ENABLE_ZICOND: u16 = 177;
+const CTX_TLB_HOST: u16 = 184;
+const CTX_TLB_REFILL: u16 = 192;
 
 #[derive(Clone, Copy)]
 enum BranchKind {
@@ -93,6 +95,7 @@ enum BranchKind {
     Cbnz32(u8),
     Cbz64(u8),
     Tbnz32(u8, u8),
+    Tbnz64(u8, u8),
 }
 
 struct BranchPatch {
@@ -188,6 +191,17 @@ impl A64Buf {
         }
     }
 
+    fn emit_tbnz64_placeholder(&mut self, rt: u8, bit: u8) -> BranchPatch {
+        let pos = self.pos();
+        let b5 = ((bit >> 5) & 1) as u32;
+        let b40 = (bit & 31) as u32;
+        self.emit(0x3700_0000 | (b5 << 31) | (b40 << 19) | ((rt & 31) as u32));
+        BranchPatch {
+            pos,
+            kind: BranchKind::Tbnz64(rt, bit),
+        }
+    }
+
     fn patch_branch(&mut self, patch: &BranchPatch, target: usize) {
         let rel_words = ((target as isize) - (patch.pos as isize)) >> 2;
         let insn = match patch.kind {
@@ -207,6 +221,15 @@ impl A64Buf {
             BranchKind::Tbnz32(rt, bit) => {
                 0x3700_0000
                     | (((bit & 31) as u32) << 19)
+                    | (((rel_words as u32) & 0x3FFF) << 5)
+                    | ((rt & 31) as u32)
+            }
+            BranchKind::Tbnz64(rt, bit) => {
+                let b5 = ((bit >> 5) & 1) as u32;
+                let b40 = (bit & 31) as u32;
+                0x3700_0000
+                    | (b5 << 31)
+                    | (b40 << 19)
                     | (((rel_words as u32) & 0x3FFF) << 5)
                     | ((rt & 31) as u32)
             }
@@ -791,10 +814,25 @@ impl A64Buf {
         self.ldr64_imm(X7, X5, 0);
         self.cmp64(X6, X7);
         let tlb_hit = self.emit_bcc_placeholder(CC_EQ);
-        let b_tlb = self.emit_b_placeholder();
-        self.bail(b_tlb, inst_idx, rel_pc);
+        // Miss: invoke in-JIT Sv32 TLB refill trampoline if present
+        self.ldr64_imm(X9, X19, CTX_TLB_REFILL);
+        let no_refill = self.emit_cbz64_placeholder(X9);
+        self.bail(no_refill, inst_idx, rel_pc);
+        self.emit(0xA9BF_7FE0); // stp x0, xzr, [sp, #-16]!
+        self.mov32(X1, X0);
+        self.ldr64_imm(X0, X19, CTX_TLB_HOST);
+        self.mov_u32(X2, u32::from(is_store));
+        self.emit(0xD63F_0000 | ((X9 as u32) << 5)); // blr x9
+        self.emit(0xA8C1_7FE3); // ldp x3, xzr, [sp], #16
+        let refill_fail = self.emit_tbnz64_placeholder(X0, 63);
+        self.bail(refill_fail, inst_idx, rel_pc);
+        self.mov32(X1, X0);
+        self.mov32(X0, X3);
+        let after_miss = self.emit_b_placeholder();
+
         self.patch_branch(&tlb_hit, self.pos());
         self.ldr32_imm(X1, X5, 8);
+        self.patch_branch(&after_miss, self.pos());
         self.ubfx32_low(X0, X0, 12);
         self.add32(X0, X1, X0);
 
@@ -871,7 +909,7 @@ pub fn compile_block_aarch64(blk: &DecodedBlock) -> Option<(Vec<u8>, usize)> {
             | DecodedOp::Jal { .. }
             | DecodedOp::Jalr { .. }
             | DecodedOp::Branch { .. } => {}
-            DecodedOp::Op { kind, .. } if kind <= 13 || (18..=36).contains(&kind) => {}
+            DecodedOp::Op { kind, .. } if kind <= 36 => {}
             DecodedOp::UnaryB {
                 kind: 0 | 1 | 3 | 4 | 6,
                 ..
@@ -1032,6 +1070,88 @@ pub fn compile_block_aarch64(blk: &DecodedBlock) -> Option<(Vec<u8>, usize)> {
                         13 => {
                             cb.umull(X0, X0, X1);
                             cb.lsr64_imm(X0, X0, 32);
+                        }
+                        14 | 16 => {
+                            // Signed RV32 div/rem (`w0 / w1` or `w0 % w1`) handling `/0` and `i32::MIN / -1`
+                            let is_rem = kind == 16;
+                            let dz = cb.emit_cbz32_placeholder(X1);
+                            cb.mov_u32(X2, 0x8000_0000);
+                            cb.cmp32(X0, X2);
+                            let nmin = cb.emit_bcc_placeholder(CC_NE);
+                            cb.mov_u32(X2, u32::MAX);
+                            cb.cmp32(X1, X2);
+                            let nov = cb.emit_bcc_placeholder(CC_NE);
+                            if is_rem {
+                                cb.mov_u32(X0, 0);
+                            }
+                            let ov_done = cb.emit_b_placeholder();
+
+                            let norm = cb.pos();
+                            cb.patch_branch(&nmin, norm);
+                            cb.patch_branch(&nov, norm);
+                            if is_rem {
+                                cb.emit(
+                                    0x1AC0_0C00
+                                        | ((X1 as u32) << 16)
+                                        | ((X0 as u32) << 5)
+                                        | (X2 as u32),
+                                ); // sdiv w2, w0, w1
+                                cb.emit(
+                                    0x1B00_8000
+                                        | ((X1 as u32) << 16)
+                                        | ((X0 as u32) << 10)
+                                        | ((X2 as u32) << 5)
+                                        | (X0 as u32),
+                                ); // msub w0, w2, w1, w0
+                            } else {
+                                cb.emit(
+                                    0x1AC0_0C00
+                                        | ((X1 as u32) << 16)
+                                        | ((X0 as u32) << 5)
+                                        | (X0 as u32),
+                                ); // sdiv w0, w0, w1
+                            }
+                            let norm_done = cb.emit_b_placeholder();
+
+                            cb.patch_branch(&dz, cb.pos());
+                            if !is_rem {
+                                cb.mov_u32(X0, u32::MAX);
+                            }
+                            let end_p = cb.pos();
+                            cb.patch_branch(&ov_done, end_p);
+                            cb.patch_branch(&norm_done, end_p);
+                        }
+                        15 | 17 => {
+                            let is_rem = kind == 17;
+                            let dz = cb.emit_cbz32_placeholder(X1);
+                            if is_rem {
+                                cb.emit(
+                                    0x1AC0_0800
+                                        | ((X1 as u32) << 16)
+                                        | ((X0 as u32) << 5)
+                                        | (X2 as u32),
+                                ); // udiv w2, w0, w1
+                                cb.emit(
+                                    0x1B00_8000
+                                        | ((X1 as u32) << 16)
+                                        | ((X0 as u32) << 10)
+                                        | ((X2 as u32) << 5)
+                                        | (X0 as u32),
+                                ); // msub w0, w2, w1, w0
+                            } else {
+                                cb.emit(
+                                    0x1AC0_0800
+                                        | ((X1 as u32) << 16)
+                                        | ((X0 as u32) << 5)
+                                        | (X0 as u32),
+                                ); // udiv w0, w0, w1
+                            }
+                            let ok_d = cb.emit_b_placeholder();
+                            cb.patch_branch(&dz, cb.pos());
+                            if !is_rem {
+                                cb.mov_u32(X0, u32::MAX);
+                            }
+                            cb.patch_branch(&ok_d, cb.pos());
                         }
                         18..=20 => {
                             // add w0, w1, w0, lsl #(kind - 17)
@@ -1464,8 +1584,22 @@ pub fn compile_block_aarch64(blk: &DecodedBlock) -> Option<(Vec<u8>, usize)> {
     cb.orr64(X7, X7, X4);
     cb.ldr64_imm(X8, X6, 0);
     cb.cmp64(X7, X8);
-    exit_ok_sites.push(cb.emit_bcc_placeholder(CC_NE));
+    let f_hit = cb.emit_bcc_placeholder(CC_EQ);
+    cb.ldr64_imm(X9, X19, CTX_TLB_REFILL);
+    exit_ok_sites.push(cb.emit_cbz64_placeholder(X9));
+    cb.emit(0xA9BF_7FE0); // stp x0, xzr, [sp, #-16]!
+    cb.mov32(X1, X2);
+    cb.ldr64_imm(X0, X19, CTX_TLB_HOST);
+    cb.mov_u32(X2, 2);
+    cb.emit(0xD63F_0000 | ((X9 as u32) << 5)); // blr x9
+    cb.emit(0xA8C1_7FE3); // ldp x3, xzr, [sp], #16
+    exit_ok_sites.push(cb.emit_tbnz64_placeholder(X0, 63));
+    cb.mov32(X4, X0);
+    cb.mov32(X0, X3);
+    let f_after = cb.emit_b_placeholder();
+    cb.patch_branch(&f_hit, cb.pos());
     cb.ldr32_imm(X4, X6, 8);
+    cb.patch_branch(&f_after, cb.pos());
     cb.str32_imm(X0, X19, CTX_PAGE_VA);
     cb.mov_u32(X5, RAM_BASE);
     cb.add32(X5, X4, X5);

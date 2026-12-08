@@ -103,7 +103,7 @@ mod imp {
         pub satp: u32,
     }
 
-    /// In-JIT Sv32 TLB refill helper (`sysv64`); returns page `ppn_off` (`< ram_len`) or `u64::MAX` on trap/MMIO.
+    /// In-JIT Sv32 TLB refill helper; returns page `ppn_off` (`< ram_len`) or `u64::MAX` on trap/MMIO.
     ///
     /// # Safety
     /// `host` must point to a valid, exclusively borrowed `JitHost32` referencing live `Mmu`, `Pmp`,
@@ -114,6 +114,23 @@ mod imp {
         va: u32,
         access_raw: u32,
     ) -> u64 {
+        jit_tlb_refill32_inner(host, va, access_raw)
+    }
+
+    /// In-JIT Sv32 TLB refill helper (`extern "C"` for AArch64).
+    ///
+    /// # Safety
+    /// Same safety contract as [`jit_tlb_refill32`].
+    #[cfg(target_arch = "aarch64")]
+    pub unsafe extern "C" fn jit_tlb_refill32(
+        host: *mut JitHost32,
+        va: u32,
+        access_raw: u32,
+    ) -> u64 {
+        jit_tlb_refill32_inner(host, va, access_raw)
+    }
+
+    unsafe fn jit_tlb_refill32_inner(host: *mut JitHost32, va: u32, access_raw: u32) -> u64 {
         let h = &*host;
         let access = match access_raw {
             1 => crate::mmu::AccessType::Store,

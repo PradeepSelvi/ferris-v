@@ -771,10 +771,7 @@ impl Hart {
                             mstatus: self.csr.mstatus,
                             satp: self.csr.satp,
                         };
-                        #[cfg(target_arch = "x86_64")]
                         let tlb_refill_addr = crate::jit::jit_tlb_refill32 as *const () as usize;
-                        #[cfg(not(target_arch = "x86_64"))]
-                        let tlb_refill_addr = 0usize;
                         let mut jctx = crate::jit::JitCtx {
                             regs: self.regs.as_mut_ptr(),
                             ram_base: bus.ram.as_mut_ptr(),
