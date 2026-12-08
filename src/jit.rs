@@ -85,6 +85,70 @@ mod imp {
         pub enable_b: u8,                  // +176
         pub enable_zicond: u8,             // +177
         pub _pad: [u8; 6],                 // +178..184
+        pub tlb_host: *mut u8,             // +184
+        pub tlb_refill: usize,             // +192
+    }
+
+    /// Runtime context passed to `jit_tlb_refill32` when Sv32 JIT probes miss `jit_tlb`.
+    #[repr(C)]
+    pub struct JitHost32 {
+        pub mmu: *mut crate::mmu::Mmu,
+        pub ram_ptr: *mut u8,
+        pub ram_len: usize,
+        pub dirty_bitmap: *mut u64,
+        pub dirty_tracking: u8,
+        pub pmp: *const crate::pmp::Pmp,
+        pub priv_mode: u8,
+        pub mstatus: u32,
+        pub satp: u32,
+    }
+
+    /// In-JIT Sv32 TLB refill helper (`sysv64`); returns page `ppn_off` (`< ram_len`) or `u64::MAX` on trap/MMIO.
+    ///
+    /// # Safety
+    /// `host` must point to a valid, exclusively borrowed `JitHost32` referencing live `Mmu`, `Pmp`,
+    /// and guest RAM slices for the duration of the synchronous JIT call.
+    #[cfg(target_arch = "x86_64")]
+    pub unsafe extern "sysv64" fn jit_tlb_refill32(
+        host: *mut JitHost32,
+        va: u32,
+        access_raw: u32,
+    ) -> u64 {
+        let h = &*host;
+        let access = match access_raw {
+            1 => crate::mmu::AccessType::Store,
+            2 => crate::mmu::AccessType::Fetch,
+            _ => crate::mmu::AccessType::Load,
+        };
+        let ram = std::slice::from_raw_parts_mut(h.ram_ptr, h.ram_len);
+        let pmp = &*h.pmp;
+        let Ok((pa, pmp_ok)) = (*h.mmu).translate_checked_fast(
+            va,
+            access,
+            h.priv_mode,
+            h.mstatus,
+            h.satp,
+            ram,
+            Some(pmp),
+        ) else {
+            return u64::MAX;
+        };
+        if pmp.is_active() && !pmp_ok {
+            return u64::MAX;
+        }
+        let ad_pa = (*h.mmu).last_ad_write_pa;
+        if ad_pa != 0 && h.dirty_tracking != 0 && !h.dirty_bitmap.is_null() {
+            if let Some(off) = ad_pa.checked_sub(RAM_BASE) {
+                if (off as usize) < h.ram_len {
+                    let page = (off >> 12) as usize;
+                    *h.dirty_bitmap.add(page >> 6) |= 1u64 << (page & 63);
+                }
+            }
+        }
+        match pa.checked_sub(RAM_BASE) {
+            Some(off) if ((off as usize) & !0xFFF) + 4096 <= h.ram_len => (off & !0xFFF) as u64,
+            _ => u64::MAX,
+        }
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -153,6 +217,10 @@ mod imp {
     const CTX_ENABLE_B: u16 = 176;
     #[cfg(target_arch = "x86_64")]
     const CTX_ENABLE_ZICOND: u16 = 177;
+    #[cfg(target_arch = "x86_64")]
+    const CTX_TLB_HOST: u16 = 184;
+    #[cfg(target_arch = "x86_64")]
+    const CTX_TLB_REFILL: u16 = 192;
 
     #[cfg(target_arch = "x86_64")]
     pub type JitFn = unsafe extern "sysv64" fn(*mut JitCtx) -> u32;
@@ -324,7 +392,7 @@ mod imp {
         }
     }
 
-    struct ExecSlab {
+    pub(crate) struct ExecSlab {
         ptr: *mut u8,
         cap: usize,
         used: usize,
@@ -335,7 +403,7 @@ mod imp {
     unsafe impl Send for ExecSlab {}
 
     impl ExecSlab {
-        fn new(cap: usize) -> Option<Self> {
+        pub(crate) fn new(cap: usize) -> Option<Self> {
             let cap = (cap + 4095) & !4095;
             // SAFETY: OS virtual memory allocation of `cap` bytes initialized RW (never W+X).
             let ptr = unsafe { os_mem::alloc_rw(cap) };
@@ -363,7 +431,7 @@ mod imp {
             }
         }
 
-        fn append_code(&mut self, bytes: &[u8], body_off: usize) -> Option<(JitFn, usize)> {
+        pub(crate) fn append_raw(&mut self, bytes: &[u8]) -> Option<*const u8> {
             let aligned = (self.used + 15) & !15;
             let end = aligned + bytes.len();
             if end > self.cap {
@@ -393,7 +461,15 @@ mod imp {
                 }
                 os_mem::after_write();
                 self.used = end;
-                let func = std::mem::transmute::<*const u8, JitFn>(dst as *const u8);
+                Some(dst as *const u8)
+            }
+        }
+
+        fn append_code(&mut self, bytes: &[u8], body_off: usize) -> Option<(JitFn, usize)> {
+            let dst = self.append_raw(bytes)?;
+            // SAFETY: `dst` points into executable W^X slab code matching `JitFn` signature.
+            unsafe {
+                let func = std::mem::transmute::<*const u8, JitFn>(dst);
                 let body_ptr = (dst as usize) + body_off;
                 Some((func, body_ptr))
             }
@@ -839,9 +915,30 @@ mod imp {
             self.code.extend_from_slice(&[0x49, 0x09, 0xF1]);
             // cmp r9, [r8 + rax] (0x4D, 0x3B, 0x0C, 0x00)
             self.code.extend_from_slice(&[0x4D, 0x3B, 0x0C, 0x00]);
-            self.bail_jcc(CC_NE, idx, rel_pc);
+            let tlb_hit_fast = self.jcc_rel32(CC_E);
+            // Cold Sv32 refill via in-JIT trampoline:
+            // mov r8, [rbp+CTX_TLB_REFILL]; test r8, r8; jz bail
+            self.mov_reg64_ctx(R8, CTX_TLB_REFILL);
+            self.code.extend_from_slice(&[0x4D, 0x85, 0xC0]);
+            self.bail_jcc(CC_E, idx, rel_pc);
+            self.push(0x51); // push rcx (aligns RSP to 0 mod 16 and preserves VA)
+            self.mov_reg64_ctx(RDI, CTX_TLB_HOST);
+            self.code.extend_from_slice(&[0x89, 0xCE]); // mov esi, ecx
+            self.push(0xBA); // mov edx, imm32
+            self.push_u32(if is_store { 1 } else { 0 });
+            self.code.extend_from_slice(&[0x41, 0xFF, 0xD0]); // call r8
+            self.push(0x59); // pop rcx
+            self.code.extend_from_slice(&[0x48, 0x85, 0xC0]); // test rax, rax
+            self.bail_jcc(0x08, idx, rel_pc); // js bail (SF=1 => u64::MAX fault/MMIO)
+            self.code.extend_from_slice(&[0x89, 0xC2]); // mov edx, eax
+            let tlb_have_ppn = self.jmp_rel32();
+
+            let hit_pos = self.pos();
+            self.patch_rel32(tlb_hit_fast, hit_pos);
             // mov edx, [r8 + rax + 8]
             self.code.extend_from_slice(&[0x41, 0x8B, 0x54, 0x00, 0x08]);
+            let ppn_done = self.pos();
+            self.patch_rel32(tlb_have_ppn, ppn_done);
             // mov esi, ecx; and esi, 0xFFF; add edx, esi
             self.code.extend_from_slice(&[0x89, 0xCE]);
             self.code.extend_from_slice(&[0x81, 0xE6]);
@@ -1470,8 +1567,29 @@ mod imp {
         cb.mov_reg64_ctx(R9, CTX_FETCH_PREFIX);
         cb.code.extend_from_slice(&[0x49, 0x09, 0xD1]); // or r9, rdx
         cb.code.extend_from_slice(&[0x4D, 0x3B, 0x0C, 0x30]); // cmp r9, [r8 + rsi]
-        exit_ok_sites.push(cb.jcc_rel32(CC_NE));
+        let fetch_tlb_hit = cb.jcc_rel32(CC_E);
+        cb.mov_reg64_ctx(R8, CTX_TLB_REFILL);
+        cb.code.extend_from_slice(&[0x4D, 0x85, 0xC0]);
+        exit_ok_sites.push(cb.jcc_rel32(CC_E));
+        cb.push(0x51); // push rcx
+        cb.mov_reg64_ctx(RDI, CTX_TLB_HOST);
+        cb.code.extend_from_slice(&[0x89, 0xCE]); // mov esi, ecx
+        cb.push(0xBA);
+        cb.push_u32(2); // AccessType::Fetch
+        cb.code.extend_from_slice(&[0x41, 0xFF, 0xD0]); // call r8
+        cb.push(0x59); // pop rcx
+        cb.code.extend_from_slice(&[0x48, 0x85, 0xC0]); // test rax, rax
+        exit_ok_sites.push(cb.jcc_rel32(0x08)); // js exit_ok
+        cb.code.extend_from_slice(&[0x89, 0xC2]); // mov edx, eax
+        cb.code.extend_from_slice(&[0x89, 0xC8, 0x25]); // recompute eax = ecx & ~0xFFF
+        cb.push_u32(0xFFFF_F000);
+        let fetch_ppn_done = cb.jmp_rel32();
+
+        let fetch_hit_pos = cb.pos();
+        cb.patch_rel32(fetch_tlb_hit, fetch_hit_pos);
         cb.code.extend_from_slice(&[0x41, 0x8B, 0x54, 0x30, 0x08]); // mov edx, [r8 + rsi + 8] (ppn_off)
+        let fetch_after = cb.pos();
+        cb.patch_rel32(fetch_ppn_done, fetch_after);
         cb.mov_ctx_reg32(CTX_PAGE_VA, RAX);
         cb.code.extend_from_slice(&[0x89, 0xD6, 0x81, 0xC6]); // mov esi, edx; add esi, RAM_BASE
         cb.push_u32(RAM_BASE);

@@ -260,7 +260,7 @@ flowchart LR
 | `src/replay.rs`, `src/gdb.rs`, `src/ui.rs`, `src/ui.html` | `ReplayTape` (`FVREC01`), `TimeTravelEngine`, TCP GDB RSP stub, and zero-dep Live Web UI server/SPA |
 | `src/bus.rs`, `src/clint.rs`, `src/plic.rs`, `src/uart.rs`, `src/rtc.rs` | Memory bus routing, multi-hart CLINT, PLIC, 8250 UART, Goldfish RTC |
 | `src/virtq.rs`, `src/virtio*.rs`, `src/slirp.rs` | Split virtqueues + `virtio-blk`, `virtio-rng`, `virtio-9p`, `virtio-net`, and pure-Rust SLIRP NAT |
-| `src/jit.rs`, `src/jit_aarch64.rs` | Optional `--features jit` W^X block compilers (`x86_64` & `AArch64` / Apple Silicon `MAP_JIT`) |
+| `src/jit.rs`, `src/jit64.rs`, `src/jit_aarch64.rs` | Optional `--features jit` W^X block compilers (`x86_64` RV32/RV64 w/ TLB refill + `AArch64` / Apple Silicon `MAP_JIT`) |
 | `src/elf.rs`, `src/fdt.rs`, `src/main.rs` | ELF32/ELF64 loader + `tohost`, automatic DTB generator, CLI runner |
 
 ---
@@ -316,7 +316,7 @@ flowchart LR
 
 | Check | Scope | Result |
 | :--- | :--- | :--- |
-| **`cargo test`** (default & `--features jit`, Windows & WSL `rustc 1.75.0`) | Integration suite (`tests/isa_tests.rs`) + library doc-test (`src/lib.rs`) | **59 / 59** passed + **1 / 1** doc-test passed |
+| **`cargo test`** (default & `--features jit`, Windows & WSL `rustc 1.75.0`) | Integration suite (`tests/isa_tests.rs`) + library doc-test (`src/lib.rs`) | **63 / 63** passed + **1 / 1** doc-test passed |
 | **`cargo clippy --all-targets -- -D warnings`** | Strict linting (`default` & `--features jit`, Windows `1.99.1` & Linux `1.75.0`) | **0 warnings** |
 | **`cargo fmt --all -- --check`** | Workspace formatting check | **Passed** |
 | **Official `riscv-tests` ISA Suite** | `rv32{ui,um,ua,uc,uf,ud,mi,si}-(p\|v)-*` (`--tohost --ext-c --ext-d`) | **180 / 180** ELFs passed |

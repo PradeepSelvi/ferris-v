@@ -5157,8 +5157,8 @@ fn phase_j_aarch64_jit_codegen_valid_instructions() {
         .chunks(4)
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
-    // Starts with `stp x29, x30, [sp, #-48]!`
-    assert_eq!(words[0], 0xA9BD_7BFD);
+    // Starts with `stp x29, x30, [sp, #-80]!`
+    assert_eq!(words[0], 0xA9BB_7BFD);
     // Ends with `ret` (`0xD65F_03C0`)
     assert_eq!(*words.last().unwrap(), 0xD65F_03C0);
     // Contains tail-chaining `br x9` (`0xD61F_0120`) and `movn w0, #0` (`0x1280_0000`)
@@ -5175,4 +5175,385 @@ fn phase_j_aarch64_jit_codegen_valid_instructions() {
     };
     assert!(compile_block_aarch64(&sys_blk).is_none());
     let _ = BLOCK_MAX_LEN;
+}
+
+#[test]
+fn phase_k_fdt_64bit_ram_and_rv64_snapshot_fvsnap04_and_smp_mt() {
+    use rv32ima_rs::cpu64::Machine64;
+    use rv32ima_rs::snapshot;
+    use rv32ima_rs::ui;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::thread;
+
+    // 1. 64-bit >4GiB RAM FDT `/memory@80000000` cell check
+    let dtb8g = fdt::generate_dtb(&FdtConfig {
+        machine: MachineKind::Virt,
+        ram_size: 8u64 * 1024 * 1024 * 1024,
+        is_rv64: true,
+        ..Default::default()
+    });
+    // Expected big-endian reg cell: <0x0 0x80000000 0x2 0x0>
+    let expected_reg: [u8; 16] = [0, 0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0];
+    assert!(
+        dtb8g.windows(16).any(|w| w == expected_reg),
+        "expected full 64-bit 8GiB RAM reg property in DTB"
+    );
+
+    // 2. RV64 Machine64::run_round_parallel + FVSNAP04 save/load roundtrip + Web UI /api/snapshot + PMP JSON
+    let tmp_snap =
+        std::env::temp_dir().join(format!("ferris_phase_k_rv64_{}.snap", std::process::id()));
+    let _ = std::fs::remove_file(&tmp_snap);
+
+    let mut bus = Bus::with_ram_size(1024 * 1024, Uart8250::new_headless(None, None));
+    let mb0 = RAM_BASE + 0x3000;
+    let mb1 = RAM_BASE + 0x3004;
+    let smp_prog = [
+        0xF140_2573u32,                     // csrr a0, mhartid
+        enc_i(40, 10, 0x0, 11, 0x13),       // addi a1, a0, 40
+        enc_i(2, 10, 0x1, 10, 0x13),        // slli a0, a0, 2
+        enc_u(0x3000, 12, 0x17),            // auipc a2, 0x3000 -> pc + 0x3000
+        enc_i(-12, 12, 0x0, 12, 0x13),      // addi a2, a2, -12 -> RAM_BASE + 0x3000
+        enc_r(0x00, 12, 10, 0x0, 10, 0x33), // add a0, a0, a2
+        enc_s(0, 11, 10, 0x2, 0x23),        // sw a1, 0(a0)
+        enc_j(0, 0),                        // j .
+    ];
+    for (idx, w) in smp_prog.iter().enumerate() {
+        bus.write32(RAM_BASE + (idx as u32) * 4, *w).unwrap();
+    }
+
+    let mut m64 = Machine64::new(bus, 2);
+    m64.harts[0].pc = RAM_BASE as u64;
+    m64.harts[1].pc = RAM_BASE as u64;
+    m64.harts[0].regs[31] = 0x1234_5678_9ABC_DEF0;
+    m64.harts[0].csr.mstatus = 0x0000_000A_0000_1800;
+    m64.harts[0].csr.pmp.cfg[0] = 0x1F;
+    m64.harts[0].csr.pmp.addr[0] = 0x2000_FFFF;
+    m64.run_round_parallel(64);
+    assert_eq!(m64.bus.read32(mb0).unwrap(), 40);
+    assert_eq!(m64.bus.read32(mb1).unwrap(), 41);
+
+    snapshot::save_machine64_snapshot(&m64, &tmp_snap).unwrap();
+    assert!(snapshot::is_rv64_snapshot(&tmp_snap));
+
+    let mut m64_restored = Machine64::new(
+        Bus::with_ram_size(1024 * 1024, Uart8250::new_headless(None, None)),
+        1,
+    );
+    snapshot::load_machine64_snapshot(&mut m64_restored, &tmp_snap).unwrap();
+    let _ = std::fs::remove_file(&tmp_snap);
+    assert_eq!(m64_restored.harts.len(), 2);
+    assert_eq!(m64_restored.harts[0].regs[31], 0x1234_5678_9ABC_DEF0);
+    assert_eq!(m64_restored.harts[0].csr.mstatus, 0x0000_000A_0000_1800);
+    assert_eq!(m64_restored.harts[0].csr.pmp.addr[0], 0x2000_FFFF);
+    assert_eq!(m64_restored.bus.read32(mb0).unwrap(), 40);
+    assert_eq!(m64_restored.bus.read32(mb1).unwrap(), 41);
+
+    // 3. UI 64-bit CSR hex fields + `/api/snapshot` FVSNAP04 download
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+        ui::serve_machine64_ui_listener(listener, &mut m64_restored, true).unwrap();
+    });
+    let http_req = |req_bytes: &[u8]| -> Vec<u8> {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(req_bytes).unwrap();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).unwrap();
+        buf
+    };
+    let st_raw =
+        http_req(b"GET /api/state?ver=0 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    let st_str = String::from_utf8_lossy(&st_raw);
+    assert!(st_str.contains("\"mstatus_hex\":\"0x0000000a00001800\""));
+    assert!(st_str.contains("\"pmp\":[{\"idx\":0,\"cfg\":31,\"addr\":\"0x2000ffff\"}]"));
+
+    let snap_raw =
+        http_req(b"GET /api/snapshot HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    let hdr_end = snap_raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    assert!(snap_raw[hdr_end + 4..].starts_with(b"FVSNAP04"));
+
+    let quit_json = "{\"cmd\":\"quit\"}";
+    let quit_req = format!(
+        "POST /api/cmd HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        quit_json.len(),
+        quit_json
+    );
+    let _ = http_req(quit_req.as_bytes());
+    srv.join().unwrap();
+}
+
+#[test]
+fn phase_k_adaptive_poll_stride_and_jit32_tlb_refill_trampoline() {
+    // 32-bit S-mode Sv32 loop executing >3000 cycles across multiple 4 KiB pages
+    // to exercise lifted batch poll stride + in-JIT TLB refill trampoline.
+    let setup = |use_cache: bool| {
+        let mut bus = Bus::with_ram_size(2 * 1024 * 1024, Uart8250::new_headless(None, None));
+        let root_ppn = (RAM_BASE + 0x1_0000) >> 12;
+        let pt_pa = RAM_BASE + 0x1_0000;
+        let code_va = 0x1000_0000u32;
+        let data_va = 0x2000_0000u32;
+        // Identity map code_va (VA 0x1000_0000 -> PA 0x8000_0000, RWX U=0)
+        // and map data_va + 0..4 pages -> 0x8002_0000..0x8002_4000 via megapage or L1+L0
+        let leaf_code = ((RAM_BASE >> 12) << 10) | 0x0F; // DAGUXWRV: D=1 A=1 X=1 W=1 R=1 V=1 (0xCF)
+        bus.write32(pt_pa + ((code_va >> 22) * 4), leaf_code | 0xC0)
+            .unwrap();
+        let leaf_data = (((RAM_BASE + 0x40_0000) >> 12) << 10) | 0xC7; // D=1 A=1 W=1 R=1 V=1
+                                                                       // Wait: RAM is 2 MiB (`RAM_BASE + 0x0..0x20_0000`); map data superpage at PA RAM_BASE cleanly!
+        let _ = leaf_data;
+        let leaf_rw = ((RAM_BASE >> 12) << 10) | 0xCF;
+        bus.write32(pt_pa + ((data_va >> 22) * 4), leaf_rw).unwrap();
+
+        // Loop at code_va: sum i=1..500 reading/writing strided offsets across multiple 4 KiB data pages!
+        let prog = [
+            enc_u(data_va + 0x2_0000, 10, 0x37), // lui a0, data_va + 0x20000
+            enc_i(500, 0, 0x0, 11, 0x13),        // li a1, 500
+            enc_i(0, 0, 0x0, 12, 0x13),          // li a2, 0 (sum)
+            enc_i(0, 0, 0x0, 13, 0x13),          // li a3, 0 (i)
+            // loop @ +16: offset = (a3 & 3) * 4096 = ((a3 & 3) << 12)
+            enc_i(3, 13, 0x7, 5, 0x13),        // andi t0, a3, 3
+            enc_i(12, 5, 0x1, 5, 0x13),        // slli t0, t0, 12
+            enc_r(0x00, 5, 10, 0x0, 6, 0x33),  // add t1, a0, t0
+            enc_s(0, 13, 6, 0x2, 0x23),        // sw a3, 0(t1)
+            enc_i(0, 6, 0x2, 7, 0x03),         // lw t2, 0(t1)
+            enc_r(0x00, 7, 12, 0x0, 12, 0x33), // add a2, a2, t2
+            enc_i(1, 13, 0x0, 13, 0x13),       // addi a3, a3, 1
+            enc_b(-28, 13, 11, 0x1),           // bne a3, a1, -28 -> loop
+            enc_j(0, 0),                       // j .
+        ];
+        for (i, &w) in prog.iter().enumerate() {
+            bus.write32(RAM_BASE + (i as u32) * 4, w).unwrap();
+        }
+        let mut cpu = Cpu::new(bus);
+        cpu.hart.pc = code_va;
+        cpu.hart.priv_mode = 1; // S-mode
+        cpu.hart.csr.satp = (1u32 << 31) | root_ppn;
+        cpu.hart.cache_enabled = use_cache;
+        cpu.hart.block_cache_enabled = use_cache;
+        cpu
+    };
+
+    let mut ref_cpu = setup(false);
+    ref_cpu.run_steps(6000);
+
+    let mut jit_cpu = setup(true);
+    let ran = jit_cpu.hart.step_block_batch(&mut jit_cpu.bus, 6000, true);
+    assert!(
+        ran > 255,
+        "expected lifted batch stride (>255) on single call, ran={ran}"
+    );
+    jit_cpu.run_steps(6000 - ran as u64);
+
+    // 0+1+..+499 = 499 * 500 / 2 = 124750
+    assert_eq!(ref_cpu.reg(12), 124_750);
+    assert_eq!(jit_cpu.reg(12), ref_cpu.reg(12));
+    assert_eq!(jit_cpu.reg(13), ref_cpu.reg(13));
+    assert_eq!(jit_cpu.hart.pc, ref_cpu.hart.pc);
+}
+
+#[test]
+fn phase_k_rv64_jit64_alu_op32_sv39_cross_page_and_smc_parity() {
+    use rv32ima_rs::cpu64::Hart64;
+
+    let enc64_opimm32 =
+        |imm: i32, rs1: u32, f3: u32, rd: u32| -> u32 { enc_i(imm, rs1, f3, rd, 0x1B) };
+    let enc64_op32 = |f7: u32, rs2: u32, rs1: u32, f3: u32, rd: u32| -> u32 {
+        enc_r(f7, rs2, rs1, f3, rd, 0x3B)
+    };
+
+    let setup64 = |use_cache: bool, with_sv39: bool| {
+        let mut bus = Bus::with_ram_size(2 * 1024 * 1024, Uart8250::new_headless(None, None));
+        let page0 = RAM_BASE;
+        let page1 = RAM_BASE + 0x1000;
+        let data_pa = RAM_BASE + 0x2000;
+
+        let base_va: u64 = if with_sv39 {
+            0xFFFF_FFFF_8000_0000u64
+        } else {
+            RAM_BASE as u64
+        };
+        let root_pt_pa = RAM_BASE + 0x1_0000;
+        if with_sv39 {
+            // Identity/high-half Sv39 1GiB gigapage mapping `base_va` -> `RAM_BASE`
+            let vpn2 = (base_va >> 30) & 0x1FF;
+            let pte = (((RAM_BASE as u64 >> 12) & !0x3_FFFF) << 10) | 0xCF;
+            // Notice `(RAM_BASE >> 12)` = `0x80000`, which is 1GiB aligned (`low 18 bits == 0`)!
+            bus.write64(root_pt_pa as u64 + vpn2 * 8, pte).unwrap();
+        }
+
+        // Page 0: RV64I, OpImm32, Op32 (mulw/divw/remw edge cases), RV64M (mulhsu/div/rem), loops >= 32x,
+        // cross-page jump to page1, store+SMC rewrite test at end.
+        let prog0 = [
+            enc_u(0xFFFF_F000u32, 10, 0x37), // lui a0, -0x1000 (sext64 -> -4096)
+            enc64_opimm32(0x123, 10, 0x0, 11), // addiw a1, a0, 0x123 -> -3805
+            enc64_opimm32(1, 11, 0x1, 11),   // slliw a1, a1, 1
+            enc_i(32, 0, 0x0, 12, 0x13),     // addi a2, x0, 32 (loop counter)
+            enc_u(0x0000_2000u32, 13, 0x17), // 0x10: auipc a3, 0x2000 -> base_va + 0x2010
+            enc_i(-16, 13, 0x0, 13, 0x13),   // 0x14: addi a3, a3, -16 -> data_va
+            enc_i(0, 0, 0x0, 0, 0x13),       // 0x18: nop
+            enc_i(0, 0, 0x0, 15, 0x13),      // 0x1C: addi a5, x0, 0 (accum)
+            // loop @ +32:
+            enc64_op32(0x01, 11, 12, 0x0, 5),  // mulw t0, a2, a1
+            enc_r(0x01, 11, 12, 0x2, 6, 0x33), // mulhsu t1, a2, a1
+            enc_r(0x00, 5, 15, 0x0, 15, 0x33), // add a5, a5, t0
+            enc_r(0x00, 6, 15, 0x4, 15, 0x33), // xor a5, a5, t1
+            enc_s(0, 15, 13, 0x3, 0x23),       // sd a5, 0(a3)
+            enc_i(0, 13, 0x3, 7, 0x03),        // ld t2, 0(a3)
+            enc_r(0x00, 7, 15, 0x0, 15, 0x33), // add a5, a5, t2
+            enc_i(-1, 12, 0x0, 12, 0x13),      // addi a2, a2, -1
+            enc_b(-32, 0, 12, 0x1),            // bne a2, x0, loop
+            // INT32_MIN / -1 and /0 check + cross-page jump to page1
+            enc_u(0x8000_0000u32, 16, 0x37), // lui a6, 0x80000 (sext INT32_MIN)
+            enc_i(-1, 0, 0x0, 17, 0x13),     // addi a7, x0, -1
+            enc64_op32(0x01, 17, 16, 0x4, 18), // divw s2, a6, a7 -> INT32_MIN
+            enc64_op32(0x01, 0, 16, 0x4, 19), // divw s3, a6, x0 -> -1
+            enc64_op32(0x01, 17, 16, 0x6, 20), // remw s4, a6, a7 -> 0
+            // jump to page1 (+4096 - current offset 88 = +4008)
+            enc_j(4008, 0),
+        ];
+        for (i, &w) in prog0.iter().enumerate() {
+            bus.write32(page0 + (i as u32) * 4, w).unwrap();
+        }
+        let _ = data_pa;
+        // Clean page1 with explicit SMC over idx 7 (`addi s6, x0, 99` = 0x0630_0B13):
+        let smc_inst = enc_i(99, 0, 0x0, 22, 0x13); // 0x06300B13
+        let hi_val = smc_inst.wrapping_add(0x800) & 0xFFFF_F000;
+        let lo_val = (smc_inst.wrapping_sub(hi_val)) as i32;
+        let prog1_final = [
+            enc_i(30, 0, 0x0, 21, 0x13),      // 0: li s5, 30
+            enc_i(7, 15, 0x0, 15, 0x13),      // 4: addi a5, a5, 7
+            enc_i(-1, 21, 0x0, 21, 0x13),     // 8: addi s5, s5, -1
+            enc_b(-8, 0, 21, 0x1),            // 12: bne s5, x0, 4
+            enc_u(0, 23, 0x17),               // 16: auipc s7, 0 (page1_va + 16)
+            enc_u(hi_val, 24, 0x37),          // 20: lui s8, hi(smc_inst)
+            enc_i(lo_val, 24, 0x0, 24, 0x13), // 24: addi s8, s8, lo(smc_inst)
+            enc_s(20, 24, 23, 0x2, 0x23),     // 28: sw s8, 20(s7) -> (page1_va+16)+20 = +36!
+            enc_i(0, 0, 0x0, 0, 0x13),        // 32: nop
+            enc_i(1, 0, 0x0, 22, 0x13),       // 36: (originally addi s6, x0, 1 -> patched to 99!)
+            enc_j(0, 0),                      // 40: j .
+        ];
+        for (i, &w) in prog1_final.iter().enumerate() {
+            bus.write32(page1 + (i as u32) * 4, w).unwrap();
+        }
+
+        let mut hart = Hart64::new(0);
+        hart.pc = base_va;
+        hart.no_cache = !use_cache;
+        if with_sv39 {
+            hart.priv_mode = 1;
+            hart.csr.satp = (8u64 << 60) | ((root_pt_pa as u64) >> 12);
+        }
+        (hart, bus)
+    };
+
+    for with_sv39 in [false, true] {
+        let (mut h_ref, mut b_ref) = setup64(false, with_sv39);
+        for _ in 0..800 {
+            h_ref.step_with(&mut b_ref, false);
+        }
+
+        let (mut h_jit, mut b_jit) = setup64(true, with_sv39);
+        let mut steps = 0usize;
+        while steps < 800 {
+            let ran = h_jit.step_block_batch(&mut b_jit, 800 - steps, false);
+            if ran > 0 {
+                steps += ran;
+            } else {
+                h_jit.step_with(&mut b_jit, false);
+                steps += 1;
+            }
+        }
+
+        assert_eq!(h_jit.reg(15), h_ref.reg(15), "sv39={with_sv39} a5 mismatch");
+        assert_eq!(
+            h_jit.reg(18),
+            h_ref.reg(18),
+            "sv39={with_sv39} s2(divw) mismatch"
+        );
+        assert_eq!(
+            h_jit.reg(19),
+            h_ref.reg(19),
+            "sv39={with_sv39} s3(divw/0) mismatch"
+        );
+        assert_eq!(
+            h_jit.reg(20),
+            h_ref.reg(20),
+            "sv39={with_sv39} s4(remw) mismatch"
+        );
+        assert_eq!(
+            h_jit.reg(22),
+            99,
+            "sv39={with_sv39} SMC s6 must be patched to 99"
+        );
+        assert_eq!(h_jit.pc, h_ref.pc);
+
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        {
+            assert!(
+                h_jit.jit64.compiled_blocks >= 1,
+                "expected jit64 compilation"
+            );
+            assert!(h_jit.jit64.jit_execs > 0, "expected jit64 executions");
+        }
+    }
+}
+
+#[test]
+fn phase_k_aarch64_pinned_regs_codegen_parity() {
+    use rv32ima_rs::block::DecodedBlock;
+    use rv32ima_rs::bus::CachedInst;
+    use rv32ima_rs::cpu::DecodedOp;
+    use rv32ima_rs::jit_aarch64::compile_block_aarch64;
+
+    let mut blk = DecodedBlock::empty();
+    blk.len = 4;
+    blk.insts[0] = CachedInst {
+        ir: 0,
+        len: 4,
+        op: DecodedOp::Addi {
+            rd: 10, // pinned a0 (x25)
+            rs1: 2, // pinned sp (x24)
+            imm: 16,
+        },
+    };
+    blk.insts[1] = CachedInst {
+        ir: 0,
+        len: 4,
+        op: DecodedOp::Addi {
+            rd: 11, // pinned a1 (x26)
+            rs1: 1, // pinned ra (x23)
+            imm: 4,
+        },
+    };
+    blk.insts[2] = CachedInst {
+        ir: 0,
+        len: 4,
+        op: DecodedOp::Op {
+            kind: 0,
+            rd: 10,
+            rs1: 10,
+            rs2: 11,
+        },
+    };
+    blk.insts[3] = CachedInst {
+        ir: 0,
+        len: 4,
+        op: DecodedOp::Jalr {
+            rd: 0,
+            rs1: 1,
+            offset: 0,
+        },
+    };
+    let (code, loop_top) = compile_block_aarch64(&blk).expect("pinned A64 codegen ok");
+    assert!(loop_top > 0);
+    let w0 = u32::from_le_bytes([code[0], code[1], code[2], code[3]]);
+    // Prologue allocates 80-byte frame: `stp x29, x30, [sp, #-80]!` (`imm7 = -10` -> `0xA9BB_7BFD`)
+    assert_eq!(w0, 0xA9BB_7BFD);
+    let last_w = u32::from_le_bytes([
+        code[code.len() - 4],
+        code[code.len() - 3],
+        code[code.len() - 2],
+        code[code.len() - 1],
+    ]);
+    assert_eq!(last_w, 0xD65F_03C0); // RET
 }

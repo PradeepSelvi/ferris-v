@@ -29,6 +29,10 @@ const X19: u8 = 19; // Pinned *mut JitCtx
 const X20: u8 = 20; // Pinned *mut u32 regs
 const X21: u8 = 21; // Pinned *mut u8 ram_base
 const X22: u8 = 22; // Pinned w22 ram_limit_u32
+const X23: u8 = 23; // Pinned guest x1 (ra)
+const X24: u8 = 24; // Pinned guest x2 (sp)
+const X25: u8 = 25; // Pinned guest x10 (a0)
+const X26: u8 = 26; // Pinned guest x11 (a1)
 const X29: u8 = 29;
 const X30: u8 = 30;
 const SP: u8 = 31;
@@ -607,10 +611,10 @@ impl A64Buf {
     }
 
     fn emit_prologue(&mut self) {
-        // stp x29, x30, [sp, #-48]!
+        // stp x29, x30, [sp, #-80]!  (imm7 = -10 = 0x76)
         self.emit(
             0xA980_0000
-                | ((((-6i32) as u32) & 0x7F) << 15)
+                | ((((-10i32) as u32) & 0x7F) << 15)
                 | ((X30 as u32) << 10)
                 | ((SP as u32) << 5)
                 | (X29 as u32),
@@ -623,13 +627,38 @@ impl A64Buf {
         self.emit(
             0xA900_0000 | (4u32 << 15) | ((X22 as u32) << 10) | ((SP as u32) << 5) | (X21 as u32),
         );
+        // stp x23, x24, [sp, #48]
+        self.emit(
+            0xA900_0000 | (6u32 << 15) | ((X24 as u32) << 10) | ((SP as u32) << 5) | (X23 as u32),
+        );
+        // stp x25, x26, [sp, #64]
+        self.emit(
+            0xA900_0000 | (8u32 << 15) | ((X26 as u32) << 10) | ((SP as u32) << 5) | (X25 as u32),
+        );
         self.mov64(X19, X0);
         self.ldr64_imm(X20, X19, 0); // regs
         self.ldr64_imm(X21, X19, 8); // ram_base
         self.ldr32_imm(X22, X19, CTX_RAM_LIMIT);
+        // Pin x1(ra), x2(sp), x10(a0), x11(a1) across chained blocks.
+        self.ldr32_imm(X23, X20, 4);
+        self.ldr32_imm(X24, X20, 8);
+        self.ldr32_imm(X25, X20, 40);
+        self.ldr32_imm(X26, X20, 44);
     }
 
     fn emit_epilogue(&mut self) {
+        self.str32_imm(X23, X20, 4);
+        self.str32_imm(X24, X20, 8);
+        self.str32_imm(X25, X20, 40);
+        self.str32_imm(X26, X20, 44);
+        // ldp x25, x26, [sp, #64]
+        self.emit(
+            0xA940_0000 | (8u32 << 15) | ((X26 as u32) << 10) | ((SP as u32) << 5) | (X25 as u32),
+        );
+        // ldp x23, x24, [sp, #48]
+        self.emit(
+            0xA940_0000 | (6u32 << 15) | ((X24 as u32) << 10) | ((SP as u32) << 5) | (X23 as u32),
+        );
         // ldp x21, x22, [sp, #32]
         self.emit(
             0xA940_0000 | (4u32 << 15) | ((X22 as u32) << 10) | ((SP as u32) << 5) | (X21 as u32),
@@ -638,24 +667,32 @@ impl A64Buf {
         self.emit(
             0xA940_0000 | (2u32 << 15) | ((X20 as u32) << 10) | ((SP as u32) << 5) | (X19 as u32),
         );
-        // ldp x29, x30, [sp], #48
+        // ldp x29, x30, [sp], #80
         self.emit(
-            0xA8C0_0000 | (6u32 << 15) | ((X30 as u32) << 10) | ((SP as u32) << 5) | (X29 as u32),
+            0xA8C0_0000 | (10u32 << 15) | ((X30 as u32) << 10) | ((SP as u32) << 5) | (X29 as u32),
         );
         self.ret();
     }
 
     fn load_rv_reg(&mut self, dst: u8, rv: u8) {
-        if rv == 0 {
-            self.mov32(dst, XZR);
-        } else {
-            self.ldr32_imm(dst, X20, (rv as u16) * 4);
+        match rv {
+            0 => self.mov32(dst, XZR),
+            1 => self.mov32(dst, X23),
+            2 => self.mov32(dst, X24),
+            10 => self.mov32(dst, X25),
+            11 => self.mov32(dst, X26),
+            _ => self.ldr32_imm(dst, X20, (rv as u16) * 4),
         }
     }
 
     fn store_rv_reg(&mut self, rv: u8, src: u8) {
-        if rv != 0 {
-            self.str32_imm(src, X20, (rv as u16) * 4);
+        match rv {
+            0 => {}
+            1 => self.mov32(X23, src),
+            2 => self.mov32(X24, src),
+            10 => self.mov32(X25, src),
+            11 => self.mov32(X26, src),
+            _ => self.str32_imm(src, X20, (rv as u16) * 4),
         }
     }
 

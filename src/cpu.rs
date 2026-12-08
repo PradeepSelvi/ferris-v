@@ -575,9 +575,14 @@ impl Hart {
 
         bus.active_hart = self.hart_id;
 
-        // Keep exact 256-cycle device poll cadence as `step_with`.
-        let until_poll = 255usize - (self.poll_tick as usize);
-        let mut budget = max_steps.min(until_poll);
+        // Adaptive batch poll stride (up to 4096 cycles; tighter when async net/alarm active)
+        // so native JIT & block batches stay resident without 255-cycle boundary churn.
+        let poll_stride = if bus.virtio_net.mmio.status != 0 || bus.rtc.alarm_armed {
+            512
+        } else {
+            4096
+        };
+        let mut budget = max_steps.min(poll_stride);
         if budget < 2 {
             return 0;
         }
@@ -755,6 +760,21 @@ impl Hart {
                                     core::ptr::null_mut(),
                                 )
                             };
+                        let mut host32 = crate::jit::JitHost32 {
+                            mmu: &mut self.mmu as *mut Mmu,
+                            ram_ptr: bus.ram.as_mut_ptr(),
+                            ram_len: bus.ram.len(),
+                            dirty_bitmap: bus.dirty_bitmap.as_mut_ptr(),
+                            dirty_tracking: bus.dirty_tracking as u8,
+                            pmp: &self.csr.pmp as *const crate::pmp::Pmp,
+                            priv_mode: self.priv_mode,
+                            mstatus: self.csr.mstatus,
+                            satp: self.csr.satp,
+                        };
+                        #[cfg(target_arch = "x86_64")]
+                        let tlb_refill_addr = crate::jit::jit_tlb_refill32 as *const () as usize;
+                        #[cfg(not(target_arch = "x86_64"))]
+                        let tlb_refill_addr = 0usize;
                         let mut jctx = crate::jit::JitCtx {
                             regs: self.regs.as_mut_ptr(),
                             ram_base: bus.ram.as_mut_ptr(),
@@ -792,6 +812,8 @@ impl Hart {
                             enable_b: self.enable_b as u8,
                             enable_zicond: self.enable_zicond as u8,
                             _pad: [0; 6],
+                            tlb_host: &mut host32 as *mut crate::jit::JitHost32 as *mut u8,
+                            tlb_refill: tlb_refill_addr,
                         };
                         // SAFETY: `func` was emitted into W^X RX memory for `DecodedBlock` and honours `JitCtx` layout,
                         // RAM bounds, code-page SMC detection, CoverageMap bounds, and Sv32 fast-TLB tag verification.
@@ -975,6 +997,10 @@ fn commit_block_batch(
         }
         if tick_clint {
             bus.clint.tick(executed as u64);
+            if executed >= 256 {
+                bus.sync_irqs(true);
+                hart.poll_tick = 255;
+            }
         }
         if let Some(action) = bus.syscon_action {
             hart.handle_syscon_action(action);

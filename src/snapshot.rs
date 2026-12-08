@@ -7,7 +7,9 @@ use std::path::Path;
 use crate::bus::{Bus, MachineKind};
 use crate::clint::MAX_HARTS;
 use crate::cpu::{Cpu, Hart, Machine};
+use crate::cpu64::{Hart64, Machine64};
 use crate::csr::NUM_TRIGGERS;
+use crate::csr64::{MISA_BIT_C, MISA_BIT_D, MISA_BIT_F};
 use crate::plic::MAX_PLIC_CONTEXTS;
 use crate::pmp::NUM_PMP;
 use crate::virtq::{VirtioMmio, VirtioMmioMulti};
@@ -15,6 +17,16 @@ use crate::virtq::{VirtioMmio, VirtioMmioMulti};
 const SNAPSHOT_MAGIC_V1: &[u8; 8] = b"FVSNAP01";
 const SNAPSHOT_MAGIC_V2: &[u8; 8] = b"FVSNAP02";
 const SNAPSHOT_MAGIC_V3: &[u8; 8] = b"FVSNAP03";
+const SNAPSHOT_MAGIC_V4: &[u8; 8] = b"FVSNAP04";
+
+/// Returns `true` if `path` begins with `FVSNAP04` (an RV64 `Machine64` snapshot).
+pub fn is_rv64_snapshot<P: AsRef<Path>>(path: P) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 8];
+    f.read_exact(&mut magic).is_ok() && &magic == SNAPSHOT_MAGIC_V4
+}
 
 /// Serializes a single-hart `Cpu` into `path` using `FVSNAP02`.
 pub fn save_snapshot<P: AsRef<Path>>(cpu: &Cpu, path: P) -> io::Result<()> {
@@ -61,28 +73,7 @@ fn save_harts_snapshot_to<W: Write>(
             write_hart(&mut w, hart, true)?;
         }
 
-        // CLINT (multi-hart)
-        for &msip in &bus.clint.msips {
-            write_u32(&mut w, msip)?;
-        }
-        write_u64(&mut w, bus.clint.mtime)?;
-        for &cmp in &bus.clint.mtimecmps {
-            write_u64(&mut w, cmp)?;
-        }
-
-        // PLIC (16 contexts)
-        let (prios, pending, claimed, enable, threshold) = bus.plic.snapshot_raw();
-        for p in prios {
-            write_u32(&mut w, p)?;
-        }
-        write_u32(&mut w, pending)?;
-        write_u32(&mut w, claimed)?;
-        for e in enable {
-            write_u32(&mut w, e)?;
-        }
-        for t in threshold {
-            write_u32(&mut w, t)?;
-        }
+        write_clint_plic_full(&mut w, bus)?;
     } else {
         let hart = &harts[0];
         w.write_all(SNAPSHOT_MAGIC_V2)?;
@@ -108,14 +99,132 @@ fn save_harts_snapshot_to<W: Write>(
         write_u32(&mut w, threshold[1])?;
     }
 
-    // Goldfish RTC
+    write_tail_devices_and_ram(w, bus, is_v3)
+}
+
+/// Serializes an RV64 `Machine64` (`1..=8` harts + shared bus) into `path` using `FVSNAP04`.
+pub fn save_machine64_snapshot<P: AsRef<Path>>(machine: &Machine64, path: P) -> io::Result<()> {
+    let file = File::create(path)?;
+    save_harts64_snapshot_to(&machine.harts, &machine.bus, BufWriter::new(file))
+}
+
+/// Serializes an RV64 `Machine64` into an in-memory `FVSNAP04` byte vector.
+pub fn encode_machine64_snapshot(machine: &Machine64) -> io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(machine.bus.ram.len() + 4096);
+    save_harts64_snapshot_to(&machine.harts, &machine.bus, &mut out)?;
+    Ok(out)
+}
+
+/// Restores an RV64 `Machine64` from `path` (`FVSNAP04`).
+pub fn load_machine64_snapshot<P: AsRef<Path>>(machine: &mut Machine64, path: P) -> io::Result<()> {
+    let file = File::open(path)?;
+    load_machine64_snapshot_from(machine, BufReader::new(file))
+}
+
+/// Restores an RV64 `Machine64` from an in-memory `FVSNAP04` reader.
+pub fn load_machine64_snapshot_from<R: Read>(machine: &mut Machine64, mut r: R) -> io::Result<()> {
+    let mut magic = [0u8; 8];
+    r.read_exact(&mut magic)?;
+    if &magic != SNAPSHOT_MAGIC_V4 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid RV64 snapshot magic (expected FVSNAP04)",
+        ));
+    }
+    machine.bus.machine = match read_u8(&mut r)? {
+        1 => MachineKind::Virt,
+        _ => MachineKind::Mini,
+    };
+    machine.bus.strict_align = read_u8(&mut r)? != 0;
+    let smp_count = (read_u8(&mut r)? as usize).clamp(1, MAX_HARTS);
+    machine.harts.clear();
+    for id in 0..smp_count {
+        let mut hart = Hart64::new(id);
+        read_hart64(&mut r, &mut hart)?;
+        if let Some(res) = hart.reservation {
+            machine.bus.set_hart_reservation64(id, res.0);
+        }
+        machine.harts.push(hart);
+    }
+    read_clint_plic_full(&mut r, &mut machine.bus)?;
+    read_tail_devices_and_ram(&mut r, &mut machine.bus, true)?;
+    for hart in &mut machine.harts {
+        hart.mmu.flush_all();
+    }
+    machine.bus.invalidate_icache_all();
+    machine.bus.sync_irqs(false);
+    Ok(())
+}
+
+fn save_harts64_snapshot_to<W: Write>(harts: &[Hart64], bus: &Bus, mut w: W) -> io::Result<()> {
+    w.write_all(SNAPSHOT_MAGIC_V4)?;
+    write_u8(&mut w, machine_to_u8(bus.machine))?;
+    write_u8(&mut w, bus.strict_align as u8)?;
+    write_u8(&mut w, harts.len() as u8)?;
+    for hart in harts {
+        write_hart64(&mut w, hart)?;
+    }
+    write_clint_plic_full(&mut w, bus)?;
+    write_tail_devices_and_ram(&mut w, bus, true)
+}
+
+fn write_clint_plic_full<W: Write>(w: &mut W, bus: &Bus) -> io::Result<()> {
+    for &msip in &bus.clint.msips {
+        write_u32(w, msip)?;
+    }
+    write_u64(w, bus.clint.mtime)?;
+    for &cmp in &bus.clint.mtimecmps {
+        write_u64(w, cmp)?;
+    }
+    let (prios, pending, claimed, enable, threshold) = bus.plic.snapshot_raw();
+    for p in prios {
+        write_u32(w, p)?;
+    }
+    write_u32(w, pending)?;
+    write_u32(w, claimed)?;
+    for e in enable {
+        write_u32(w, e)?;
+    }
+    for t in threshold {
+        write_u32(w, t)?;
+    }
+    Ok(())
+}
+
+fn read_clint_plic_full<R: Read>(r: &mut R, bus: &mut Bus) -> io::Result<()> {
+    for msip in &mut bus.clint.msips {
+        *msip = read_u32(r)?;
+    }
+    bus.clint.mtime = read_u64(r)?;
+    for cmp in &mut bus.clint.mtimecmps {
+        *cmp = read_u64(r)?;
+    }
+    let mut prios = [0u32; 32];
+    for slot in &mut prios {
+        *slot = read_u32(r)?;
+    }
+    let pending = read_u32(r)?;
+    let claimed = read_u32(r)?;
+    let mut enable = [0u32; MAX_PLIC_CONTEXTS];
+    for slot in &mut enable {
+        *slot = read_u32(r)?;
+    }
+    let mut threshold = [0u32; MAX_PLIC_CONTEXTS];
+    for slot in &mut threshold {
+        *slot = read_u32(r)?;
+    }
+    bus.plic
+        .restore_raw(prios, pending, claimed, enable, threshold);
+    Ok(())
+}
+
+fn write_tail_devices_and_ram<W: Write>(mut w: W, bus: &Bus, include_net: bool) -> io::Result<()> {
     write_i64(&mut w, bus.rtc.offset_ns)?;
     write_u64(&mut w, bus.rtc.alarm_ns)?;
     write_u8(&mut w, bus.rtc.alarm_armed as u8)?;
     write_u8(&mut w, bus.rtc.irq_enabled as u8)?;
     write_u8(&mut w, bus.rtc.irq_status as u8)?;
 
-    // UART registers
     let (ier, thre, lcr, mcr, scr, dll, dlm, rx_byte) = bus.uart.snapshot_raw();
     w.write_all(&[ier, thre as u8, lcr, mcr, scr, dll, dlm])?;
     match rx_byte {
@@ -123,18 +232,199 @@ fn save_harts_snapshot_to<W: Write>(
         None => w.write_all(&[0, 0])?,
     }
 
-    // VirtIO MMIO queue/status states
     write_virtio_mmio(&mut w, &bus.virtio.mmio)?;
     write_virtio_mmio(&mut w, &bus.virtio_rng.mmio)?;
     write_virtio_mmio(&mut w, &bus.virtio_9p.mmio)?;
-    if is_v3 {
+    if include_net {
         write_virtio_multi(&mut w, &bus.virtio_net.mmio)?;
     }
 
-    // Full RAM payload
     write_u64(&mut w, bus.ram.len() as u64)?;
     w.write_all(&bus.ram)?;
     w.flush()
+}
+
+fn read_tail_devices_and_ram<R: Read>(
+    mut r: R,
+    bus: &mut Bus,
+    include_net: bool,
+) -> io::Result<()> {
+    bus.rtc.offset_ns = read_i64(&mut r)?;
+    bus.rtc.alarm_ns = read_u64(&mut r)?;
+    bus.rtc.alarm_armed = read_u8(&mut r)? != 0;
+    bus.rtc.irq_enabled = read_u8(&mut r)? != 0;
+    bus.rtc.irq_status = read_u8(&mut r)? != 0;
+
+    let mut ub = [0u8; 9];
+    r.read_exact(&mut ub)?;
+    let rx_opt = if ub[7] != 0 { Some(ub[8]) } else { None };
+    bus.uart
+        .restore_raw(ub[0], ub[1] != 0, ub[2], ub[3], ub[4], ub[5], ub[6], rx_opt);
+
+    read_virtio_mmio(&mut r, &mut bus.virtio.mmio)?;
+    read_virtio_mmio(&mut r, &mut bus.virtio_rng.mmio)?;
+    read_virtio_mmio(&mut r, &mut bus.virtio_9p.mmio)?;
+    if include_net {
+        read_virtio_multi(&mut r, &mut bus.virtio_net.mmio)?;
+    }
+
+    let ram_len = read_u64(&mut r)? as usize;
+    bus.ram.resize(ram_len, 0);
+    r.read_exact(&mut bus.ram)
+}
+
+fn write_hart64<W: Write>(w: &mut W, hart: &Hart64) -> io::Result<()> {
+    write_u8(w, hart.priv_mode)?;
+    write_u8(w, hart.wfi as u8)?;
+    write_u8(w, hart.halted as u8)?;
+    write_u8(w, ((hart.csr.misa & MISA_BIT_C) != 0) as u8)?;
+    write_u8(w, hart.enable_b as u8)?;
+    write_u8(w, hart.enable_zicond as u8)?;
+    write_u8(w, ((hart.csr.misa & MISA_BIT_F) != 0) as u8)?;
+    write_u8(w, ((hart.csr.misa & MISA_BIT_D) != 0) as u8)?;
+
+    write_u64(w, hart.pc)?;
+    for &r in &hart.regs {
+        write_u64(w, r)?;
+    }
+    for &f in &hart.fprs {
+        write_u64(w, f)?;
+    }
+    write_u32(w, hart.csr.fcsr)?;
+
+    match hart.reservation {
+        Some((pa, dw)) => {
+            write_u8(w, 1)?;
+            write_u64(w, pa)?;
+            write_u8(w, dw as u8)?;
+        }
+        None => {
+            write_u8(w, 0)?;
+            write_u64(w, 0)?;
+            write_u8(w, 0)?;
+        }
+    }
+
+    let c = &hart.csr;
+    write_u64(w, c.mstatus)?;
+    write_u64(w, c.misa)?;
+    write_u64(w, c.medeleg)?;
+    write_u64(w, c.mideleg)?;
+    write_u64(w, c.mie)?;
+    write_u64(w, c.mtvec)?;
+    write_u64(w, c.mcounteren)?;
+    write_u64(w, c.mcountinhibit)?;
+    write_u64(w, c.mscratch)?;
+    write_u64(w, c.mepc)?;
+    write_u64(w, c.mcause)?;
+    write_u64(w, c.mtval)?;
+    write_u64(w, c.mip)?;
+    write_u64(w, c.menvcfg)?;
+    write_u8(w, c.hw_seip as u8)?;
+    write_u64(w, c.stvec)?;
+    write_u64(w, c.scounteren)?;
+    write_u64(w, c.sscratch)?;
+    write_u64(w, c.sepc)?;
+    write_u64(w, c.scause)?;
+    write_u64(w, c.stval)?;
+    write_u64(w, c.satp)?;
+    write_u64(w, c.stimecmp)?;
+    write_u32(w, c.tselect)?;
+    for idx in 0..NUM_TRIGGERS {
+        write_u64(w, c.tdata1[idx])?;
+        write_u64(w, c.tdata2[idx])?;
+        write_u64(w, c.tdata3[idx])?;
+    }
+    write_u64(w, c.mhartid)?;
+    write_u64(w, c.mcycle)?;
+    write_u64(w, c.minstret)?;
+    write_u64(w, c.clint_mtime)?;
+    write_u64(w, c.custom_reg)?;
+    write_u8(w, c.pmp.strict_unconfigured as u8)?;
+    w.write_all(&c.pmp.cfg)?;
+    for &addr in &c.pmp.addr {
+        write_u32(w, addr)?;
+    }
+    Ok(())
+}
+
+fn read_hart64<R: Read>(r: &mut R, hart: &mut Hart64) -> io::Result<()> {
+    hart.priv_mode = read_u8(r)?;
+    hart.wfi = read_u8(r)? != 0;
+    hart.halted = read_u8(r)? != 0;
+    let en_c = read_u8(r)? != 0;
+    let en_b = read_u8(r)? != 0;
+    let en_z = read_u8(r)? != 0;
+    let en_f = read_u8(r)? != 0;
+    let en_d = read_u8(r)? != 0;
+    hart.set_enable_c(en_c);
+    hart.set_enable_f(en_f);
+    hart.set_enable_d(en_d);
+    hart.set_enable_b(en_b);
+    hart.set_enable_zicond(en_z);
+
+    hart.pc = read_u64(r)?;
+    for slot in &mut hart.regs {
+        *slot = read_u64(r)?;
+    }
+    hart.regs[0] = 0;
+    for slot in &mut hart.fprs {
+        *slot = read_u64(r)?;
+    }
+    hart.csr.fcsr = read_u32(r)?;
+
+    let has_res = read_u8(r)? != 0;
+    let res_pa = read_u64(r)?;
+    let res_dw = read_u8(r)? != 0;
+    hart.reservation = if has_res {
+        Some((res_pa, res_dw))
+    } else {
+        None
+    };
+
+    let c = &mut hart.csr;
+    c.mstatus = read_u64(r)?;
+    c.misa = read_u64(r)?;
+    c.medeleg = read_u64(r)?;
+    c.mideleg = read_u64(r)?;
+    c.mie = read_u64(r)?;
+    c.mtvec = read_u64(r)?;
+    c.mcounteren = read_u64(r)?;
+    c.mcountinhibit = read_u64(r)?;
+    c.mscratch = read_u64(r)?;
+    c.mepc = read_u64(r)?;
+    c.mcause = read_u64(r)?;
+    c.mtval = read_u64(r)?;
+    c.mip = read_u64(r)?;
+    c.menvcfg = read_u64(r)?;
+    c.hw_seip = read_u8(r)? != 0;
+    c.stvec = read_u64(r)?;
+    c.scounteren = read_u64(r)?;
+    c.sscratch = read_u64(r)?;
+    c.sepc = read_u64(r)?;
+    c.scause = read_u64(r)?;
+    c.stval = read_u64(r)?;
+    c.satp = read_u64(r)?;
+    c.stimecmp = read_u64(r)?;
+    c.tselect = read_u32(r)?;
+    for idx in 0..NUM_TRIGGERS {
+        c.tdata1[idx] = read_u64(r)?;
+        c.tdata2[idx] = read_u64(r)?;
+        c.tdata3[idx] = read_u64(r)?;
+    }
+    c.mhartid = read_u64(r)?;
+    c.mcycle = read_u64(r)?;
+    c.minstret = read_u64(r)?;
+    c.clint_mtime = read_u64(r)?;
+    c.custom_reg = read_u64(r)?;
+    c.pmp.strict_unconfigured = read_u8(r)? != 0;
+    let mut pmpcfg = [0u8; NUM_PMP];
+    r.read_exact(&mut pmpcfg)?;
+    c.pmp.cfg = pmpcfg;
+    for slot in &mut c.pmp.addr {
+        *slot = read_u32(r)?;
+    }
+    Ok(())
 }
 
 /// Restores CPU, FPU, CSR, PMP, peripheral, and RAM state from `path` into a single-hart `Cpu`.
@@ -211,30 +501,7 @@ fn load_harts_snapshot_from<R: Read>(
             harts.push(hart);
         }
 
-        for msip in &mut bus.clint.msips {
-            *msip = read_u32(&mut r)?;
-        }
-        bus.clint.mtime = read_u64(&mut r)?;
-        for cmp in &mut bus.clint.mtimecmps {
-            *cmp = read_u64(&mut r)?;
-        }
-
-        let mut prios = [0u32; 32];
-        for slot in &mut prios {
-            *slot = read_u32(&mut r)?;
-        }
-        let pending = read_u32(&mut r)?;
-        let claimed = read_u32(&mut r)?;
-        let mut enable = [0u32; MAX_PLIC_CONTEXTS];
-        for slot in &mut enable {
-            *slot = read_u32(&mut r)?;
-        }
-        let mut threshold = [0u32; MAX_PLIC_CONTEXTS];
-        for slot in &mut threshold {
-            *slot = read_u32(&mut r)?;
-        }
-        bus.plic
-            .restore_raw(prios, pending, claimed, enable, threshold);
+        read_clint_plic_full(&mut r, bus)?;
     } else {
         let is_v2 = version == 2;
         harts.truncate(1);
@@ -275,32 +542,7 @@ fn load_harts_snapshot_from<R: Read>(
             .restore_raw(prios, pending, claimed, enable, threshold);
     }
 
-    // Goldfish RTC
-    bus.rtc.offset_ns = read_i64(&mut r)?;
-    bus.rtc.alarm_ns = read_u64(&mut r)?;
-    bus.rtc.alarm_armed = read_u8(&mut r)? != 0;
-    bus.rtc.irq_enabled = read_u8(&mut r)? != 0;
-    bus.rtc.irq_status = read_u8(&mut r)? != 0;
-
-    // UART
-    let mut ub = [0u8; 9];
-    r.read_exact(&mut ub)?;
-    let rx_opt = if ub[7] != 0 { Some(ub[8]) } else { None };
-    bus.uart
-        .restore_raw(ub[0], ub[1] != 0, ub[2], ub[3], ub[4], ub[5], ub[6], rx_opt);
-
-    // VirtIO MMIO states
-    read_virtio_mmio(&mut r, &mut bus.virtio.mmio)?;
-    read_virtio_mmio(&mut r, &mut bus.virtio_rng.mmio)?;
-    read_virtio_mmio(&mut r, &mut bus.virtio_9p.mmio)?;
-    if version == 3 {
-        read_virtio_multi(&mut r, &mut bus.virtio_net.mmio)?;
-    }
-
-    // RAM
-    let ram_len = read_u64(&mut r)? as usize;
-    bus.ram.resize(ram_len, 0);
-    r.read_exact(&mut bus.ram)?;
+    read_tail_devices_and_ram(&mut r, bus, version == 3)?;
 
     for hart in harts.iter_mut() {
         hart.mmu.flush_all();

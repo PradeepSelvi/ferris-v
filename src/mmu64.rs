@@ -19,8 +19,21 @@ const PTE_A: u64 = 1 << 6;
 const PTE_D: u64 = 1 << 7;
 const PTE_RESERVED_MASK: u64 = 0xFFC0_0000_0000_0000; // bits 63:54 (Svpbmt/N reserved=0)
 
-const TLB_SIZE: usize = 1024;
+pub const TLB_SIZE: usize = 1024;
 const TLB_MASK: usize = TLB_SIZE - 1;
+
+#[cfg(feature = "jit")]
+pub const JIT64_TLB_SIZE: usize = 1024;
+#[cfg(feature = "jit")]
+pub const JIT64_TLB_MASK: usize = JIT64_TLB_SIZE - 1;
+
+#[cfg(feature = "jit")]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct JitTlb64Slot {
+    pub tag: u64,
+    pub ppn_off: u64,
+}
 
 #[derive(Clone, Copy)]
 struct Tlb64Entry {
@@ -64,6 +77,14 @@ pub struct Mmu64 {
     fast_load: FastTlb64,
     fast_store: FastTlb64,
     pub last_ad_write_pa: u64,
+    #[cfg(feature = "jit")]
+    jit_fetch_tlb: Vec<JitTlb64Slot>,
+    #[cfg(feature = "jit")]
+    jit_load_tlb: Vec<JitTlb64Slot>,
+    #[cfg(feature = "jit")]
+    jit_store_tlb: Vec<JitTlb64Slot>,
+    #[cfg(feature = "jit")]
+    jit_epoch: u8,
 }
 
 impl Default for Mmu64 {
@@ -90,11 +111,77 @@ impl Mmu64 {
             fast_load: FastTlb64::empty(),
             fast_store: FastTlb64::empty(),
             last_ad_write_pa: 0,
+            #[cfg(feature = "jit")]
+            jit_fetch_tlb: vec![JitTlb64Slot::default(); JIT64_TLB_SIZE],
+            #[cfg(feature = "jit")]
+            jit_load_tlb: vec![JitTlb64Slot::default(); JIT64_TLB_SIZE],
+            #[cfg(feature = "jit")]
+            jit_store_tlb: vec![JitTlb64Slot::default(); JIT64_TLB_SIZE],
+            #[cfg(feature = "jit")]
+            jit_epoch: 1,
         }
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub fn bump_jit_epoch(&mut self) {
+        self.jit_epoch = self.jit_epoch.wrapping_add(1);
+        if self.jit_epoch == 0 {
+            self.jit_epoch = 1;
+            self.jit_fetch_tlb.fill(JitTlb64Slot::default());
+            self.jit_load_tlb.fill(JitTlb64Slot::default());
+            self.jit_store_tlb.fill(JitTlb64Slot::default());
+        }
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    pub fn jit_tlb_meta(
+        &self,
+        access: AccessType,
+        priv_mode: u8,
+        mstatus: u64,
+        satp: u64,
+    ) -> (bool, u8, u64, *const u8) {
+        let ptr = match access {
+            AccessType::Fetch => self.jit_fetch_tlb.as_ptr() as *const u8,
+            AccessType::Store => self.jit_store_tlb.as_ptr() as *const u8,
+            AccessType::Load => self.jit_load_tlb.as_ptr() as *const u8,
+        };
+        let mode = satp >> SATP64_MODE_SHIFT;
+        if mode != SATP64_MODE_SV39 && mode != SATP64_MODE_SV48 {
+            return (false, 0, 0, ptr);
+        }
+        let eff_priv = effective_priv(access, priv_mode, mstatus);
+        if eff_priv >= 3 {
+            return (false, 0, 0, ptr);
+        }
+        let canon_shift = if mode == SATP64_MODE_SV39 { 25 } else { 16 };
+        let prefix = self.jit_tag_prefix(access, eff_priv, mstatus, satp);
+        (true, canon_shift, prefix, ptr)
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    fn jit_tag_prefix(&self, access: AccessType, eff_priv: u8, mstatus: u64, satp: u64) -> u64 {
+        let mode_bit = u64::from((satp >> SATP64_MODE_SHIFT) == SATP64_MODE_SV48);
+        let asid = (satp >> SATP64_ASID_SHIFT) & 0xFFFF;
+        let perm_bit = match access {
+            AccessType::Load => u64::from((mstatus & (MSTATUS_SUM | MSTATUS_MXR)) != 0),
+            AccessType::Store => u64::from((mstatus & MSTATUS_SUM) != 0),
+            AccessType::Fetch => 0,
+        };
+        (asid << 36)
+            | ((self.jit_epoch as u64) << 52)
+            | (((eff_priv & 0x3) as u64) << 60)
+            | (perm_bit << 62)
+            | (mode_bit << 63)
     }
 
     #[inline]
     pub fn flush_all(&mut self) {
+        #[cfg(feature = "jit")]
+        self.bump_jit_epoch();
         self.fast_fetch.satp = 0;
         self.fast_load.satp = 0;
         self.fast_store.satp = 0;
@@ -105,6 +192,8 @@ impl Mmu64 {
 
     #[inline]
     pub fn flush_sfence(&mut self, vaddr: Option<u64>, asid: Option<u16>) {
+        #[cfg(feature = "jit")]
+        self.bump_jit_epoch();
         for slot in [
             &mut self.fast_fetch,
             &mut self.fast_load,
@@ -282,6 +371,22 @@ impl Mmu64 {
                 global: ((entry.pte_flags as u64) & PTE_G) != 0,
                 pmp_page_ok,
             };
+            #[cfg(feature = "jit")]
+            if pmp_page_ok
+                && (pa_page as usize) >= (RAM_BASE as usize)
+                && ((pa_page as usize) - (RAM_BASE as usize) + 4096) <= ram.len()
+            {
+                let jtag =
+                    self.jit_tag_prefix(access, eff_priv, mstatus, satp) | (vpn & 0xF_FFFF_FFFF);
+                let ppn_off = pa_page - (RAM_BASE as u64);
+                let jslot = (vpn as usize) & JIT64_TLB_MASK;
+                let arr = match access {
+                    AccessType::Fetch => &mut self.jit_fetch_tlb,
+                    AccessType::Load => &mut self.jit_load_tlb,
+                    AccessType::Store => &mut self.jit_store_tlb,
+                };
+                arr[jslot] = JitTlb64Slot { tag: jtag, ppn_off };
+            }
             return Ok((pa, pmp_page_ok));
         }
 
@@ -305,6 +410,21 @@ impl Mmu64 {
             global: ((self.tlb[slot_idx].pte_flags as u64) & PTE_G) != 0,
             pmp_page_ok,
         };
+        #[cfg(feature = "jit")]
+        if pmp_page_ok
+            && (pa_page as usize) >= (RAM_BASE as usize)
+            && ((pa_page as usize) - (RAM_BASE as usize) + 4096) <= ram.len()
+        {
+            let jtag = self.jit_tag_prefix(access, eff_priv, mstatus, satp) | (vpn & 0xF_FFFF_FFFF);
+            let ppn_off = pa_page - (RAM_BASE as u64);
+            let jslot = (vpn as usize) & JIT64_TLB_MASK;
+            let arr = match access {
+                AccessType::Fetch => &mut self.jit_fetch_tlb,
+                AccessType::Load => &mut self.jit_load_tlb,
+                AccessType::Store => &mut self.jit_store_tlb,
+            };
+            arr[jslot] = JitTlb64Slot { tag: jtag, ppn_off };
+        }
         Ok((pa, pmp_page_ok))
     }
 
