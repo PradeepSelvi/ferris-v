@@ -199,3 +199,63 @@ impl IsaExtension for CustomDemoExt {
         }
     }
 }
+
+/// Comparison operator logged during CmpLog runtime execution tracing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CmpOp {
+    Eq,
+    Ne,
+    LtS,
+    GeS,
+    LtU,
+    GeU,
+}
+
+/// Single dynamic integer comparison observed by `Hart` during a CmpLog trace pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CmpLogEntry {
+    pub pc: u32,
+    pub op: CmpOp,
+    pub lhs: u32,
+    pub rhs: u32,
+    pub taken: bool,
+}
+
+/// Bounded ring/buffer of observed branch and `SLT*` comparison operands for input-to-state fuzzing.
+#[derive(Clone, Debug)]
+pub struct CmpLog {
+    pub entries: Vec<CmpLogEntry>,
+    pub max_entries: usize,
+}
+
+impl Default for CmpLog {
+    fn default() -> Self {
+        Self::new(512)
+    }
+}
+
+impl CmpLog {
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(max_entries.min(1024)),
+            max_entries: max_entries.max(16),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[inline]
+    pub fn record(&mut self, pc: u32, op: CmpOp, lhs: u32, rhs: u32, taken: bool) {
+        if self.entries.len() < self.max_entries {
+            self.entries.push(CmpLogEntry {
+                pc,
+                op,
+                lhs,
+                rhs,
+                taken,
+            });
+        }
+    }
+}

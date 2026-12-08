@@ -297,6 +297,17 @@
         <div id="prof-stats" class="kv-list" style="margin-top:4px"></div>
         <div id="flame-box" class="flame-box"></div>
         <div id="hotspot-list" class="kv-list"></div>
+        <div class="kbd-hint" style="margin-top:10px">Interactive CoW + CmpLog Fuzzer Studio</div>
+        <div class="sub-toolbar" style="padding:4px 0;gap:4px;flex-wrap:wrap;background:transparent">
+          <button id="btn-fuzz-start" class="mini active" onclick="startLiveFuzz()">▶ Start Fuzz</button>
+          <button id="btn-fuzz-stop" class="mini warn" onclick="sendCmd({cmd:'fuzz_stop'})">⏹ Stop</button>
+          <input id="fuzz-ram-in" type="text" placeholder="ram 0x..." style="width:82px" />
+          <input id="fuzz-areg-in" type="text" placeholder="a0" style="width:36px" title="Address GPR" />
+          <input id="fuzz-lreg-in" type="text" placeholder="a1" style="width:36px" title="Length GPR" />
+          <input id="fuzz-stop-in" type="text" placeholder="stop_pc" style="width:76px" />
+          <label class="kbd-hint" style="display:flex;align-items:center;gap:2px"><input id="fuzz-uart-chk" type="checkbox" />UART</label>
+        </div>
+        <div id="fuzz-live-stats" class="kv-list" style="margin-top:2px"></div>
         <div class="kbd-hint" style="margin-top:10px">Fuzz Crash Triage Bundles (--fuzz-out)</div>
         <div id="crash-list" style="margin-top:4px"></div>
       </div>
@@ -902,6 +913,7 @@ function renderState(raw) {
   }
 
   if (raw.prof) renderProf(s.prof);
+  if (s.fuzz) renderFuzz(s.fuzz);
   if (raw.crashes) renderCrashes(s.crashes);
 
   if (raw.disasm) {
@@ -972,6 +984,30 @@ function renderProf(prof) {
     + `<span class="kv-v">${h.pct.toFixed(1)}% (${h.samples})</span></div>`
   ).join("");
   patchHtml("hotspots", "hotspot-list", hHtml || `<div class="kbd-hint">(no hotspot samples)</div>`);
+}
+
+function startLiveFuzz() {
+  const payload = { cmd: "fuzz_start" };
+  const r = document.getElementById("fuzz-ram-in").value.trim();
+  const ar = document.getElementById("fuzz-areg-in").value.trim();
+  const lr = document.getElementById("fuzz-lreg-in").value.trim();
+  const sp = document.getElementById("fuzz-stop-in").value.trim();
+  const ua = document.getElementById("fuzz-uart-chk").checked;
+  if (r) payload.ram_addr = r;
+  if (ar) payload.addr_reg = ar;
+  if (lr) payload.len_reg = lr;
+  if (sp) payload.stop_pc = sp;
+  if (ua) payload.uart = true;
+  sendCmd(payload);
+}
+
+function renderFuzz(fz) {
+  const st = fz.active ? '<span style="color:#4ade80;font-weight:600">FUZZING</span>' : (fz.ready ? "PAUSED" : "IDLE");
+  const h = `<div class="kv-row"><span class="kv-k">Engine</span><span class="kv-v">${st} · ${fz.iterations.toLocaleString()} execs (${Number(fz.eps || 0).toFixed(0)}/s)</span></div>`
+    + `<div class="kv-row"><span class="kv-k">Edges / Corpus</span><span class="kv-v">${fz.edges} edges · ${fz.corpus} seeds</span></div>`
+    + `<div class="kv-row"><span class="kv-k">CmpLog</span><span class="kv-v">${fz.cmplog_hits} hits (${fz.cmplog_entries} cmps)</span></div>`
+    + `<div class="kv-row"><span class="kv-k">Findings</span><span class="kv-v">${fz.unique_crashes} unique / ${fz.total_crashes} total · ${fz.timeouts} TO</span></div>`;
+  patchHtml("fuzzStats", "fuzz-live-stats", h);
 }
 
 function renderCrashes(crashes) {

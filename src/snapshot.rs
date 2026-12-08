@@ -159,14 +159,26 @@ pub fn load_machine_snapshot<P: AsRef<Path>>(machine: &mut Machine, path: P) -> 
     load_harts_snapshot(&mut machine.harts, &mut machine.bus, path)
 }
 
+/// Restores VM state from an in-memory reader (`FVSNAP01`/`02`/`03`) into an SMP `Machine`.
+pub fn load_machine_snapshot_from<R: Read>(machine: &mut Machine, r: R) -> io::Result<()> {
+    load_harts_snapshot_from(&mut machine.harts, &mut machine.bus, r)
+}
+
 fn load_harts_snapshot<P: AsRef<Path>>(
     harts: &mut Vec<Hart>,
     bus: &mut Bus,
     path: P,
 ) -> io::Result<()> {
     let file = File::open(path)?;
-    let mut r = BufReader::new(file);
+    let r = BufReader::new(file);
+    load_harts_snapshot_from(harts, bus, r)
+}
 
+fn load_harts_snapshot_from<R: Read>(
+    harts: &mut Vec<Hart>,
+    bus: &mut Bus,
+    mut r: R,
+) -> io::Result<()> {
     let mut magic = [0u8; 8];
     r.read_exact(&mut magic)?;
     let version = match &magic {

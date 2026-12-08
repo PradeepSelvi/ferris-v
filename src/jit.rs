@@ -1,33 +1,49 @@
-//! Optional feature-gated (`--features jit`) native `x86_64` basic-block JIT compiler.
+//! Optional feature-gated (`--features jit`) native `x86_64` & `AArch64` basic-block JIT compiler.
 //!
 //! Disabled by default so standard builds stay 100% pure safe Rust across all hosts.
-//! When enabled on `x86_64` (Windows & Linux), compiles hot `DecodedBlock` traces into
-//! W^X host machine code supporting ALU, branches/jumps with self-loop chaining, and
-//! direct bare/Sv32 fast-TLB loads and stores, falling back seamlessly to the interpreter
-//! on TLB misses, MMIO, SMC, or unimplemented instructions.
+//! When enabled on `x86_64` (Windows & Linux) or `AArch64` (macOS & Linux ARM64), compiles hot
+//! `DecodedBlock` traces into W^X host machine code supporting ALU, branches/jumps with
+//! self/cross-page loop chaining, and direct bare/Sv32 fast-TLB loads and stores, falling back
+//! seamlessly to the interpreter on TLB misses, MMIO, SMC, or unimplemented instructions.
 
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod imp {
     use crate::block::DecodedBlock;
+    #[cfg(target_arch = "x86_64")]
     use crate::bus::RAM_BASE;
+    #[cfg(target_arch = "x86_64")]
     use crate::cpu::DecodedOp;
 
     // Host x86_64 GP register numbers used by helper emitters
+    #[cfg(target_arch = "x86_64")]
     const RAX: u8 = 0;
+    #[cfg(target_arch = "x86_64")]
     const RCX: u8 = 1;
+    #[cfg(target_arch = "x86_64")]
     const RDX: u8 = 2;
+    #[cfg(target_arch = "x86_64")]
     const RSI: u8 = 6;
+    #[cfg(target_arch = "x86_64")]
     const RDI: u8 = 7;
+    #[cfg(target_arch = "x86_64")]
     const R8: u8 = 8;
+    #[cfg(target_arch = "x86_64")]
     const R9: u8 = 9;
 
     // x86_64 Jcc condition codes (for 0x0F 0x80+cc / 0x0F 0x90+cc)
+    #[cfg(target_arch = "x86_64")]
     const CC_B: u8 = 0x02; // below (unsigned <)
+    #[cfg(target_arch = "x86_64")]
     const CC_AE: u8 = 0x03; // above or equal (unsigned >=)
+    #[cfg(target_arch = "x86_64")]
     const CC_E: u8 = 0x04; // equal
+    #[cfg(target_arch = "x86_64")]
     const CC_NE: u8 = 0x05; // not equal
+    #[cfg(target_arch = "x86_64")]
     const CC_A: u8 = 0x07; // above (unsigned >)
+    #[cfg(target_arch = "x86_64")]
     const CC_L: u8 = 0x0C; // less (signed <)
+    #[cfg(target_arch = "x86_64")]
     const CC_GE: u8 = 0x0D; // greater or equal (signed >=)
 
     /// Execution context passed into compiled native `x86_64` blocks (`extern "sysv64"`).
@@ -71,41 +87,77 @@ mod imp {
         pub _pad: [u8; 6],                 // +178..184
     }
 
+    #[cfg(target_arch = "x86_64")]
     const CTX_CODE_BITMAP: u16 = 16;
+    #[cfg(target_arch = "x86_64")]
     const CTX_DIRTY_BITMAP: u16 = 24;
+    #[cfg(target_arch = "x86_64")]
     const CTX_LOAD_TLB: u16 = 32;
+    #[cfg(target_arch = "x86_64")]
     const CTX_STORE_TLB: u16 = 40;
+    #[cfg(target_arch = "x86_64")]
     const CTX_FETCH_TLB: u16 = 48;
+    #[cfg(target_arch = "x86_64")]
     const CTX_ENTRIES: u16 = 56;
+    #[cfg(target_arch = "x86_64")]
     const CTX_PAGE_GEN_PTR: u16 = 64;
+    #[cfg(target_arch = "x86_64")]
     const CTX_PAGE_GEN_BASE: u16 = 72;
+    #[cfg(target_arch = "x86_64")]
     const CTX_COV_BITMAP: u16 = 80;
+    #[cfg(target_arch = "x86_64")]
     const CTX_COV_PREV: u16 = 88;
+    #[cfg(target_arch = "x86_64")]
     const CTX_COV_UNIQUE: u16 = 96;
+    #[cfg(target_arch = "x86_64")]
     const CTX_COV_TOTAL: u16 = 104;
+    #[cfg(target_arch = "x86_64")]
     const CTX_LOAD_PREFIX: u16 = 112;
+    #[cfg(target_arch = "x86_64")]
     const CTX_STORE_PREFIX: u16 = 120;
+    #[cfg(target_arch = "x86_64")]
     const CTX_FETCH_PREFIX: u16 = 128;
+    #[cfg(target_arch = "x86_64")]
     const CTX_RAM_LIMIT: u16 = 136;
+    #[cfg(target_arch = "x86_64")]
     const CTX_PC: u16 = 140;
+    #[cfg(target_arch = "x86_64")]
     const CTX_EXECUTED: u16 = 144;
+    #[cfg(target_arch = "x86_64")]
     const CTX_BUDGET: u16 = 148;
+    #[cfg(target_arch = "x86_64")]
     const CTX_PAGE_VA: u16 = 152;
+    #[cfg(target_arch = "x86_64")]
     const CTX_PAGE_PA: u16 = 156;
+    #[cfg(target_arch = "x86_64")]
     const CTX_EXPECTED_PAGE_GEN: u16 = 160;
+    #[cfg(target_arch = "x86_64")]
     const CTX_EXPECTED_EPOCH: u16 = 164;
+    #[cfg(target_arch = "x86_64")]
     const CTX_MMU_LOAD: u16 = 168;
+    #[cfg(target_arch = "x86_64")]
     const CTX_MMU_STORE: u16 = 169;
+    #[cfg(target_arch = "x86_64")]
     const CTX_MMU_FETCH: u16 = 170;
+    #[cfg(target_arch = "x86_64")]
     const CTX_STRICT_ALIGN: u16 = 171;
+    #[cfg(target_arch = "x86_64")]
     const CTX_DIRTY_TRACKING: u16 = 172;
+    #[cfg(target_arch = "x86_64")]
     const CTX_SLOW_STORE: u16 = 173;
+    #[cfg(target_arch = "x86_64")]
     const CTX_PMP_BARE: u16 = 174;
+    #[cfg(target_arch = "x86_64")]
     const CTX_ISA_FLAGS: u16 = 175;
+    #[cfg(target_arch = "x86_64")]
     const CTX_ENABLE_B: u16 = 176;
+    #[cfg(target_arch = "x86_64")]
     const CTX_ENABLE_ZICOND: u16 = 177;
 
+    #[cfg(target_arch = "x86_64")]
     pub type JitFn = unsafe extern "sysv64" fn(*mut JitCtx) -> u32;
+    #[cfg(target_arch = "aarch64")]
+    pub type JitFn = unsafe extern "C" fn(*mut JitCtx) -> u32;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -177,6 +229,9 @@ mod imp {
                 let _ = VirtualFree(ptr, 0, MEM_RELEASE);
             }
         }
+        pub unsafe fn before_write() {}
+        pub unsafe fn after_write() {}
+        pub unsafe fn flush_icache(_ptr: *mut u8, _len: usize) {}
     }
 
     #[cfg(unix)]
@@ -190,26 +245,32 @@ mod imp {
                 fd: i32,
                 offset: isize,
             ) -> *mut u8;
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
             fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
             fn munmap(addr: *mut u8, len: usize) -> i32;
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            fn pthread_jit_write_protect_np(enabled: i32);
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            fn sys_icache_invalidate(start: *mut u8, len: usize);
+            #[cfg(all(not(target_os = "macos"), target_arch = "aarch64"))]
+            fn __clear_cache(beg: *mut u8, end: *mut u8);
         }
         const PROT_READ: i32 = 0x1;
         const PROT_WRITE: i32 = 0x2;
         const PROT_EXEC: i32 = 0x4;
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        const MAP_PRIVATE_ANON: i32 = 0x1802; // MAP_PRIVATE | MAP_ANON | MAP_JIT
+        #[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
         const MAP_PRIVATE_ANON: i32 = 0x1002;
         #[cfg(not(target_os = "macos"))]
         const MAP_PRIVATE_ANON: i32 = 0x22;
 
         pub unsafe fn alloc_rw(size: usize) -> *mut u8 {
-            let p = mmap(
-                std::ptr::null_mut(),
-                size,
-                PROT_READ | PROT_WRITE,
-                MAP_PRIVATE_ANON,
-                -1,
-                0,
-            );
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            let prot = PROT_READ | PROT_WRITE | PROT_EXEC;
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            let prot = PROT_READ | PROT_WRITE;
+            let p = mmap(std::ptr::null_mut(), size, prot, MAP_PRIVATE_ANON, -1, 0);
             if p as isize == -1 {
                 std::ptr::null_mut()
             } else {
@@ -217,15 +278,49 @@ mod imp {
             }
         }
         pub unsafe fn set_rw(ptr: *mut u8, size: usize) -> bool {
-            mprotect(ptr, size, PROT_READ | PROT_WRITE) == 0
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            {
+                let _ = (ptr, size);
+                pthread_jit_write_protect_np(0);
+                true
+            }
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            {
+                mprotect(ptr, size, PROT_READ | PROT_WRITE) == 0
+            }
         }
         pub unsafe fn set_rx(ptr: *mut u8, size: usize) -> bool {
-            mprotect(ptr, size, PROT_READ | PROT_EXEC) == 0
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            {
+                let _ = (ptr, size);
+                pthread_jit_write_protect_np(1);
+                true
+            }
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            {
+                mprotect(ptr, size, PROT_READ | PROT_EXEC) == 0
+            }
         }
         pub unsafe fn free_slab(ptr: *mut u8, size: usize) {
             if !ptr.is_null() {
                 let _ = munmap(ptr, size);
             }
+        }
+        pub unsafe fn before_write() {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            pthread_jit_write_protect_np(0);
+        }
+        pub unsafe fn after_write() {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            pthread_jit_write_protect_np(1);
+        }
+        pub unsafe fn flush_icache(ptr: *mut u8, len: usize) {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            sys_icache_invalidate(ptr, len);
+            #[cfg(all(not(target_os = "macos"), target_arch = "aarch64"))]
+            __clear_cache(ptr, ptr.add(len));
+            #[cfg(not(target_arch = "aarch64"))]
+            let _ = (ptr, len);
         }
     }
 
@@ -278,6 +373,7 @@ mod imp {
             let last_pg = (end.saturating_sub(1)) >> 12;
             // SAFETY: Flips ONLY touched 4 KiB page(s) strictly W^X: RX -> RW -> copy -> RX.
             unsafe {
+                os_mem::before_write();
                 for pg in first_pg..=last_pg {
                     if self.is_page_rx(pg) {
                         if !os_mem::set_rw(self.ptr.add(pg << 12), 4096) {
@@ -288,12 +384,14 @@ mod imp {
                 }
                 let dst = self.ptr.add(aligned);
                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+                os_mem::flush_icache(dst, bytes.len());
                 for pg in first_pg..=last_pg {
                     if !os_mem::set_rx(self.ptr.add(pg << 12), 4096) {
                         return None;
                     }
                     self.set_page_rx(pg, true);
                 }
+                os_mem::after_write();
                 self.used = end;
                 let func = std::mem::transmute::<*const u8, JitFn>(dst as *const u8);
                 let body_ptr = (dst as usize) + body_off;
@@ -409,11 +507,13 @@ mod imp {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     struct CodeBuf {
         code: Vec<u8>,
         bail_sites: Vec<(usize, u32, u32)>, // (patch_pos, inst_idx, rel_pc)
     }
 
+    #[cfg(target_arch = "x86_64")]
     impl CodeBuf {
         fn new() -> Self {
             Self {
@@ -792,6 +892,12 @@ mod imp {
         }
     }
 
+    #[cfg(target_arch = "aarch64")]
+    pub fn compile_block(blk: &DecodedBlock) -> Option<(Vec<u8>, usize)> {
+        crate::jit_aarch64::compile_block_aarch64(blk)
+    }
+
+    #[cfg(target_arch = "x86_64")]
     pub fn compile_block(blk: &DecodedBlock) -> Option<(Vec<u8>, usize)> {
         let len = blk.len as usize;
         if len == 0 {
@@ -1482,7 +1588,7 @@ mod imp {
     }
 }
 
-#[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+#[cfg(not(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64"))))]
 mod imp {
     use crate::block::DecodedBlock;
 

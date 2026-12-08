@@ -10,7 +10,7 @@ use crate::csr::{
 };
 use crate::decode;
 use crate::disasm;
-use crate::ext::{CoverageMap, HartStateView, IsaExtension};
+use crate::ext::{CmpLog, CmpOp, CoverageMap, HartStateView, IsaExtension};
 use crate::fpu;
 use crate::mmu::{AccessType, Mmu};
 use crate::profile::{CallProfiler, ProfFlow};
@@ -202,6 +202,7 @@ pub struct Hart {
     pub hit_watchpoint: Option<(u8, u32)>,
     pub extension: Option<Box<dyn IsaExtension>>,
     pub coverage: Option<Box<CoverageMap>>,
+    pub cmp_log: Option<Box<CmpLog>>,
     pub profiler: Option<Box<CallProfiler>>,
     poll_tick: u8,
 }
@@ -243,6 +244,7 @@ impl Hart {
             hit_watchpoint: None,
             extension: None,
             coverage: None,
+            cmp_log: None,
             profiler: None,
             poll_tick: 255,
         }
@@ -563,6 +565,7 @@ impl Hart {
             || self.halted
             || self.wfi
             || self.trace
+            || self.cmp_log.is_some()
             || self.csr.triggers_enabled
             || bus.tohost_value.is_some()
             || bus.syscon_action.is_some()
@@ -709,7 +712,7 @@ impl Hart {
                     bus.mark_code_page(fetch_pa);
                 }
 
-                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
                 if !check_wp
                     && !check_prof
                     && (budget - executed) >= (bus.block_cache[slot].len as usize)
@@ -1434,6 +1437,20 @@ impl Hart {
                     0x7 => a >= b,
                     _ => unreachable!(),
                 };
+                if let Some(cmp) = self.cmp_log.as_deref_mut() {
+                    let op = match f3 {
+                        0x0 => Some(CmpOp::Eq),
+                        0x1 => Some(CmpOp::Ne),
+                        0x4 => Some(CmpOp::LtS),
+                        0x5 => Some(CmpOp::GeS),
+                        0x6 => Some(CmpOp::LtU),
+                        0x7 => Some(CmpOp::GeU),
+                        _ => None,
+                    };
+                    if let Some(op) = op {
+                        cmp.record(self.pc, op, a, b, take);
+                    }
+                }
                 if take {
                     let target = self.pc.wrapping_add(offset);
                     if target & align_err_mask != 0 {
@@ -1525,12 +1542,20 @@ impl Hart {
                 Ok(self.pc.wrapping_add(inst_len))
             }
             DecodedOp::Slti { rd, rs1, imm } => {
-                let val = ((self.reg(rs1 as u32) as i32) < (imm as i32)) as u32;
+                let a = self.reg(rs1 as u32);
+                let val = ((a as i32) < (imm as i32)) as u32;
+                if let Some(cmp) = self.cmp_log.as_deref_mut() {
+                    cmp.record(self.pc, CmpOp::LtS, a, imm, val != 0);
+                }
                 self.set_reg(rd as u32, val);
                 Ok(self.pc.wrapping_add(inst_len))
             }
             DecodedOp::Sltiu { rd, rs1, imm } => {
-                let val = (self.reg(rs1 as u32) < imm) as u32;
+                let a = self.reg(rs1 as u32);
+                let val = (a < imm) as u32;
+                if let Some(cmp) = self.cmp_log.as_deref_mut() {
+                    cmp.record(self.pc, CmpOp::LtU, a, imm, val != 0);
+                }
                 self.set_reg(rd as u32, val);
                 Ok(self.pc.wrapping_add(inst_len))
             }
@@ -1566,8 +1591,20 @@ impl Hart {
                     0 => a.wrapping_add(b),
                     1 => a.wrapping_sub(b),
                     2 => a.wrapping_shl(b & 0x1F),
-                    3 => ((a as i32) < (b as i32)) as u32,
-                    4 => (a < b) as u32,
+                    3 => {
+                        let val = ((a as i32) < (b as i32)) as u32;
+                        if let Some(cmp) = self.cmp_log.as_deref_mut() {
+                            cmp.record(self.pc, CmpOp::LtS, a, b, val != 0);
+                        }
+                        val
+                    }
+                    4 => {
+                        let val = (a < b) as u32;
+                        if let Some(cmp) = self.cmp_log.as_deref_mut() {
+                            cmp.record(self.pc, CmpOp::LtU, a, b, val != 0);
+                        }
+                        val
+                    }
                     5 => a ^ b,
                     6 => a.wrapping_shr(b & 0x1F),
                     7 => ((a as i32).wrapping_shr(b & 0x1F)) as u32,
@@ -2568,6 +2605,61 @@ impl Machine {
                 break;
             }
         }
+        self.bus.clint.tick(quantum as u64);
+    }
+
+    /// Executes one multi-hart round of up to `quantum` instructions per hart across
+    /// scoped host OS threads (`1..=8` harts), synchronized over `Bus` in 100% safe Rust.
+    pub fn run_round_parallel(&mut self, quantum: usize) {
+        if self.harts.len() <= 1 || quantum == 0 {
+            self.run_round(quantum);
+            return;
+        }
+        let bus_mutex = std::sync::Mutex::new(&mut self.bus);
+        let chunk_max = quantum.clamp(16, 256);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(self.harts.len());
+            for (h, hart) in self.harts.iter_mut().enumerate() {
+                let bus_ref = &bus_mutex;
+                handles.push(scope.spawn(move || {
+                    if hart.halted {
+                        return;
+                    }
+                    let mut done = 0usize;
+                    while done < quantum {
+                        let Ok(mut bus) = bus_ref.lock() else {
+                            break;
+                        };
+                        if hart.halted || bus.tohost_value.is_some() || bus.syscon_action.is_some()
+                        {
+                            break;
+                        }
+                        let step_budget = (quantum - done).min(chunk_max);
+                        let ran = hart.step_block_batch(&mut bus, step_budget, false);
+                        if ran > 0 {
+                            if bus.smp_reservations[h].is_none() {
+                                hart.reservation = None;
+                            }
+                            done += ran;
+                        } else {
+                            let prev_wfi = hart.wfi;
+                            hart.step_with(&mut bus, false);
+                            if bus.smp_reservations[h].is_none() {
+                                hart.reservation = None;
+                            }
+                            done += 1;
+                            if prev_wfi && hart.wfi {
+                                break;
+                            }
+                        }
+                        drop(bus);
+                    }
+                }));
+            }
+            for handle in handles {
+                let _ = handle.join();
+            }
+        });
         self.bus.clint.tick(quantum as u64);
     }
 

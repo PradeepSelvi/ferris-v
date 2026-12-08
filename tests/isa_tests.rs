@@ -4863,3 +4863,316 @@ fn phase_g_simplefb_virtio_gpu_input_and_ui_canvas() {
     assert_eq!(machine.bus.read32(ev_buf + 4).unwrap(), 1);
     assert_eq!(machine.bus.read16(ev_buf + 16).unwrap(), EV_SYN);
 }
+
+#[test]
+fn phase_j_cmplog_cracks_multibyte_magic_comparisons() {
+    use rv32ima_rs::fuzz::{FuzzConfig, FuzzerEngine};
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("ferris_phase_j_cmplog_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    let mut bus = Bus::with_ram_size(1024 * 1024, Uart8250::new_headless(None, None));
+    let in_addr = RAM_BASE + 0x2000;
+    let code = [
+        enc_i(0, 10, 0x2, 5, 0x03),     // 0x00: lw t0, 0(a0)
+        enc_u(0xCAFE_B000u32, 6, 0x37), // 0x04: lui t1, 0xCAFEB (low = -0x542? Wait: 0xCAFEB000 + (-0x542)? Let's use clean imm!)
+        enc_i(0x234, 6, 0x0, 6, 0x13),  // 0x08: addi t1, t1, 0x234 -> 0xCAFEB234
+        enc_b(24, 6, 5, 0x1),           // 0x0C: bne t0, t1, +24 -> 0x24 (done)
+        enc_i(4, 10, 0x2, 5, 0x03),     // 0x10: lw t0, 4(a0)
+        enc_u(0x1337_D000u32, 6, 0x37), // 0x14: lui t1, 0x1337D
+        enc_i(0x111, 6, 0x0, 6, 0x13),  // 0x18: addi t1, t1, 0x111 -> 0x1337D111
+        enc_b(8, 6, 5, 0x1),            // 0x1C: bne t0, t1, +8 -> 0x24 (done)
+        0x0010_0073u32,                 // 0x20: ebreak (crash!)
+        enc_i(0, 0, 0x0, 0, 0x13),      // 0x24: nop (stop_pc)
+    ];
+    for (idx, w) in code.iter().enumerate() {
+        bus.write32(RAM_BASE + (idx as u32) * 4, *w).unwrap();
+    }
+
+    let mut machine = Machine::new(bus, 1);
+    machine.harts[0].pc = RAM_BASE;
+    machine.harts[0].regs[10] = in_addr;
+
+    let cfg = FuzzConfig {
+        ram_addr: Some(in_addr),
+        stop_pc: Some(RAM_BASE + 0x24),
+        max_input_len: 8,
+        max_steps: 200,
+        iterations: Some(300),
+        seed: 42,
+        out_dir: Some(tmp_dir.clone()),
+        ..Default::default()
+    };
+    let mut engine = FuzzerEngine::new(&mut machine, cfg, vec![vec![0u8; 8]]).unwrap();
+    let stats = engine.run_campaign(&mut machine, None);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    assert!(stats.cmplog_entries > 0, "expected CmpLog trace entries");
+    assert!(
+        stats.cmplog_hits >= 2,
+        "expected CmpLog to crack both magic words, got hits={}",
+        stats.cmplog_hits
+    );
+    assert!(
+        stats.unique_crashes >= 1,
+        "expected CmpLog to unlock chained ebreak crash within 300 iters"
+    );
+    assert_eq!(stats.crashes[0].cause, 3);
+}
+
+#[test]
+fn phase_j_parallel_fuzzer_multicore_and_smp_mt() {
+    use rv32ima_rs::fuzz::{FuzzConfig, FuzzerEngine};
+
+    // 1. Multi-core `ferris-v fuzz -j 2` parallel worker execution
+    let tmp_dir =
+        std::env::temp_dir().join(format!("ferris_phase_j_parfuzz_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    let mut bus = Bus::with_ram_size(1024 * 1024, Uart8250::new_headless(None, None));
+    let in_addr = RAM_BASE + 0x2000;
+    let code = [
+        enc_i(0, 10, 0x2, 5, 0x03),     // lw t0, 0(a0)
+        enc_u(0xDEAD_0000u32, 6, 0x37), // lui t1, 0xDEAD0
+        enc_i(0x456, 6, 0x0, 6, 0x13),  // addi t1, t1, 0x456 -> 0xDEAD0456
+        enc_b(8, 6, 5, 0x1),            // bne t0, t1, +8 -> stop_pc
+        0x0010_0073u32,                 // ebreak
+        enc_i(0, 0, 0x0, 0, 0x13),      // stop_pc (0x14)
+    ];
+    for (idx, w) in code.iter().enumerate() {
+        bus.write32(RAM_BASE + (idx as u32) * 4, *w).unwrap();
+    }
+    let mut machine = Machine::new(bus, 1);
+    machine.harts[0].pc = RAM_BASE;
+    machine.harts[0].regs[10] = in_addr;
+
+    let cfg = FuzzConfig {
+        ram_addr: Some(in_addr),
+        stop_pc: Some(RAM_BASE + 0x14),
+        max_input_len: 4,
+        max_steps: 100,
+        iterations: Some(200),
+        seed: 7,
+        jobs: 2,
+        out_dir: Some(tmp_dir.clone()),
+        ..Default::default()
+    };
+    let mut engine = FuzzerEngine::new(&mut machine, cfg, vec![vec![0u8; 4]]).unwrap();
+    let stats = engine.run_parallel(&mut machine, 2, None);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    assert!(stats.iterations > 0);
+    assert!(stats.cmplog_hits >= 1);
+    assert!(stats.unique_crashes >= 1);
+
+    // 2. Scoped multi-threaded SMP round execution (`Machine::run_round_parallel`)
+    let mut smp_bus = Bus::with_ram_size(1024 * 1024, Uart8250::new_headless(None, None));
+    let mb0 = RAM_BASE + 0x3000;
+    let mb1 = RAM_BASE + 0x3004;
+    // Code at 0x8000_0000: each hart reads mhartid, writes (mhartid + 10) to mb + mhartid*4, loops
+    let smp_prog = [
+        0xF140_2573u32,                     // csrr a0, mhartid
+        enc_i(10, 10, 0x0, 11, 0x13),       // addi a1, a0, 10
+        enc_i(2, 10, 0x1, 10, 0x13),        // slli a0, a0, 2
+        enc_u(0x8000_3000u32, 12, 0x37),    // lui a2, 0x80003
+        enc_r(0x00, 12, 10, 0x0, 10, 0x33), // add a0, a0, a2
+        enc_s(0, 11, 10, 0x2, 0x23),        // sw a1, 0(a0)
+        enc_j(0, 0),                        // j .
+    ];
+    for (idx, w) in smp_prog.iter().enumerate() {
+        smp_bus.write32(RAM_BASE + (idx as u32) * 4, *w).unwrap();
+    }
+    let mut smp = Machine::new(smp_bus, 2);
+    smp.harts[0].pc = RAM_BASE;
+    smp.harts[1].pc = RAM_BASE;
+    smp.run_round_parallel(64);
+    assert_eq!(smp.bus.read32(mb0).unwrap(), 10);
+    assert_eq!(smp.bus.read32(mb1).unwrap(), 11);
+}
+
+#[test]
+fn phase_j_live_ui_interactive_fuzzer_start_and_stop() {
+    use rv32ima_rs::fuzz::FuzzConfig;
+    use rv32ima_rs::ui;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::thread;
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("ferris_phase_j_uifuzz_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    let mut bus = Bus::with_ram_size(1024 * 1024, Uart8250::new_headless(None, None));
+    let in_addr = RAM_BASE + 0x2000;
+    let code = [
+        enc_i(0, 10, 0x2, 5, 0x03),     // lw t0, 0(a0)
+        enc_u(0x4142_4000u32, 6, 0x37), // lui t1, 0x41424
+        enc_i(0x344, 6, 0x0, 6, 0x13),  // addi t1, t1, 0x344 -> 0x41424344
+        enc_b(8, 6, 5, 0x1),            // bne t0, t1, +8
+        0x0010_0073u32,                 // ebreak
+        enc_i(0, 0, 0x0, 0, 0x13),      // stop_pc (0x14)
+    ];
+    for (idx, w) in code.iter().enumerate() {
+        bus.write32(RAM_BASE + (idx as u32) * 4, *w).unwrap();
+    }
+
+    let mut machine = Machine::new(bus, 1);
+    machine.harts[0].pc = RAM_BASE;
+    machine.harts[0].regs[10] = in_addr;
+
+    let fcfg = FuzzConfig {
+        ram_addr: Some(in_addr),
+        stop_pc: Some(RAM_BASE + 0x14),
+        max_input_len: 4,
+        max_steps: 100,
+        out_dir: Some(tmp_dir.clone()),
+        ..Default::default()
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+        ui::serve_machine_ui_listener_with_fuzz_cfg(
+            listener,
+            &mut machine,
+            true,
+            None,
+            Some((fcfg, vec![vec![0u8; 4]])),
+        )
+        .unwrap();
+    });
+
+    let http_req = |req_bytes: &[u8]| -> String {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(req_bytes).unwrap();
+        let mut buf = String::new();
+        s.read_to_string(&mut buf).unwrap();
+        buf
+    };
+    let post_cmd = |json: &str| -> String {
+        let req = format!(
+            "POST /api/cmd HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            json.len(),
+            json
+        );
+        http_req(req.as_bytes())
+    };
+
+    let _ = post_cmd("{\"cmd\":\"fuzz_start\"}");
+    let mut found_crash = false;
+    for _ in 0..40 {
+        let st = http_req(
+            b"GET /api/state?ver=0 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        if st.contains("\"unique_crashes\":1") {
+            found_crash = true;
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(15));
+    }
+    assert!(found_crash, "live UI fuzzer did not find crash in time");
+
+    let _ = post_cmd("{\"cmd\":\"fuzz_stop\"}");
+    let stopped_st =
+        http_req(b"GET /api/state?ver=0 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    assert!(stopped_st.contains("\"active\":false"));
+
+    let _ = post_cmd("{\"cmd\":\"quit\"}");
+    srv.join().unwrap();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn phase_j_aarch64_jit_codegen_valid_instructions() {
+    use rv32ima_rs::block::{DecodedBlock, BLOCK_MAX_LEN};
+    use rv32ima_rs::bus::CachedInst;
+    use rv32ima_rs::cpu::DecodedOp;
+    use rv32ima_rs::jit_aarch64::compile_block_aarch64;
+
+    let mut blk = DecodedBlock::empty();
+    blk.len = 6;
+    blk.insts[0] = CachedInst {
+        ir: 0,
+        len: 4,
+        op: DecodedOp::Lui {
+            rd: 10,
+            imm: 0x8000_2000,
+        },
+    };
+    blk.insts[1] = CachedInst {
+        ir: 0,
+        len: 4,
+        op: DecodedOp::Addi {
+            rd: 11,
+            rs1: 0,
+            imm: 42,
+        },
+    };
+    blk.insts[2] = CachedInst {
+        ir: 0,
+        len: 4,
+        op: DecodedOp::Op {
+            kind: 12, // mulhsu
+            rd: 12,
+            rs1: 10,
+            rs2: 11,
+        },
+    };
+    blk.insts[3] = CachedInst {
+        ir: 0,
+        len: 4,
+        op: DecodedOp::Store {
+            f3: 2,
+            rs1: 10,
+            rs2: 11,
+            offset: 0,
+        },
+    };
+    blk.insts[4] = CachedInst {
+        ir: 0,
+        len: 4,
+        op: DecodedOp::Load {
+            f3: 2,
+            rd: 13,
+            rs1: 10,
+            offset: 0,
+        },
+    };
+    blk.insts[5] = CachedInst {
+        ir: 0,
+        len: 4,
+        op: DecodedOp::Branch {
+            f3: 0x1,
+            rs1: 11,
+            rs2: 13,
+            offset: 0u32.wrapping_sub(20),
+        },
+    };
+
+    let (code, loop_top) = compile_block_aarch64(&blk).expect("AArch64 codegen should succeed");
+    assert!(loop_top > 0 && (loop_top & 3) == 0);
+    assert_eq!(code.len() & 3, 0);
+    let words: Vec<u32> = code
+        .chunks(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    // Starts with `stp x29, x30, [sp, #-48]!`
+    assert_eq!(words[0], 0xA9BD_7BFD);
+    // Ends with `ret` (`0xD65F_03C0`)
+    assert_eq!(*words.last().unwrap(), 0xD65F_03C0);
+    // Contains tail-chaining `br x9` (`0xD61F_0120`) and `movn w0, #0` (`0x1280_0000`)
+    assert!(words.contains(&0xD61F_0120));
+    assert!(words.contains(&0x1280_0000));
+
+    // Block with Ecall must cleanly reject (`None`)
+    let mut sys_blk = DecodedBlock::empty();
+    sys_blk.len = 1;
+    sys_blk.insts[0] = CachedInst {
+        ir: 0x73,
+        len: 4,
+        op: DecodedOp::Ecall,
+    };
+    assert!(compile_block_aarch64(&sys_blk).is_none());
+    let _ = BLOCK_MAX_LEN;
+}

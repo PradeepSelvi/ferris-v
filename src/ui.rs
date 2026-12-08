@@ -57,6 +57,17 @@ pub enum UiCommand {
     ToggleProfiler,
     ClearProfiler,
     ToggleBlockCache,
+    FuzzStart {
+        ram_addr: Option<u32>,
+        addr_reg: Option<u8>,
+        len_reg: Option<u8>,
+        inject_uart: Option<bool>,
+        stop_pc: Option<u32>,
+        crash_pc: Option<u32>,
+        max_steps: Option<u64>,
+        seed_hex: Option<String>,
+    },
+    FuzzStop,
     LoadCrash {
         dir: String,
         mode: String,
@@ -272,11 +283,20 @@ struct UiSession {
     round_tick: u32,
     last_privs: Vec<u8>,
     fuzz_dir: Option<PathBuf>,
+    fuzz_engine: Option<fuzz::FuzzerEngine>,
+    fuzz_running: bool,
+    fuzz_cfg_default: Option<fuzz::FuzzConfig>,
+    fuzz_initial_seeds: Vec<Vec<u8>>,
     deltas: HashMap<u64, DeltaHashes>,
 }
 
 impl UiSession {
-    fn new(machine: &mut Machine, start_paused: bool, fuzz_dir: Option<PathBuf>) -> Self {
+    fn new(
+        machine: &mut Machine,
+        start_paused: bool,
+        fuzz_dir: Option<PathBuf>,
+        live_fuzz: Option<(fuzz::FuzzConfig, Vec<Vec<u8>>)>,
+    ) -> Self {
         let uart_tap = machine.bus.uart.attach_ui_tap();
         let interval = if start_paused {
             DENSE_TT_INTERVAL
@@ -318,6 +338,10 @@ impl UiSession {
             round_tick: 0,
             last_privs,
             fuzz_dir,
+            fuzz_engine: None,
+            fuzz_running: false,
+            fuzz_cfg_default: live_fuzz.as_ref().map(|(c, _)| c.clone()),
+            fuzz_initial_seeds: live_fuzz.map(|(_, s)| s).unwrap_or_default(),
             deltas: HashMap::new(),
         }
     }
@@ -391,10 +415,21 @@ pub fn serve_machine_ui_with_fuzz(
     start_paused: bool,
     fuzz_dir: Option<&Path>,
 ) -> io::Result<()> {
+    serve_machine_ui_with_fuzz_cfg(machine, addr, start_paused, fuzz_dir, None)
+}
+
+/// Starts the live HTTP Visual UI server with optional `--fuzz-out` dir and interactive live fuzzer config.
+pub fn serve_machine_ui_with_fuzz_cfg(
+    machine: &mut Machine,
+    addr: &str,
+    start_paused: bool,
+    fuzz_dir: Option<&Path>,
+    live_fuzz: Option<(fuzz::FuzzConfig, Vec<Vec<u8>>)>,
+) -> io::Result<()> {
     let listener = TcpListener::bind(addr)?;
     let bound = listener.local_addr()?;
     eprintln!("Web Inspector UI listening at http://{bound}");
-    serve_machine_ui_listener_with_fuzz(listener, machine, start_paused, fuzz_dir)
+    serve_machine_ui_listener_with_fuzz_cfg(listener, machine, start_paused, fuzz_dir, live_fuzz)
 }
 
 /// Convenience wrapper for single-hart `Cpu`.
@@ -430,7 +465,23 @@ pub fn serve_machine_ui_listener_with_fuzz(
     start_paused: bool,
     fuzz_dir: Option<&Path>,
 ) -> io::Result<()> {
-    let mut session = UiSession::new(machine, start_paused, fuzz_dir.map(Path::to_path_buf));
+    serve_machine_ui_listener_with_fuzz_cfg(listener, machine, start_paused, fuzz_dir, None)
+}
+
+/// Drives the live HTTP UI server with optional `--fuzz-out` dir and interactive live fuzzer config.
+pub fn serve_machine_ui_listener_with_fuzz_cfg(
+    listener: TcpListener,
+    machine: &mut Machine,
+    start_paused: bool,
+    fuzz_dir: Option<&Path>,
+    live_fuzz: Option<(fuzz::FuzzConfig, Vec<Vec<u8>>)>,
+) -> io::Result<()> {
+    let mut session = UiSession::new(
+        machine,
+        start_paused,
+        fuzz_dir.map(Path::to_path_buf),
+        live_fuzz,
+    );
     let hub = Arc::new(UiMailbox::new());
     let tap = Arc::clone(&session.uart_tap);
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -574,6 +625,50 @@ pub fn serve_machine_ui_listener_with_fuzz(
                     break;
                 }
             }
+        } else if session.fuzz_running {
+            let (has_engine, new_crash_msg, finished_iters) =
+                if let Some(ref mut engine) = session.fuzz_engine {
+                    let before_crashes = engine.stats.unique_crashes;
+                    engine.fuzz_once_live(machine, 32);
+                    let crash_msg = if engine.stats.unique_crashes > before_crashes {
+                        engine.stats.crashes.last().map(|last| {
+                            format!(
+                                "Fuzzer found crash #{}: {} (pc={:#010x})",
+                                last.id, last.reason, last.pc
+                            )
+                        })
+                    } else {
+                        None
+                    };
+                    let done_iters = engine
+                        .cfg
+                        .iterations
+                        .is_some_and(|l| engine.stats.iterations >= l)
+                        .then_some(engine.stats.iterations);
+                    (true, crash_msg, done_iters)
+                } else {
+                    (false, None, None)
+                };
+            if !has_engine {
+                session.fuzz_running = false;
+            } else {
+                session.bump_ver();
+                session.observe_transitions(machine);
+                if let Some(msg) = new_crash_msg {
+                    session.push_event(msg);
+                }
+                if let Some(iters) = finished_iters {
+                    session.fuzz_running = false;
+                    session.push_event(format!("Live fuzzer finished {iters} iterations"));
+                }
+            }
+            hub.live_ver.store(session.state_ver, Ordering::Release);
+            if hub.has_work.load(Ordering::Acquire) {
+                let (cmds, queries) = hub.drain_if_pending();
+                if process_batch(machine, &mut session, &hub, cmds, queries) {
+                    break;
+                }
+            }
         } else {
             let (cmds, queries) = hub.wait_for_work(Duration::from_millis(40));
             if machine.bus.uart.host_exit_requested() {
@@ -601,6 +696,7 @@ fn process_batch(
     for env in cmds {
         match env.cmd {
             UiCommand::Run => {
+                session.fuzz_running = false;
                 if !machine.should_stop() {
                     session.running = true;
                     session.tt.set_checkpoint_interval(COARSE_TT_INTERVAL);
@@ -610,6 +706,7 @@ fn process_batch(
                 }
             }
             UiCommand::Pause => {
+                session.fuzz_running = false;
                 if session.running {
                     session.running = false;
                     session.temp_bp = None;
@@ -841,6 +938,86 @@ fn process_batch(
                     if next { "ENABLED" } else { "DISABLED" }
                 ));
             }
+            UiCommand::FuzzStart {
+                ram_addr,
+                addr_reg,
+                len_reg,
+                inject_uart,
+                stop_pc,
+                crash_pc,
+                max_steps,
+                seed_hex,
+            } => {
+                session.running = false;
+                let mut cfg = session.fuzz_cfg_default.clone().unwrap_or_default();
+                if let Some(a) = ram_addr {
+                    cfg.ram_addr = Some(a);
+                }
+                if let Some(r) = addr_reg {
+                    cfg.addr_reg = Some(r);
+                }
+                if let Some(r) = len_reg {
+                    cfg.len_reg = Some(r);
+                }
+                if let Some(u) = inject_uart {
+                    cfg.inject_uart = u;
+                }
+                if let Some(s) = stop_pc {
+                    cfg.stop_pc = Some(s);
+                }
+                if let Some(c) = crash_pc {
+                    cfg.crash_pc = Some(c);
+                }
+                if let Some(ms) = max_steps {
+                    cfg.max_steps = ms.max(1);
+                }
+                if let Some(ref d) = session.fuzz_dir {
+                    cfg.out_dir = Some(d.clone());
+                }
+                let mut seeds = session.fuzz_initial_seeds.clone();
+                if let Some(hex) = seed_hex {
+                    if let Some(bytes) = decode_hex_loose(&hex) {
+                        if !bytes.is_empty() {
+                            seeds.insert(0, bytes);
+                        }
+                    }
+                }
+                let need_new = match session.fuzz_engine.as_ref() {
+                    None => true,
+                    Some(eng) => {
+                        eng.cfg.ram_addr != cfg.ram_addr
+                            || eng.cfg.addr_reg != cfg.addr_reg
+                            || eng.cfg.len_reg != cfg.len_reg
+                            || eng.cfg.inject_uart != cfg.inject_uart
+                            || eng.cfg.stop_pc != cfg.stop_pc
+                            || eng.cfg.crash_pc != cfg.crash_pc
+                    }
+                };
+                if need_new {
+                    match fuzz::FuzzerEngine::new(machine, cfg.clone(), seeds) {
+                        Ok(eng) => {
+                            if let Some(ref od) = eng.cfg.out_dir {
+                                session.fuzz_dir = Some(od.clone());
+                            }
+                            session.fuzz_cfg_default = Some(cfg);
+                            session.fuzz_engine = Some(eng);
+                            session.fuzz_running = true;
+                            session.push_event("Interactive live fuzzer STARTED".to_string());
+                        }
+                        Err(e) => {
+                            session.fuzz_running = false;
+                            session.push_event(format!("Fuzzer start failed: {e}"));
+                        }
+                    }
+                } else {
+                    session.fuzz_running = true;
+                    session.push_event("Interactive live fuzzer RESUMED".to_string());
+                }
+            }
+            UiCommand::FuzzStop => {
+                session.fuzz_running = false;
+                session.push_event("Interactive live fuzzer STOPPED".to_string());
+            }
             UiCommand::LoadCrash { dir, mode } => {
                 session.running = false;
                 session.tt.set_checkpoint_interval(DENSE_TT_INTERVAL);
@@ -980,12 +1157,15 @@ fn process_batch(
     for item in queries {
         match item {
             QueryPayload::State { query: q, reply } => {
-                let json =
-                    if !session.running && q.client_ver == session.state_ver && q.client_ver != 0 {
-                        build_unchanged_json(session, q.uart_from)
-                    } else {
-                        build_state_json(machine, session, &q)
-                    };
+                let json = if !session.running
+                    && !session.fuzz_running
+                    && q.client_ver == session.state_ver
+                    && q.client_ver != 0
+                {
+                    build_unchanged_json(session, q.uart_from)
+                } else {
+                    build_state_json(machine, session, &q)
+                };
                 let _ = reply.send(json);
             }
             QueryPayload::ProfileFolded { reply } => {
@@ -1404,6 +1584,27 @@ fn dispatch_cmd_json(body: &str, uart_tap: &UiUartTap) -> Option<UiCommand> {
         "toggle_prof" => Some(UiCommand::ToggleProfiler),
         "clear_prof" => Some(UiCommand::ClearProfiler),
         "toggle_block" => Some(UiCommand::ToggleBlockCache),
+        "fuzz_start" => {
+            let ram_addr = json_get_str(body, "ram_addr").and_then(|s| parse_u32_flex(&s));
+            let addr_reg = json_get_str(body, "addr_reg").and_then(|s| parse_gpr_loose(&s));
+            let len_reg = json_get_str(body, "len_reg").and_then(|s| parse_gpr_loose(&s));
+            let inject_uart = json_get_bool(body, "uart");
+            let stop_pc = json_get_str(body, "stop_pc").and_then(|s| parse_u32_flex(&s));
+            let crash_pc = json_get_str(body, "crash_pc").and_then(|s| parse_u32_flex(&s));
+            let max_steps = json_get_u64(body, "max_steps");
+            let seed_hex = json_get_str(body, "seed_hex");
+            Some(UiCommand::FuzzStart {
+                ram_addr,
+                addr_reg,
+                len_reg,
+                inject_uart,
+                stop_pc,
+                crash_pc,
+                max_steps,
+                seed_hex,
+            })
+        }
+        "fuzz_stop" => Some(UiCommand::FuzzStop),
         "load_crash" => {
             let dir = json_get_str(body, "dir")?;
             let mode = json_get_str(body, "mode").unwrap_or_else(|| "state".to_string());
@@ -1718,10 +1919,11 @@ fn build_state_json(machine: &Machine, session: &mut UiSession, q: &StateQuery) 
     append_prof_json(&mut prof_sec, hart, &machine.bus.symbols);
     emit_delta_section(&mut out, &prof_sec, &mut delta_state.prof, allow_delta);
 
-    // Fuzz crash bundles section
+    // Fuzz crash bundles section + Live Fuzzer studio state
     let mut crash_sec = String::with_capacity(512);
     append_crashes_json(&mut crash_sec, session.fuzz_dir.as_deref());
     emit_delta_section(&mut out, &crash_sec, &mut delta_state.crashes, allow_delta);
+    append_live_fuzz_json(&mut out, session);
 
     // Events section
     let mut ev_sec = String::from("\"events\":[");
@@ -1787,6 +1989,44 @@ fn append_prof_json(out: &mut String, hart: &Hart, syms: &[crate::elf::ElfSymbol
         out.push_str(&format!("\",\"s\":{}}}", f.samples));
     }
     out.push_str("]}");
+}
+
+fn append_live_fuzz_json(out: &mut String, session: &UiSession) {
+    if let Some(ref eng) = session.fuzz_engine {
+        let s = &eng.stats;
+        let ram_str = eng
+            .cfg
+            .ram_addr
+            .map(|a| format!("\"{a:#010x}\""))
+            .unwrap_or_else(|| "null".to_string());
+        out.push_str(&format!(
+            ",\"fuzz\":{{\"active\":{},\"ready\":true,\"iterations\":{},\"eps\":{:.1},\"edges\":{},\"corpus\":{},\"cmplog_hits\":{},\"cmplog_entries\":{},\"total_crashes\":{},\"unique_crashes\":{},\"timeouts\":{},\"dirty_pages\":{},\"ram_addr\":{ram_str},\"uart\":{}}}",
+            session.fuzz_running,
+            s.iterations,
+            s.execs_per_sec,
+            s.unique_edges,
+            s.corpus_len,
+            s.cmplog_hits,
+            s.cmplog_entries,
+            s.total_crashes,
+            s.unique_crashes,
+            s.timeouts,
+            s.total_dirty_pages_restored,
+            eng.cfg.inject_uart,
+        ));
+    } else if let Some(ref dcfg) = session.fuzz_cfg_default {
+        let ram_str = dcfg
+            .ram_addr
+            .map(|a| format!("\"{a:#010x}\""))
+            .unwrap_or_else(|| "null".to_string());
+        out.push_str(&format!(
+            ",\"fuzz\":{{\"active\":false,\"ready\":false,\"iterations\":0,\"eps\":0.0,\"edges\":0,\"corpus\":{},\"cmplog_hits\":0,\"cmplog_entries\":0,\"total_crashes\":0,\"unique_crashes\":0,\"timeouts\":0,\"dirty_pages\":0,\"ram_addr\":{ram_str},\"uart\":{}}}",
+            session.fuzz_initial_seeds.len(),
+            dcfg.inject_uart,
+        ));
+    } else {
+        out.push_str(",\"fuzz\":{\"active\":false,\"ready\":false,\"iterations\":0,\"eps\":0.0,\"edges\":0,\"corpus\":0,\"cmplog_hits\":0,\"cmplog_entries\":0,\"total_crashes\":0,\"unique_crashes\":0,\"timeouts\":0,\"dirty_pages\":0,\"ram_addr\":null,\"uart\":false}");
+    }
 }
 
 fn append_crashes_json(out: &mut String, fuzz_dir: Option<&Path>) {
@@ -2160,6 +2400,32 @@ fn parse_u32_flex(s: &str) -> Option<u32> {
     } else {
         s.parse::<u32>().ok()
     }
+}
+
+fn parse_gpr_loose(s: &str) -> Option<u8> {
+    let l = s.trim().to_ascii_lowercase();
+    let idx = match l.as_str() {
+        "zero" => 0,
+        "ra" => 1,
+        "sp" => 2,
+        "gp" => 3,
+        "tp" => 4,
+        "t0" => 5,
+        "t1" => 6,
+        "t2" => 7,
+        "s0" | "fp" => 8,
+        "s1" => 9,
+        "a0" => 10,
+        "a1" => 11,
+        "a2" => 12,
+        "a3" => 13,
+        "a4" => 14,
+        "a5" => 15,
+        "a6" => 16,
+        "a7" => 17,
+        _ => l.strip_prefix('x').unwrap_or(&l).parse::<u8>().ok()?,
+    };
+    (idx < 32).then_some(idx)
 }
 
 /// Finds top-level JSON object key `key` while skipping string literals and nested objects/arrays.
