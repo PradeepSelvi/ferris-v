@@ -25,8 +25,8 @@ const TCP_RST: u8 = 0x04;
 const TCP_PSH: u8 = 0x08;
 const TCP_ACK: u8 = 0x10;
 
-const MAX_UDP_SESSIONS: usize = 64;
-const MAX_TCP_SESSIONS: usize = 64;
+const MAX_UDP_SESSIONS: usize = 256;
+const MAX_TCP_SESSIONS: usize = 256;
 const TCP_MSS: usize = 1460;
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);

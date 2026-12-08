@@ -33,6 +33,7 @@ pub mod fuzz;
 pub mod gdb;
 pub mod gpu;
 pub mod jit;
+pub mod jit64;
 pub mod jit_aarch64;
 pub mod mmu;
 pub mod mmu64;

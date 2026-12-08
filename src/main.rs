@@ -1000,7 +1000,8 @@ fn load_machine(
     }
 
     let need_auto_dtb = dtb_bytes.is_none()
-        && (!elf::is_elf(image_bytes)
+        && (!elf::is_elf64(image_bytes)
+            || (!cfg.use_tohost && cfg.machine == MachineKind::Virt)
             || kernel_bytes.is_some()
             || initrd_bytes.is_some()
             || cfg.bootargs.is_some());
@@ -1026,7 +1027,7 @@ fn load_machine(
         } else if need_auto_dtb {
             let probe = fdt::generate_dtb(&FdtConfig {
                 machine: cfg.machine,
-                ram_size: cfg.ram_size as u32,
+                ram_size: cfg.ram_size as u64,
                 smp_cpus: cfg.smp_cpus,
                 enable_c: cfg.enable_c,
                 enable_f: cfg.enable_f,
@@ -1060,7 +1061,7 @@ fn load_machine(
             };
             dtb_owned = fdt::generate_dtb(&FdtConfig {
                 machine: cfg.machine,
-                ram_size: cfg.ram_size as u32,
+                ram_size: cfg.ram_size as u64,
                 smp_cpus: cfg.smp_cpus,
                 enable_c: cfg.enable_c,
                 enable_f: cfg.enable_f,
@@ -1294,7 +1295,10 @@ pub fn main() -> ExitCode {
         ArchMode::Rv64 => true,
         ArchMode::Rv32 => false,
         ArchMode::Auto => {
-            image_bytes.as_deref().is_some_and(elf::is_elf64)
+            cfg.load_path
+                .as_deref()
+                .is_some_and(snapshot::is_rv64_snapshot)
+                || image_bytes.as_deref().is_some_and(elf::is_elf64)
                 || kernel_bytes.as_deref().is_some_and(elf::is_elf64)
         }
     };
@@ -1515,8 +1519,8 @@ pub fn main() -> ExitCode {
             // Execute in tight batches for throughput while keeping SMP quantum fine-grained.
             if smp == 1 {
                 let batch = match cfg.max_steps {
-                    Some(limit) => (limit - total_steps).min(2048) as usize,
-                    None => 2048,
+                    Some(limit) => (limit - total_steps).min(8192) as usize,
+                    None => 8192,
                 };
                 let before_i = machine.harts[0].instret;
                 machine.run_round(batch);
@@ -1725,6 +1729,15 @@ fn load_machine64(
         machine.bus.symbols = elf::parse_symbol_map(&sym_txt);
     }
 
+    if let Some(snap_path) = &cfg.load_path {
+        snapshot::load_machine64_snapshot(&mut machine, snap_path)
+            .map_err(|e| format!("failed to load RV64 snapshot '{snap_path}': {e}"))?;
+        if machine.bus.machine == MachineKind::Virt && !machine.bus.virtio_rng.mmio.attached {
+            machine.bus.virtio_rng = VirtioRng::new();
+        }
+        return Ok(machine);
+    }
+
     let image_bytes = image_bytes.ok_or_else(|| "missing image file".to_string())?;
     let mut low_used = 0usize;
     if elf::is_elf64(image_bytes) {
@@ -1757,7 +1770,8 @@ fn load_machine64(
     }
 
     let need_auto_dtb = dtb_bytes.is_none()
-        && (!elf::is_elf(image_bytes)
+        && (!elf::is_elf64(image_bytes)
+            || (!cfg.use_tohost && cfg.machine == MachineKind::Virt)
             || kernel_bytes.is_some()
             || initrd_bytes.is_some()
             || cfg.bootargs.is_some());
@@ -1783,7 +1797,7 @@ fn load_machine64(
         } else if need_auto_dtb {
             let probe = fdt::generate_dtb(&FdtConfig {
                 machine: cfg.machine,
-                ram_size: cfg.ram_size as u32,
+                ram_size: cfg.ram_size as u64,
                 smp_cpus: cfg.smp_cpus,
                 enable_c: cfg.enable_c,
                 enable_f: cfg.enable_f,
@@ -1818,7 +1832,7 @@ fn load_machine64(
             };
             dtb_owned = fdt::generate_dtb(&FdtConfig {
                 machine: cfg.machine,
-                ram_size: cfg.ram_size as u32,
+                ram_size: cfg.ram_size as u64,
                 smp_cpus: cfg.smp_cpus,
                 enable_c: cfg.enable_c,
                 enable_f: cfg.enable_f,
@@ -1960,14 +1974,18 @@ fn run_rv64(
             let rem = cfg
                 .max_steps
                 .map(|limit| limit.saturating_sub(total_steps))
-                .unwrap_or(2048);
+                .unwrap_or(8192);
             let batch = if smp == 1 {
-                (rem as usize).min(2048)
+                (rem as usize).min(8192)
             } else {
                 (rem as usize).min(64)
             };
             let before_i: u64 = machine.harts.iter().map(|h| h.csr.minstret).sum();
-            machine.run_round(batch.max(1));
+            if cfg.smp_mt && smp > 1 {
+                machine.run_round_parallel(batch.max(1));
+            } else {
+                machine.run_round(batch.max(1));
+            }
             let after_i: u64 = machine.harts.iter().map(|h| h.csr.minstret).sum();
             total_steps += after_i.saturating_sub(before_i).max(1);
         }
@@ -1981,6 +1999,13 @@ fn run_rv64(
                 secs,
                 (total_instret as f64 / 1e6) / secs
             );
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            for h in &machine.harts {
+                eprintln!(
+                    "JIT64[h{}]: compiled={} execs={} bailouts={}",
+                    h.hart_id, h.jit64.compiled_blocks, h.jit64.jit_execs, h.jit64.jit_bailouts
+                );
+            }
         }
 
         if let Some(tohost) = machine.bus.tohost_value64 {
@@ -1996,6 +2021,12 @@ fn run_rv64(
 
         if cfg.disk_rw && machine.bus.virtio.dirty {
             let _ = machine.bus.virtio.sync();
+        }
+        if let Some(save_path) = &cfg.save_path {
+            if let Err(e) = snapshot::save_machine64_snapshot(&machine, save_path) {
+                eprintln!("Failed to save RV64 snapshot '{save_path}': {e}");
+                return ExitCode::from(1);
+            }
         }
         if matches!(
             machine.bus.syscon_action,

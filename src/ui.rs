@@ -2812,10 +2812,7 @@ fn process_batch64(
                 let _ = reply.send(String::new());
             }
             QueryPayload::Snapshot { reply } => {
-                let _ = reply.send(Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "snapshot export not yet implemented for rv64",
-                )));
+                let _ = reply.send(crate::snapshot::encode_machine64_snapshot(machine));
             }
         }
     }
@@ -2889,13 +2886,34 @@ fn build_state_json64(
         },
     ));
     out.push_str(&format!(
-        "\"csrs\":{{\"mstatus\":{},\"misa\":{},\"mie\":{},\"mip\":{},\"mtvec\":{},\"mepc\":{},\"mcause\":{},\"mcause_str\":\"{}\",\"mtval\":{},\"satp\":{},\"satp_mode\":\"{}\",\"asid\":{},\"root_ppn\":{},\"stvec\":{},\"sepc\":{},\"scause\":{},\"scause_str\":\"{}\",\"stval\":{},\"stimecmp\":\"{:#018x}\",\"fcsr\":{}}},\"pmp\":[]}}",
-        c.mstatus as u32, c.misa as u32, c.mie as u32, c.effective_mip() as u32, c.mtvec as u32,
-        c.mepc as u32, c.mcause as u32, cause_desc(c.mcause as u32), c.mtval as u32,
-        c.satp as u32, satp_mode, asid, root_ppn as u32,
-        c.stvec as u32, c.sepc as u32, c.scause as u32, cause_desc(c.scause as u32),
-        c.stval as u32, c.stimecmp, c.fcsr,
+        "\"csrs\":{{\"mstatus\":{},\"mstatus_hex\":\"{:#018x}\",\"misa\":{},\"misa_hex\":\"{:#018x}\",\"mie\":{},\"mie_hex\":\"{:#018x}\",\"mip\":{},\"mip_hex\":\"{:#018x}\",\"mtvec\":{},\"mtvec_hex\":\"{:#018x}\",\"mepc\":{},\"mepc_hex\":\"{:#018x}\",\"mcause\":{},\"mcause_hex\":\"{:#018x}\",\"mcause_str\":\"{}\",\"mtval\":{},\"mtval_hex\":\"{:#018x}\",\"satp\":{},\"satp_hex\":\"{:#018x}\",\"satp_mode\":\"{}\",\"asid\":{},\"root_ppn\":{},\"stvec\":{},\"stvec_hex\":\"{:#018x}\",\"sepc\":{},\"sepc_hex\":\"{:#018x}\",\"scause\":{},\"scause_hex\":\"{:#018x}\",\"scause_str\":\"{}\",\"stval\":{},\"stval_hex\":\"{:#018x}\",\"stimecmp\":\"{:#018x}\",\"fcsr\":{}}},\"pmp\":[",
+        c.mstatus as u32, c.mstatus, c.misa as u32, c.misa, c.mie as u32, c.mie,
+        c.effective_mip() as u32, c.effective_mip(), c.mtvec as u32, c.mtvec,
+        c.mepc as u32, c.mepc, c.mcause as u32, c.mcause, cause_desc(c.mcause as u32),
+        c.mtval as u32, c.mtval, c.satp as u32, c.satp, satp_mode, asid, root_ppn as u32,
+        c.stvec as u32, c.stvec, c.sepc as u32, c.sepc, c.scause as u32, c.scause,
+        cause_desc(c.scause as u32), c.stval as u32, c.stval, c.stimecmp, c.fcsr,
     ));
+    let mut pmp_written = false;
+    for (idx, (&cfg_b, &addr_w)) in hart
+        .csr
+        .pmp
+        .cfg
+        .iter()
+        .zip(hart.csr.pmp.addr.iter())
+        .enumerate()
+    {
+        if cfg_b != 0 || addr_w != 0 {
+            if pmp_written {
+                out.push(',');
+            }
+            pmp_written = true;
+            out.push_str(&format!(
+                "{{\"idx\":{idx},\"cfg\":{cfg_b},\"addr\":\"{addr_w:#010x}\"}}"
+            ));
+        }
+    }
+    out.push_str("]}");
 
     out.push_str(&format!(
         ",\"plic\":{{\"virtio_blk\":{},\"virtio_rng\":{},\"virtio_9p\":{},\"virtio_net\":{},\"virtio_gpu\":{},\"virtio_input\":{},\"uart\":{},\"rtc\":{}}}",

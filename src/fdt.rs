@@ -20,7 +20,7 @@ const FDT_END: u32 = 9;
 #[derive(Debug, Clone)]
 pub struct FdtConfig<'a> {
     pub machine: MachineKind,
-    pub ram_size: u32,
+    pub ram_size: u64,
     pub smp_cpus: usize,
     pub enable_c: bool,
     pub enable_f: bool,
@@ -44,7 +44,7 @@ impl Default for FdtConfig<'_> {
     fn default() -> Self {
         Self {
             machine: MachineKind::Virt,
-            ram_size: crate::bus::RAM_SIZE as u32,
+            ram_size: crate::bus::RAM_SIZE as u64,
             smp_cpus: 1,
             enable_c: false,
             enable_f: false,
@@ -232,7 +232,15 @@ pub fn generate_dtb(cfg: &FdtConfig<'_>) -> Vec<u8> {
     // /memory@80000000
     b.begin_node("memory@80000000");
     b.prop_str("device_type", "memory");
-    b.prop_cells("reg", &[0, RAM_BASE, 0, cfg.ram_size]);
+    b.prop_cells(
+        "reg",
+        &[
+            0,
+            RAM_BASE,
+            (cfg.ram_size >> 32) as u32,
+            cfg.ram_size as u32,
+        ],
+    );
     b.end_node();
 
     // /cpus

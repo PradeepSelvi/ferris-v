@@ -172,10 +172,10 @@ impl Default for CachedInst64 {
 }
 
 #[derive(Clone, Copy)]
-struct CachedBlockInst64 {
-    ir: u32,
-    len: u8,
-    op: DecodedOp64,
+pub struct CachedBlockInst64 {
+    pub ir: u32,
+    pub len: u8,
+    pub op: DecodedOp64,
 }
 
 impl Default for CachedBlockInst64 {
@@ -189,15 +189,15 @@ impl Default for CachedBlockInst64 {
 }
 
 #[derive(Clone)]
-struct DecodedBlock64 {
-    tag_pa: u64,
-    page_gen: u32,
-    global_gen: u32,
-    byte_len: u16,
-    len: u8,
-    isa_flags: u8,
-    has_store: bool,
-    insts: [CachedBlockInst64; BLOCK_MAX_LEN],
+pub struct DecodedBlock64 {
+    pub tag_pa: u64,
+    pub page_gen: u32,
+    pub global_gen: u32,
+    pub byte_len: u16,
+    pub len: u8,
+    pub isa_flags: u8,
+    pub has_store: bool,
+    pub insts: [CachedBlockInst64; BLOCK_MAX_LEN],
 }
 
 impl DecodedBlock64 {
@@ -242,6 +242,8 @@ pub struct Hart64 {
     poll_tick: u8,
     icache: Vec<CachedInst64>,
     block_cache: Vec<DecodedBlock64>,
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub jit64: crate::jit64::Jit64Cache,
 }
 
 impl Hart64 {
@@ -275,6 +277,8 @@ impl Hart64 {
             poll_tick: 0,
             icache: vec![CachedInst64::default(); ICACHE_SIZE],
             block_cache: vec![DecodedBlock64::empty(); BLOCK_CACHE_SIZE],
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            jit64: crate::jit64::Jit64Cache::new(BLOCK_CACHE_SIZE),
         }
     }
 
@@ -947,7 +951,30 @@ impl Hart64 {
         if self.check_pending_interrupt(bus).is_some() {
             return 0;
         }
-        let budget = max_steps.min(256 - (self.poll_tick as usize));
+        let poll_stride = if bus.virtio_net.mmio.status != 0 || bus.rtc.alarm_armed {
+            512
+        } else {
+            4096
+        };
+        let mut budget = max_steps.min(poll_stride);
+        if advance_time && self.csr.mie != 0 {
+            if (self.csr.mie & (crate::csr::MIP_MTIP as u64)) != 0 {
+                let cmp = bus.clint.mtimecmps[self.hart_id];
+                if bus.clint.mtime < cmp {
+                    let gap = (cmp - bus.clint.mtime).min(budget as u64) as usize;
+                    budget = budget.min(gap.max(1));
+                }
+            }
+            if (self.csr.mie & (crate::csr::MIP_STIP as u64)) != 0
+                && (self.csr.menvcfg & crate::csr64::MENVCFG_STCE) != 0
+            {
+                let scmp = self.csr.stimecmp;
+                if bus.clint.mtime < scmp {
+                    let gap = (scmp - bus.clint.mtime).min(budget as u64) as usize;
+                    budget = budget.min(gap.max(1));
+                }
+            }
+        }
         if budget < 2 {
             return 0;
         }
@@ -998,6 +1025,129 @@ impl Hart64 {
             if !hit && !self.fill_block64(bus, slot, pa, page_gen, global_gen, isa_flags) {
                 break;
             }
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            if self.profiler.is_none()
+                && self.coverage.is_none()
+                && (budget - executed) >= (self.block_cache[slot].len as usize)
+            {
+                let compiled = self.jit64.get_or_compile(slot, &self.block_cache[slot]);
+                if let Some(func) = compiled {
+                    let (mmu_load_active, canon_load, load_prefix, load_tlb) =
+                        self.mmu.jit_tlb_meta(
+                            AccessType::Load,
+                            self.priv_mode,
+                            self.csr.mstatus,
+                            self.csr.satp,
+                        );
+                    let (mmu_store_active, canon_store, store_prefix, store_tlb) =
+                        self.mmu.jit_tlb_meta(
+                            AccessType::Store,
+                            self.priv_mode,
+                            self.csr.mstatus,
+                            self.csr.satp,
+                        );
+                    let (mmu_fetch_active, canon_fetch, fetch_prefix, fetch_tlb) =
+                        self.mmu.jit_tlb_meta(
+                            AccessType::Fetch,
+                            self.priv_mode,
+                            self.csr.mstatus,
+                            self.csr.satp,
+                        );
+                    let canon_shift = canon_load.max(canon_store).max(canon_fetch);
+                    let mut host64 = crate::jit64::JitHost64 {
+                        mmu: &mut self.mmu as *mut Mmu64,
+                        ram_ptr: bus.ram.as_mut_ptr(),
+                        ram_len: bus.ram.len(),
+                        dirty_bitmap: bus.dirty_bitmap.as_mut_ptr(),
+                        dirty_tracking: bus.dirty_tracking as u8,
+                        pmp: &self.csr.pmp as *const crate::pmp::Pmp,
+                        priv_mode: self.priv_mode,
+                        mstatus: self.csr.mstatus,
+                        satp: self.csr.satp,
+                    };
+                    let mut jctx = crate::jit64::Jit64Ctx {
+                        regs: self.regs.as_mut_ptr(),
+                        ram_base: bus.ram.as_mut_ptr(),
+                        code_bitmap: bus.code_page_bitmap.as_ptr(),
+                        dirty_bitmap: bus.dirty_bitmap.as_mut_ptr(),
+                        load_tlb,
+                        store_tlb,
+                        fetch_tlb,
+                        entries: self.jit64.entries.as_ptr(),
+                        page_gen_ptr: &bus.block_page_gen[page_idx] as *const u32,
+                        page_gen_base: bus.block_page_gen.as_ptr(),
+                        ram_limit: bus.ram.len() as u64,
+                        pc: self.pc,
+                        page_va,
+                        page_pa,
+                        load_prefix,
+                        store_prefix,
+                        fetch_prefix,
+                        tlb_host: &mut host64 as *mut crate::jit64::JitHost64 as *mut u8,
+                        tlb_refill: crate::jit64::jit_tlb_refill64 as *const () as usize,
+                        executed: 0,
+                        budget: (budget - executed) as u32,
+                        expected_page_gen: page_gen,
+                        expected_epoch: global_gen,
+                        mmu_load_active: mmu_load_active as u8,
+                        mmu_store_active: mmu_store_active as u8,
+                        mmu_fetch_active: mmu_fetch_active as u8,
+                        strict_align: bus.strict_align as u8,
+                        dirty_tracking: bus.dirty_tracking as u8,
+                        slow_store: (bus.tohost_addr64.is_some()
+                            || bus.tohost_addr.is_some()
+                            || bus.smp_res64_mask != 0
+                            || bus.smp_res_mask != 0) as u8,
+                        pmp_bare_active: self.csr.pmp.is_active() as u8,
+                        isa_flags,
+                        canon_shift,
+                        _pad: [0; 7],
+                    };
+                    // SAFETY: `func` was emitted into W^X slab matching `Jit64Ctx` layout & Sv39/48 checks.
+                    let exit_idx = unsafe { func(&mut jctx) };
+                    self.pc = jctx.pc;
+                    page_va = jctx.page_va;
+                    page_pa = jctx.page_pa;
+                    page_idx = (page_pa.wrapping_sub(RAM_BASE as u64) >> 12) as usize;
+                    page_gen = jctx.expected_page_gen;
+                    executed += jctx.executed as usize;
+                    self.jit64.jit_execs += jctx.executed as u64;
+                    if exit_idx != u32::MAX {
+                        self.jit64.jit_bailouts += 1;
+                        let cur_pc = self.pc;
+                        match self.fetch_inst(bus, cur_pc) {
+                            Ok((_fpa, ir, len)) => {
+                                let op = self.decode_inst(ir, len);
+                                match self.execute_op(bus, op, ir, len as u64) {
+                                    Ok(next_pc) => {
+                                        self.pc = next_pc;
+                                        executed += 1;
+                                    }
+                                    Err(trap) => {
+                                        self.take_trap(trap, cur_pc);
+                                        executed += 1;
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(trap) => {
+                                self.take_trap(trap, cur_pc);
+                                executed += 1;
+                                break;
+                            }
+                        }
+                    }
+                    if self.halted
+                        || self.wfi
+                        || bus.tohost_value64.is_some()
+                        || bus.syscon_action.is_some()
+                        || executed >= budget
+                    {
+                        break;
+                    }
+                    continue;
+                }
+            }
             let count = (self.block_cache[slot].len as usize).min(budget - executed);
             let has_store = self.block_cache[slot].has_store;
             for i in 0..count {
@@ -1040,6 +1190,10 @@ impl Hart64 {
             if advance_time {
                 self.csr.mcycle = self.csr.mcycle.wrapping_add(ex);
                 bus.clint.tick(ex);
+                if executed >= 256 {
+                    bus.sync_irqs(true);
+                    self.poll_tick = 255;
+                }
                 self.csr.clint_mtime = bus.clint.mtime;
             }
         }
@@ -2431,6 +2585,65 @@ impl Machine64 {
             for h in &mut self.harts {
                 h.csr.clint_mtime = self.bus.clint.mtime;
             }
+        }
+    }
+
+    /// Executes one multi-hart RV64 round across scoped host OS threads (`--smp-mt`) in pure safe Rust.
+    pub fn run_round_parallel(&mut self, quantum: usize) {
+        if self.harts.len() <= 1 || quantum == 0 {
+            self.run_round(quantum);
+            return;
+        }
+        let bus_mutex = std::sync::Mutex::new(&mut self.bus);
+        let chunk_max = quantum.clamp(16, 256);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(self.harts.len());
+            for (h, hart) in self.harts.iter_mut().enumerate() {
+                let bus_ref = &bus_mutex;
+                handles.push(scope.spawn(move || {
+                    if hart.halted {
+                        return;
+                    }
+                    let mut done = 0usize;
+                    while done < quantum {
+                        let Ok(mut bus) = bus_ref.lock() else {
+                            break;
+                        };
+                        if hart.halted
+                            || bus.tohost_value64.is_some()
+                            || bus.syscon_action.is_some()
+                        {
+                            break;
+                        }
+                        let step_budget = (quantum - done).min(chunk_max);
+                        let ran = hart.step_block_batch(&mut bus, step_budget, false);
+                        if ran > 0 {
+                            if bus.smp_reservations64[h].is_none() {
+                                hart.reservation = None;
+                            }
+                            done += ran;
+                        } else {
+                            let prev_wfi = hart.wfi;
+                            hart.step_with(&mut bus, false);
+                            if bus.smp_reservations64[h].is_none() {
+                                hart.reservation = None;
+                            }
+                            done += 1;
+                            if prev_wfi && hart.wfi {
+                                break;
+                            }
+                        }
+                        drop(bus);
+                    }
+                }));
+            }
+            for handle in handles {
+                let _ = handle.join();
+            }
+        });
+        self.bus.clint.tick(quantum as u64);
+        for h in &mut self.harts {
+            h.csr.clint_mtime = self.bus.clint.mtime;
         }
     }
 }
