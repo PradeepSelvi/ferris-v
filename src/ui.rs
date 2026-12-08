@@ -24,7 +24,7 @@ use crate::disasm;
 use crate::ext::{CoverageMap, COVERAGE_MAP_SIZE};
 use crate::fuzz;
 use crate::profile::CallProfiler;
-use crate::replay::{ReplayMode, ReplayTape, TimeTravelEngine};
+use crate::replay::{ReplayMode, ReplayTape, TimeTravelEngine, TimeTravelEngine64};
 use crate::rvc;
 use crate::snapshot;
 use crate::uart::UiUartTap;
@@ -2634,12 +2634,15 @@ pub fn serve_machine64_ui_with_fuzz_cfg(
 struct UiSession64 {
     running: bool,
     state_ver: u64,
+    own_tape: bool,
     selected_hart: usize,
     breakpoints: HashSet<u64>,
+    temp_bp: Option<u64>,
     prev_regs: Vec<[u64; 32]>,
     events: VecDeque<String>,
     cow_baseline: Option<CowSnapshot64>,
     cow_last_restored_pages: usize,
+    tt: TimeTravelEngine64,
     uart_tap: Arc<UiUartTap>,
     mips: f64,
     mips_window_start: Instant,
@@ -2659,7 +2662,18 @@ impl UiSession64 {
         live_fuzz: Option<(fuzz::FuzzConfig, Vec<Vec<u8>>)>,
     ) -> Self {
         let uart_tap = machine.bus.uart.attach_ui_tap();
+        let interval = if start_paused {
+            DENSE_TT_INTERVAL
+        } else {
+            COARSE_TT_INTERVAL
+        };
+        let own_tape = machine.bus.recorder.mode == ReplayMode::Off;
+        if own_tape {
+            machine.bus.recorder.mode = ReplayMode::Record;
+        }
         let cow_baseline = Some(CowSnapshot64::capture_machine(machine));
+        let mut tt = TimeTravelEngine64::new(&machine.harts, &mut machine.bus, interval, 128);
+        tt.prune_old_events = own_tape;
         let prev_regs = machine.harts.iter().map(|h| h.regs).collect();
         let total_ins: u64 = machine.harts.iter().map(|h| h.csr.minstret).sum();
         let mut events = VecDeque::with_capacity(32);
@@ -2671,12 +2685,15 @@ impl UiSession64 {
         Self {
             running: !start_paused,
             state_ver: 1,
+            own_tape,
             selected_hart: 0,
             breakpoints: HashSet::new(),
+            temp_bp: None,
             prev_regs,
             events,
             cow_baseline,
             cow_last_restored_pages: 0,
+            tt,
             uart_tap,
             mips: 0.0,
             mips_window_start: Instant::now(),
@@ -2780,14 +2797,44 @@ pub fn serve_machine64_ui_listener_with_fuzz_cfg(
             continue;
         }
         if session.running && !should_stop(machine) && !machine.bus.uart.host_exit_requested() {
+            session
+                .tt
+                .sync_mode_for_forward(&machine.harts, &mut machine.bus);
             let all_wfi = machine.harts.iter().all(|h| h.wfi || h.halted);
             if all_wfi {
                 machine.bus.uart.wait_rx_timeout(Duration::from_millis(2));
                 machine.bus.clint.tick(50);
                 machine.run_round(1);
-            } else {
+            } else if session.breakpoints.is_empty() && session.temp_bp.is_none() {
                 machine.run_round(8192);
+            } else {
+                for _ in 0..256 {
+                    if should_stop(machine) {
+                        break;
+                    }
+                    machine.run_round(1);
+                    if let Some((idx, hit_pc)) = machine
+                        .harts
+                        .iter()
+                        .enumerate()
+                        .find(|(_, h)| {
+                            session.breakpoints.contains(&h.pc) || session.temp_bp == Some(h.pc)
+                        })
+                        .map(|(i, h)| (i, h.pc))
+                    {
+                        session.running = false;
+                        session.selected_hart = idx;
+                        if session.temp_bp == Some(hit_pc) {
+                            session.temp_bp = None;
+                        }
+                        session.push_event(format!("Hit RV64 breakpoint at pc={hit_pc:#018x}"));
+                        break;
+                    }
+                }
             }
+            session
+                .tt
+                .maybe_checkpoint(&machine.harts, &mut machine.bus);
             session.state_ver = session.state_ver.wrapping_add(1).max(1);
             let now = Instant::now();
             let dt = now.duration_since(session.mips_window_start).as_secs_f64();
@@ -2839,6 +2886,7 @@ fn process_batch64(
             UiCommand::Run => {
                 if !should_stop(machine) {
                     session.running = true;
+                    session.tt.set_checkpoint_interval(COARSE_TT_INTERVAL);
                     session.mips_window_start = Instant::now();
                     session.mips_window_instret =
                         machine.harts.iter().map(|h| h.csr.minstret).sum();
@@ -2847,6 +2895,7 @@ fn process_batch64(
             }
             UiCommand::Pause => {
                 session.running = false;
+                session.tt.set_checkpoint_interval(DENSE_TT_INTERVAL);
                 session.push_event(format!(
                     "Paused at pc={:#018x}",
                     machine.harts[session.selected_hart].pc
@@ -2854,14 +2903,132 @@ fn process_batch64(
             }
             UiCommand::Step(n) => {
                 session.running = false;
+                session.tt.set_checkpoint_interval(DENSE_TT_INTERVAL);
                 session.prev_regs = machine.harts.iter().map(|h| h.regs).collect();
+                session
+                    .tt
+                    .sync_mode_for_forward(&machine.harts, &mut machine.bus);
                 for _ in 0..n.clamp(1, 100_000) {
                     if should_stop(machine) {
                         break;
                     }
                     machine.run_round(1);
+                    session
+                        .tt
+                        .maybe_checkpoint(&machine.harts, &mut machine.bus);
                 }
                 session.state_ver = session.state_ver.wrapping_add(1).max(1);
+            }
+            UiCommand::RunTo(addr) => {
+                if !should_stop(machine) {
+                    session.temp_bp = Some(addr as u64);
+                    session.running = true;
+                    session.tt.set_checkpoint_interval(DENSE_TT_INTERVAL);
+                    session.mips_window_start = Instant::now();
+                    session.mips_window_instret =
+                        machine.harts.iter().map(|h| h.csr.minstret).sum();
+                    session.push_event(format!("Running to RV64 temp bp {addr:#010x}"));
+                }
+            }
+            UiCommand::ReverseStep(n) => {
+                session.running = false;
+                session.tt.set_checkpoint_interval(DENSE_TT_INTERVAL);
+                session.prev_regs = machine.harts.iter().map(|h| h.regs).collect();
+                let cur = machine.harts[0].csr.minstret;
+                let oldest = session.tt.oldest_instret();
+                let want = cur.saturating_sub(n.max(1) as u64).max(oldest);
+                if cur > oldest
+                    && session
+                        .tt
+                        .seek_exact(want, &mut machine.harts, &mut machine.bus)
+                {
+                    session.push_event(format!(
+                        "RV64 reverse-step to instret={want} (pc={:#018x})",
+                        machine.harts[session.selected_hart].pc
+                    ));
+                } else {
+                    session.push_event(format!("At oldest RV64 time-travel boundary ({oldest})"));
+                }
+            }
+            UiCommand::ReverseContinue => {
+                session.running = false;
+                session.tt.set_checkpoint_interval(DENSE_TT_INTERVAL);
+                session.prev_regs = machine.harts.iter().map(|h| h.regs).collect();
+                let oldest = session.tt.oldest_instret();
+                let cur = machine.harts[0].csr.minstret;
+                let mut found: Option<(u64, usize)> = None;
+                let ckpts = session.tt.checkpoint_instrets();
+                'scan: for idx in (0..ckpts.len()).rev() {
+                    let s = ckpts[idx];
+                    if s >= cur {
+                        continue;
+                    }
+                    let e = if idx + 1 < ckpts.len() {
+                        ckpts[idx + 1].min(cur)
+                    } else {
+                        cur
+                    };
+                    if session
+                        .tt
+                        .rewind_to_checkpoint(s, &mut machine.harts, &mut machine.bus)
+                        .is_none()
+                    {
+                        continue;
+                    }
+                    let mut seg_hit = None;
+                    while machine.harts[0].csr.minstret < e {
+                        machine.run_round(1);
+                        let ins = machine.harts[0].csr.minstret;
+                        if ins < cur {
+                            for (hi, h) in machine.harts.iter().enumerate() {
+                                if session.breakpoints.contains(&h.pc) {
+                                    seg_hit = Some((ins, hi));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if let Some((ins, hi)) = seg_hit {
+                        found = Some((ins, hi));
+                        break 'scan;
+                    }
+                }
+                if let Some((ins, hi)) = found {
+                    let _ = session
+                        .tt
+                        .seek_exact(ins, &mut machine.harts, &mut machine.bus);
+                    session.selected_hart = hi;
+                    session.push_event(format!(
+                        "RV64 reverse-continue hit bp at {:#018x} (ins={ins})",
+                        machine.harts[hi].pc
+                    ));
+                } else {
+                    let _ = session.tt.rewind_to_checkpoint(
+                        oldest,
+                        &mut machine.harts,
+                        &mut machine.bus,
+                    );
+                    session
+                        .tt
+                        .sync_mode_for_forward(&machine.harts, &mut machine.bus);
+                    session.push_event(format!(
+                        "RV64 reverse-continue reached history start ({oldest})"
+                    ));
+                }
+            }
+            UiCommand::Seek(target_ins) => {
+                session.running = false;
+                session.tt.set_checkpoint_interval(DENSE_TT_INTERVAL);
+                session.prev_regs = machine.harts.iter().map(|h| h.regs).collect();
+                let oldest = session.tt.oldest_instret();
+                let clamped = target_ins.max(oldest);
+                if clamped <= session.tt.recorded_max_instret
+                    && session
+                        .tt
+                        .seek_exact(clamped, &mut machine.harts, &mut machine.bus)
+                {
+                    session.push_event(format!("Seeked RV64 timeline to instret={clamped}"));
+                }
             }
             UiCommand::SelectHart(h) if h < machine.harts.len() => {
                 session.selected_hart = h;
@@ -2896,12 +3063,20 @@ fn process_batch64(
             }
             UiCommand::CowRestore => {
                 session.running = false;
+                session.tt.set_checkpoint_interval(DENSE_TT_INTERVAL);
                 session.prev_regs = machine.harts.iter().map(|h| h.regs).collect();
                 if let Some(ref cow) = session.cow_baseline {
                     let t0 = Instant::now();
                     let pages = cow.restore_machine(machine);
                     let us = t0.elapsed().as_micros();
                     session.cow_last_restored_pages = pages;
+                    session.tt = TimeTravelEngine64::new(
+                        &machine.harts,
+                        &mut machine.bus,
+                        DENSE_TT_INTERVAL,
+                        128,
+                    );
+                    session.tt.prune_old_events = session.own_tape;
                     session.push_event(format!(
                         "RV64 CoW reset restored {pages} dirty 4 KiB pages in {us} us"
                     ));
@@ -3142,7 +3317,10 @@ fn build_state_json64(
         hart.enable_zicond,
     ));
     out.push_str(&format!(
-        ",\"tt\":{{\"oldest\":0,\"max\":0,\"checkpoints\":0}},\"cow\":{{\"ready\":{},\"last_restored_pages\":{}}}",
+        ",\"tt\":{{\"oldest\":{},\"max\":{},\"checkpoints\":{}}},\"cow\":{{\"ready\":{},\"last_restored_pages\":{}}}",
+        session.tt.oldest_instret(),
+        session.tt.recorded_max_instret,
+        session.tt.checkpoint_count(),
         session.cow_baseline.is_some(),
         session.cow_last_restored_pages,
     ));

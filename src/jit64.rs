@@ -836,7 +836,8 @@ mod imp {
                 | DecodedOp64::Auipc { .. }
                 | DecodedOp64::Jal { .. }
                 | DecodedOp64::Jalr { .. }
-                | DecodedOp64::Branch { .. } => {}
+                | DecodedOp64::Branch { .. }
+                | DecodedOp64::Fence => {}
                 DecodedOp64::Load { f3, .. } if f3 <= 6 => {}
                 DecodedOp64::Store { f3, .. } if f3 <= 3 => {}
                 DecodedOp64::OpImm { f3, f6, f12, .. } => match f3 {
@@ -1580,6 +1581,7 @@ mod imp {
                     ended_with_terminator = true;
                     break;
                 }
+                DecodedOp64::Fence => {}
                 _ => return None,
             }
             rel_pc = rel_pc.wrapping_add(inst_len);

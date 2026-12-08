@@ -6,8 +6,9 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 use crate::bus::Bus;
-use crate::cow_snap::CowTimeline;
+use crate::cow_snap::{CowTimeline, CowTimeline64};
 use crate::cpu::Hart;
+use crate::cpu64::Hart64;
 
 const REPLAY_MAGIC: &[u8; 8] = b"FVREC01\0";
 
@@ -361,6 +362,48 @@ impl ReplayTape {
     }
 }
 
+fn sync_tape_forward(bus: &mut Bus, recorded_max_instret: &mut u64, cur: u64) {
+    if cur >= *recorded_max_instret {
+        if bus.recorder.mode == ReplayMode::Replay {
+            bus.recorder.mode = ReplayMode::Record;
+            bus.recorder.cursor.event_idx = bus.recorder.total_event_count();
+        }
+        *recorded_max_instret = cur;
+    } else {
+        bus.recorder.mode = ReplayMode::Replay;
+    }
+}
+
+fn push_cursor_ring(
+    cursors: &mut VecDeque<(u64, ReplayCursor)>,
+    bus: &mut Bus,
+    cur: u64,
+    max_checkpoints: usize,
+    prune_old_events: bool,
+) {
+    cursors.push_back((cur, bus.recorder.cursor));
+    let mut evicted = false;
+    while cursors.len() > max_checkpoints {
+        cursors.pop_front();
+        evicted = true;
+    }
+    if evicted && prune_old_events {
+        if let Some((_, oldest_cur)) = cursors.front() {
+            bus.recorder.prune_before(oldest_cur.event_idx);
+        }
+    }
+}
+
+fn restore_tape_cursor(cursors: &mut VecDeque<(u64, ReplayCursor)>, bus: &mut Bus, restored: u64) {
+    while cursors.back().is_some_and(|(ins, _)| *ins > restored) {
+        cursors.pop_back();
+    }
+    if let Some((_, cur)) = cursors.back() {
+        bus.recorder.set_cursor(*cur);
+    }
+    bus.recorder.mode = ReplayMode::Replay;
+}
+
 /// Time-travel coordinator pairing an incremental `CowTimeline` with `ReplayTape` cursors.
 pub struct TimeTravelEngine {
     timeline: CowTimeline,
@@ -423,15 +466,7 @@ impl TimeTravelEngine {
     #[inline]
     pub fn sync_mode_for_forward(&mut self, harts: &[Hart], bus: &mut Bus) {
         let cur = harts.first().map_or(0, |h| h.instret);
-        if cur >= self.recorded_max_instret {
-            if bus.recorder.mode == ReplayMode::Replay {
-                bus.recorder.mode = ReplayMode::Record;
-                bus.recorder.cursor.event_idx = bus.recorder.total_event_count();
-            }
-            self.recorded_max_instret = cur;
-        } else {
-            bus.recorder.mode = ReplayMode::Replay;
-        }
+        sync_tape_forward(bus, &mut self.recorded_max_instret, cur);
     }
 
     /// Periodically captures a lightweight CoW delta checkpoint during forward recording.
@@ -446,17 +481,13 @@ impl TimeTravelEngine {
         let latest = self.timeline.latest().map_or(0, |c| c.instret);
         if cur >= latest && cur.saturating_sub(self.last_ckpt_instret) >= self.checkpoint_interval {
             self.timeline.capture(harts, bus);
-            self.cursors.push_back((cur, bus.recorder.cursor));
-            let mut evicted = false;
-            while self.cursors.len() > self.max_checkpoints {
-                self.cursors.pop_front();
-                evicted = true;
-            }
-            if evicted && self.prune_old_events {
-                if let Some((_, oldest_cur)) = self.cursors.front() {
-                    bus.recorder.prune_before(oldest_cur.event_idx);
-                }
-            }
+            push_cursor_ring(
+                &mut self.cursors,
+                bus,
+                cur,
+                self.max_checkpoints,
+                self.prune_old_events,
+            );
             self.last_ckpt_instret = cur;
         }
     }
@@ -473,13 +504,7 @@ impl TimeTravelEngine {
         let restored = self
             .timeline
             .rewind_to_at_or_before(target_instret, harts, bus)?;
-        while self.cursors.back().is_some_and(|(ins, _)| *ins > restored) {
-            self.cursors.pop_back();
-        }
-        if let Some((_, cur)) = self.cursors.back() {
-            bus.recorder.set_cursor(*cur);
-        }
-        bus.recorder.mode = ReplayMode::Replay;
+        restore_tape_cursor(&mut self.cursors, bus, restored);
         self.last_ckpt_instret = restored;
         Some(restored)
     }
@@ -523,5 +548,140 @@ impl TimeTravelEngine {
         }
         self.sync_mode_for_forward(harts, bus);
         harts[target_hart_id].instret == target_instret
+    }
+}
+
+/// Time-travel coordinator for RV64 `Hart64` instances pairing `CowTimeline64` + `ReplayTape`.
+pub struct TimeTravelEngine64 {
+    timeline: CowTimeline64,
+    cursors: VecDeque<(u64, ReplayCursor)>,
+    max_checkpoints: usize,
+    checkpoint_interval: u64,
+    last_ckpt_instret: u64,
+    pub recorded_max_instret: u64,
+    pub prune_old_events: bool,
+}
+
+impl TimeTravelEngine64 {
+    /// Initializes RV64 time-travel tracking from current state and enables recording.
+    pub fn new(
+        harts: &[Hart64],
+        bus: &mut Bus,
+        checkpoint_interval: u64,
+        max_checkpoints: usize,
+    ) -> Self {
+        let start_instret = harts.first().map_or(0, |h| h.csr.minstret);
+        if bus.recorder.mode == ReplayMode::Off {
+            bus.recorder.mode = ReplayMode::Record;
+        }
+        let max_ckpts = max_checkpoints.max(2);
+        let timeline = CowTimeline64::new(harts, bus, max_ckpts);
+        let mut cursors = VecDeque::new();
+        cursors.push_back((start_instret, bus.recorder.cursor));
+        Self {
+            timeline,
+            cursors,
+            max_checkpoints: max_ckpts,
+            checkpoint_interval: checkpoint_interval.max(1),
+            last_ckpt_instret: start_instret,
+            recorded_max_instret: start_instret,
+            prune_old_events: false,
+        }
+    }
+
+    pub fn oldest_instret(&self) -> u64 {
+        self.timeline.oldest_instret().unwrap_or(0)
+    }
+
+    pub fn checkpoint_instrets(&self) -> Vec<u64> {
+        self.timeline.instrets()
+    }
+
+    pub fn checkpoint_count(&self) -> usize {
+        self.timeline.len()
+    }
+
+    pub fn set_checkpoint_interval(&mut self, interval: u64) {
+        self.checkpoint_interval = interval.max(1);
+    }
+
+    #[inline]
+    pub fn sync_mode_for_forward(&mut self, harts: &[Hart64], bus: &mut Bus) {
+        let cur = harts.first().map_or(0, |h| h.csr.minstret);
+        sync_tape_forward(bus, &mut self.recorded_max_instret, cur);
+    }
+
+    #[inline]
+    pub fn maybe_checkpoint(&mut self, harts: &[Hart64], bus: &mut Bus) {
+        let cur = harts.first().map_or(0, |h| h.csr.minstret);
+        if cur > self.recorded_max_instret {
+            self.recorded_max_instret = cur;
+        }
+        let latest = self.timeline.latest().map_or(0, |c| c.instret);
+        if cur >= latest && cur.saturating_sub(self.last_ckpt_instret) >= self.checkpoint_interval {
+            self.timeline.capture(harts, bus);
+            push_cursor_ring(
+                &mut self.cursors,
+                bus,
+                cur,
+                self.max_checkpoints,
+                self.prune_old_events,
+            );
+            self.last_ckpt_instret = cur;
+        }
+    }
+
+    pub fn rewind_to_checkpoint(
+        &mut self,
+        target_instret: u64,
+        harts: &mut [Hart64],
+        bus: &mut Bus,
+    ) -> Option<u64> {
+        let restored = self
+            .timeline
+            .rewind_to_at_or_before(target_instret, harts, bus)?;
+        restore_tape_cursor(&mut self.cursors, bus, restored);
+        self.last_ckpt_instret = restored;
+        Some(restored)
+    }
+
+    /// Rewinds an RV64 machine cleanly to exact instruction `target_instret`.
+    pub fn seek_exact(&mut self, target_instret: u64, harts: &mut [Hart64], bus: &mut Bus) -> bool {
+        let Some(ckpt_ins) = self.rewind_to_checkpoint(target_instret, harts, bus) else {
+            return false;
+        };
+        if target_instret <= ckpt_ins {
+            self.sync_mode_for_forward(harts, bus);
+            return true;
+        }
+        let smp = harts.len() > 1;
+        while harts[0].csr.minstret < target_instret
+            && !harts[0].halted
+            && bus.tohost_value64.is_none()
+        {
+            if smp {
+                for (h, hart) in harts.iter_mut().enumerate() {
+                    hart.step_with(bus, false);
+                    if bus.smp_reservations64[h].is_none() {
+                        hart.reservation = None;
+                    }
+                }
+                bus.clint.tick(1);
+            } else {
+                let gap = target_instret - harts[0].csr.minstret;
+                let max_b = gap.min(self.checkpoint_interval).min(4096) as usize;
+                let ran = if max_b >= 2 {
+                    harts[0].step_block_batch(bus, max_b, true)
+                } else {
+                    0
+                };
+                if ran == 0 {
+                    harts[0].step_with(bus, true);
+                }
+            }
+            self.maybe_checkpoint(harts, bus);
+        }
+        self.sync_mode_for_forward(harts, bus);
+        harts[0].csr.minstret == target_instret
     }
 }

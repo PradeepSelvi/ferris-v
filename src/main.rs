@@ -1977,7 +1977,12 @@ fn run_rv64(
         }
 
         if let Some(addr) = &cfg.gdb_addr {
-            if let Err(e) = gdb::serve_machine64(&mut machine, addr) {
+            let res = if cfg.time_travel {
+                gdb::serve_machine64_time_travel(&mut machine, addr)
+            } else {
+                gdb::serve_machine64(&mut machine, addr)
+            };
+            if let Err(e) = res {
                 eprintln!("GDB server error: {e}");
                 return ExitCode::from(1);
             }
