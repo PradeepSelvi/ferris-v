@@ -16,9 +16,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::bus::RAM_BASE;
-use crate::cow_snap::CowSnapshot;
+use crate::cow_snap::{CowSnapshot, CowSnapshot64};
 use crate::cpu::{Cpu, Hart, Machine, Watchpoint, PRIV_MACHINE, PRIV_SUPERVISOR};
-use crate::cpu64::Machine64;
+use crate::cpu64::{Machine64, Watchpoint64};
 use crate::csr64::{MISA_BIT_C, MISA_BIT_D, MISA_BIT_F, SATP64_ASID_SHIFT, SATP64_MODE_SHIFT};
 use crate::disasm;
 use crate::ext::{CoverageMap, COVERAGE_MAP_SIZE};
@@ -1846,38 +1846,9 @@ fn build_state_json(machine: &Machine, session: &mut UiSession, q: &StateQuery) 
     emit_delta_section(&mut out, &wp_sec, &mut delta_state.watchpoints, allow_delta);
 
     // Coverage section
-    let cov_enabled = machine.harts.iter().any(|h| h.coverage.is_some());
-    let mut cov_unique = 0usize;
-    let mut cov_total = 0u64;
-    let mut buckets = [0u8; 64];
-    if cov_enabled {
-        let step = COVERAGE_MAP_SIZE / 64;
-        for h in &machine.harts {
-            if let Some(cov) = &h.coverage {
-                cov_unique = cov_unique.max(cov.unique_edges);
-                cov_total = cov_total.saturating_add(cov.total_edges);
-                for (bi, slot) in buckets.iter_mut().enumerate() {
-                    let start = bi * step;
-                    let max_val = cov.bitmap[start..start + step]
-                        .iter()
-                        .copied()
-                        .max()
-                        .unwrap_or(0);
-                    *slot = (*slot).max(max_val);
-                }
-            }
-        }
-    }
-    let mut cov_sec = format!(
-        "\"cov\":{{\"enabled\":{cov_enabled},\"unique\":{cov_unique},\"total\":{cov_total},\"buckets\":["
-    );
-    for (i, b) in buckets.iter().enumerate() {
-        if i > 0 {
-            cov_sec.push(',');
-        }
-        cov_sec.push_str(&b.to_string());
-    }
-    cov_sec.push_str("]}");
+    let mut cov_sec = String::with_capacity(256);
+    let cov_iter = machine.harts.iter().filter_map(|h| h.coverage.as_deref());
+    append_cov_json_from(&mut cov_sec, cov_iter);
     emit_delta_section(&mut out, &cov_sec, &mut delta_state.cov, allow_delta);
 
     // Peripherals section
@@ -1952,8 +1923,48 @@ fn build_state_json(machine: &Machine, session: &mut UiSession, q: &StateQuery) 
     out
 }
 
+fn append_cov_json_from<'a>(out: &mut String, covs: impl Iterator<Item = &'a CoverageMap>) {
+    let mut cov_enabled = false;
+    let mut cov_unique = 0usize;
+    let mut cov_total = 0u64;
+    let mut buckets = [0u8; 64];
+    let step = COVERAGE_MAP_SIZE / 64;
+    for cov in covs {
+        cov_enabled = true;
+        cov_unique = cov_unique.max(cov.unique_edges);
+        cov_total = cov_total.saturating_add(cov.total_edges);
+        for (bi, slot) in buckets.iter_mut().enumerate() {
+            let start = bi * step;
+            let max_val = cov.bitmap[start..start + step]
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(0);
+            *slot = (*slot).max(max_val);
+        }
+    }
+    out.push_str(&format!(
+        "\"cov\":{{\"enabled\":{cov_enabled},\"unique\":{cov_unique},\"total\":{cov_total},\"buckets\":["
+    ));
+    for (i, b) in buckets.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&b.to_string());
+    }
+    out.push_str("]}");
+}
+
 fn append_prof_json(out: &mut String, hart: &Hart, syms: &[crate::elf::ElfSymbol]) {
-    let Some(prof) = &hart.profiler else {
+    append_prof_json_opt(out, hart.profiler.as_deref(), syms);
+}
+
+fn append_prof_json_opt(
+    out: &mut String,
+    prof: Option<&CallProfiler>,
+    syms: &[crate::elf::ElfSymbol],
+) {
+    let Some(prof) = prof else {
         out.push_str(
             "\"prof\":{\"enabled\":false,\"samples\":0,\"steps\":0,\"hotspots\":[],\"flame\":[]}",
         );
@@ -1991,17 +2002,20 @@ fn append_prof_json(out: &mut String, hart: &Hart, syms: &[crate::elf::ElfSymbol
     out.push_str("]}");
 }
 
-fn append_live_fuzz_json(out: &mut String, session: &UiSession) {
-    if let Some(ref eng) = session.fuzz_engine {
-        let s = &eng.stats;
-        let ram_str = eng
-            .cfg
-            .ram_addr
-            .map(|a| format!("\"{a:#010x}\""))
-            .unwrap_or_else(|| "null".to_string());
+fn append_live_fuzz_values(
+    out: &mut String,
+    running: bool,
+    stats: Option<&fuzz::FuzzStats>,
+    ram_addr: Option<u64>,
+    inject_uart: bool,
+    seed_count: usize,
+) {
+    let ram_str = ram_addr
+        .map(|a| format!("\"{a:#010x}\""))
+        .unwrap_or_else(|| "null".to_string());
+    if let Some(s) = stats {
         out.push_str(&format!(
-            ",\"fuzz\":{{\"active\":{},\"ready\":true,\"iterations\":{},\"eps\":{:.1},\"edges\":{},\"corpus\":{},\"cmplog_hits\":{},\"cmplog_entries\":{},\"total_crashes\":{},\"unique_crashes\":{},\"timeouts\":{},\"dirty_pages\":{},\"ram_addr\":{ram_str},\"uart\":{}}}",
-            session.fuzz_running,
+            ",\"fuzz\":{{\"active\":{running},\"ready\":true,\"iterations\":{},\"eps\":{:.1},\"edges\":{},\"corpus\":{},\"cmplog_hits\":{},\"cmplog_entries\":{},\"total_crashes\":{},\"unique_crashes\":{},\"timeouts\":{},\"dirty_pages\":{},\"ram_addr\":{ram_str},\"uart\":{inject_uart}}}",
             s.iterations,
             s.execs_per_sec,
             s.unique_edges,
@@ -2012,20 +2026,37 @@ fn append_live_fuzz_json(out: &mut String, session: &UiSession) {
             s.unique_crashes,
             s.timeouts,
             s.total_dirty_pages_restored,
-            eng.cfg.inject_uart,
         ));
-    } else if let Some(ref dcfg) = session.fuzz_cfg_default {
-        let ram_str = dcfg
-            .ram_addr
-            .map(|a| format!("\"{a:#010x}\""))
-            .unwrap_or_else(|| "null".to_string());
+    } else if ram_addr.is_some() || inject_uart || seed_count > 0 {
         out.push_str(&format!(
-            ",\"fuzz\":{{\"active\":false,\"ready\":false,\"iterations\":0,\"eps\":0.0,\"edges\":0,\"corpus\":{},\"cmplog_hits\":0,\"cmplog_entries\":0,\"total_crashes\":0,\"unique_crashes\":0,\"timeouts\":0,\"dirty_pages\":0,\"ram_addr\":{ram_str},\"uart\":{}}}",
-            session.fuzz_initial_seeds.len(),
-            dcfg.inject_uart,
+            ",\"fuzz\":{{\"active\":false,\"ready\":false,\"iterations\":0,\"eps\":0.0,\"edges\":0,\"corpus\":{seed_count},\"cmplog_hits\":0,\"cmplog_entries\":0,\"total_crashes\":0,\"unique_crashes\":0,\"timeouts\":0,\"dirty_pages\":0,\"ram_addr\":{ram_str},\"uart\":{inject_uart}}}",
         ));
     } else {
         out.push_str(",\"fuzz\":{\"active\":false,\"ready\":false,\"iterations\":0,\"eps\":0.0,\"edges\":0,\"corpus\":0,\"cmplog_hits\":0,\"cmplog_entries\":0,\"total_crashes\":0,\"unique_crashes\":0,\"timeouts\":0,\"dirty_pages\":0,\"ram_addr\":null,\"uart\":false}");
+    }
+}
+
+fn append_live_fuzz_json(out: &mut String, session: &UiSession) {
+    if let Some(ref eng) = session.fuzz_engine {
+        append_live_fuzz_values(
+            out,
+            session.fuzz_running,
+            Some(&eng.stats),
+            eng.cfg.ram_addr_u64(),
+            eng.cfg.inject_uart,
+            eng.corpus.len(),
+        );
+    } else if let Some(ref dcfg) = session.fuzz_cfg_default {
+        append_live_fuzz_values(
+            out,
+            false,
+            None,
+            dcfg.ram_addr_u64(),
+            dcfg.inject_uart,
+            session.fuzz_initial_seeds.len(),
+        );
+    } else {
+        append_live_fuzz_values(out, false, None, None, false, 0);
     }
 }
 
@@ -2583,10 +2614,21 @@ pub fn serve_machine64_ui(
     addr: &str,
     start_paused: bool,
 ) -> io::Result<()> {
+    serve_machine64_ui_with_fuzz_cfg(machine, addr, start_paused, None, None)
+}
+
+/// Starts the live HTTP Visual UI server for RV64 with optional `--fuzz-out` crash triage and live fuzzer config.
+pub fn serve_machine64_ui_with_fuzz_cfg(
+    machine: &mut Machine64,
+    addr: &str,
+    start_paused: bool,
+    fuzz_dir: Option<&Path>,
+    live_fuzz: Option<(fuzz::FuzzConfig, Vec<Vec<u8>>)>,
+) -> io::Result<()> {
     let listener = TcpListener::bind(addr)?;
     let bound = listener.local_addr()?;
     eprintln!("Web Inspector UI (rv64) listening at http://{bound}");
-    serve_machine64_ui_listener(listener, machine, start_paused)
+    serve_machine64_ui_listener_with_fuzz_cfg(listener, machine, start_paused, fuzz_dir, live_fuzz)
 }
 
 struct UiSession64 {
@@ -2596,15 +2638,28 @@ struct UiSession64 {
     breakpoints: HashSet<u64>,
     prev_regs: Vec<[u64; 32]>,
     events: VecDeque<String>,
+    cow_baseline: Option<CowSnapshot64>,
+    cow_last_restored_pages: usize,
     uart_tap: Arc<UiUartTap>,
     mips: f64,
     mips_window_start: Instant,
     mips_window_instret: u64,
+    fuzz_dir: Option<PathBuf>,
+    fuzz_engine: Option<fuzz::FuzzerEngine64>,
+    fuzz_running: bool,
+    fuzz_cfg_default: Option<fuzz::FuzzConfig>,
+    fuzz_initial_seeds: Vec<Vec<u8>>,
 }
 
 impl UiSession64 {
-    fn new(machine: &mut Machine64, start_paused: bool) -> Self {
+    fn new(
+        machine: &mut Machine64,
+        start_paused: bool,
+        fuzz_dir: Option<PathBuf>,
+        live_fuzz: Option<(fuzz::FuzzConfig, Vec<Vec<u8>>)>,
+    ) -> Self {
         let uart_tap = machine.bus.uart.attach_ui_tap();
+        let cow_baseline = Some(CowSnapshot64::capture_machine(machine));
         let prev_regs = machine.harts.iter().map(|h| h.regs).collect();
         let total_ins: u64 = machine.harts.iter().map(|h| h.csr.minstret).sum();
         let mut events = VecDeque::with_capacity(32);
@@ -2620,10 +2675,17 @@ impl UiSession64 {
             breakpoints: HashSet::new(),
             prev_regs,
             events,
+            cow_baseline,
+            cow_last_restored_pages: 0,
             uart_tap,
             mips: 0.0,
             mips_window_start: Instant::now(),
             mips_window_instret: total_ins,
+            fuzz_dir,
+            fuzz_engine: None,
+            fuzz_running: false,
+            fuzz_cfg_default: live_fuzz.as_ref().map(|(c, _)| c.clone()),
+            fuzz_initial_seeds: live_fuzz.map(|(_, s)| s).unwrap_or_default(),
         }
     }
 
@@ -2642,7 +2704,23 @@ pub fn serve_machine64_ui_listener(
     machine: &mut Machine64,
     start_paused: bool,
 ) -> io::Result<()> {
-    let mut session = UiSession64::new(machine, start_paused);
+    serve_machine64_ui_listener_with_fuzz_cfg(listener, machine, start_paused, None, None)
+}
+
+/// Drives the live HTTP UI server over a pre-bound `TcpListener` for RV64 `Machine64` with optional fuzzing.
+pub fn serve_machine64_ui_listener_with_fuzz_cfg(
+    listener: TcpListener,
+    machine: &mut Machine64,
+    start_paused: bool,
+    fuzz_dir: Option<&Path>,
+    live_fuzz: Option<(fuzz::FuzzConfig, Vec<Vec<u8>>)>,
+) -> io::Result<()> {
+    let mut session = UiSession64::new(
+        machine,
+        start_paused,
+        fuzz_dir.map(Path::to_path_buf),
+        live_fuzz,
+    );
     let hub = Arc::new(UiMailbox::new());
     let tap = Arc::clone(&session.uart_tap);
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -2677,6 +2755,30 @@ pub fn serve_machine64_ui_listener(
     };
 
     loop {
+        if session.fuzz_running {
+            if let Some(ref mut eng) = session.fuzz_engine {
+                let keep_going = eng.step_burst(machine, 32, Some(&shutdown));
+                session.state_ver = session.state_ver.wrapping_add(1).max(1);
+                if !keep_going {
+                    let msg = format!(
+                        "RV64 fuzzer completed {} iterations ({} unique crashes)",
+                        eng.stats.iterations, eng.stats.unique_crashes
+                    );
+                    session.fuzz_running = false;
+                    session.push_event(msg);
+                }
+            } else {
+                session.fuzz_running = false;
+            }
+            hub.live_ver.store(session.state_ver, Ordering::Release);
+            if hub.has_work.load(Ordering::Acquire) {
+                let (cmds, queries) = hub.drain_if_pending();
+                if process_batch64(machine, &mut session, &hub, cmds, queries, &should_stop) {
+                    break;
+                }
+            }
+            continue;
+        }
         if session.running && !should_stop(machine) && !machine.bus.uart.host_exit_requested() {
             let all_wfi = machine.harts.iter().all(|h| h.wfi || h.halted);
             if all_wfi {
@@ -2781,6 +2883,175 @@ fn process_batch64(
                 machine.bus.sync_irqs(true);
                 session.state_ver = session.state_ver.wrapping_add(1).max(1);
             }
+            UiCommand::CowCapture => {
+                let was_running = session.running;
+                session.running = false;
+                session.cow_baseline = Some(CowSnapshot64::capture_machine(machine));
+                session.cow_last_restored_pages = 0;
+                session.push_event(format!(
+                    "Captured RV64 CoW baseline at pc={:#018x} (ins={})",
+                    machine.harts[0].pc, machine.harts[0].csr.minstret
+                ));
+                session.running = was_running;
+            }
+            UiCommand::CowRestore => {
+                session.running = false;
+                session.prev_regs = machine.harts.iter().map(|h| h.regs).collect();
+                if let Some(ref cow) = session.cow_baseline {
+                    let t0 = Instant::now();
+                    let pages = cow.restore_machine(machine);
+                    let us = t0.elapsed().as_micros();
+                    session.cow_last_restored_pages = pages;
+                    session.push_event(format!(
+                        "RV64 CoW reset restored {pages} dirty 4 KiB pages in {us} us"
+                    ));
+                }
+            }
+            UiCommand::BpToggle(addr) => {
+                let addr64 = addr as u64;
+                if !session.breakpoints.remove(&addr64) {
+                    session.breakpoints.insert(addr64);
+                    session.push_event(format!("RV64 breakpoint added at {addr64:#018x}"));
+                } else {
+                    session.push_event(format!("RV64 breakpoint removed at {addr64:#018x}"));
+                }
+            }
+            UiCommand::BpClear => {
+                session.breakpoints.clear();
+                session.push_event("Cleared all RV64 breakpoints".to_string());
+            }
+            UiCommand::AddWatchpoint { addr, len, kind } => {
+                let wp = Watchpoint64 {
+                    addr: addr as u64,
+                    len: len.max(1) as u64,
+                    kind: kind & 0x3,
+                };
+                if wp.kind != 0 {
+                    for h in &mut machine.harts {
+                        if !h.watchpoints.contains(&wp) {
+                            h.watchpoints.push(wp);
+                        }
+                    }
+                    session.push_event(format!("RV64 watchpoint added @ {addr:#010x}"));
+                }
+            }
+            UiCommand::ClearWatchpoints => {
+                for h in &mut machine.harts {
+                    h.watchpoints.clear();
+                    h.hit_watchpoint = None;
+                }
+                session.push_event("Cleared all RV64 watchpoints".to_string());
+            }
+            UiCommand::ToggleCoverage => {
+                let turning_on = machine.harts[0].coverage.is_none();
+                for h in &mut machine.harts {
+                    h.coverage = if turning_on {
+                        Some(CoverageMap::new())
+                    } else {
+                        None
+                    };
+                }
+                session.push_event(format!(
+                    "RV64 edge coverage {}",
+                    if turning_on { "ENABLED" } else { "DISABLED" }
+                ));
+            }
+            UiCommand::ToggleProfiler => {
+                let turning_on = machine.harts[0].profiler.is_none();
+                for h in &mut machine.harts {
+                    h.profiler = if turning_on {
+                        Some(CallProfiler::new(1))
+                    } else {
+                        None
+                    };
+                }
+                session.push_event(format!(
+                    "RV64 Flamegraph profiler {}",
+                    if turning_on { "ENABLED" } else { "DISABLED" }
+                ));
+            }
+            UiCommand::ClearProfiler => {
+                for h in &mut machine.harts {
+                    if let Some(p) = &mut h.profiler {
+                        p.clear();
+                    }
+                }
+                session.push_event("Cleared RV64 profiler samples".to_string());
+            }
+            UiCommand::ToggleBlockCache => {
+                let next = !machine.harts[0].no_cache;
+                for h in &mut machine.harts {
+                    h.no_cache = next;
+                }
+                session.push_event(format!(
+                    "RV64 decode/block cache {}",
+                    if !next { "ENABLED" } else { "DISABLED" }
+                ));
+            }
+            UiCommand::FuzzStart {
+                ram_addr,
+                addr_reg,
+                len_reg,
+                inject_uart,
+                stop_pc,
+                crash_pc,
+                max_steps,
+                seed_hex,
+            } => {
+                session.running = false;
+                let mut cfg = session.fuzz_cfg_default.clone().unwrap_or_default();
+                if let Some(a) = ram_addr {
+                    cfg.ram_addr = Some(a);
+                }
+                if let Some(r) = addr_reg {
+                    cfg.addr_reg = Some(r);
+                }
+                if let Some(r) = len_reg {
+                    cfg.len_reg = Some(r);
+                }
+                if let Some(u) = inject_uart {
+                    cfg.inject_uart = u;
+                }
+                if let Some(s) = stop_pc {
+                    cfg.stop_pc = Some(s);
+                }
+                if let Some(c) = crash_pc {
+                    cfg.crash_pc = Some(c);
+                }
+                if let Some(ms) = max_steps {
+                    cfg.max_steps = ms.max(1);
+                }
+                if let Some(ref d) = session.fuzz_dir {
+                    cfg.out_dir = Some(d.clone());
+                }
+                let mut seeds = session.fuzz_initial_seeds.clone();
+                if let Some(hex) = seed_hex {
+                    if let Some(bytes) = decode_hex_loose(&hex) {
+                        if !bytes.is_empty() {
+                            seeds.insert(0, bytes);
+                        }
+                    }
+                }
+                match fuzz::FuzzerEngine64::new(machine, cfg.clone(), seeds) {
+                    Ok(eng) => {
+                        if let Some(ref od) = eng.cfg.out_dir {
+                            session.fuzz_dir = Some(od.clone());
+                        }
+                        session.fuzz_cfg_default = Some(cfg);
+                        session.fuzz_engine = Some(eng);
+                        session.fuzz_running = true;
+                        session.push_event("Interactive RV64 live fuzzer STARTED".to_string());
+                    }
+                    Err(e) => {
+                        session.fuzz_running = false;
+                        session.push_event(format!("RV64 fuzzer start failed: {e}"));
+                    }
+                }
+            }
+            UiCommand::FuzzStop => {
+                session.fuzz_running = false;
+                session.push_event("Interactive RV64 live fuzzer STOPPED".to_string());
+            }
             UiCommand::Quit => should_quit = true,
             _ => {}
         }
@@ -2809,7 +3080,15 @@ fn process_batch64(
                 });
             }
             QueryPayload::ProfileFolded { reply } => {
-                let _ = reply.send(String::new());
+                let sel = session
+                    .selected_hart
+                    .min(machine.harts.len().saturating_sub(1));
+                let txt = machine.harts[sel]
+                    .profiler
+                    .as_ref()
+                    .map(|p| p.export_folded(&machine.bus.symbols))
+                    .unwrap_or_default();
+                let _ = reply.send(txt);
             }
             QueryPayload::Snapshot { reply } => {
                 let _ = reply.send(crate::snapshot::encode_machine64_snapshot(machine));
@@ -2838,11 +3117,13 @@ fn build_state_json64(
     let mut out = String::with_capacity(4096);
     out.push('{');
     out.push_str(&format!(
-        "\"arch\":\"rv64\",\"ver\":{},\"delta\":false,\"running\":{},\"halted\":{},\"wfi\":{},\"block_cache\":true,\"prof_enabled\":false,\"selected_hart\":{},\"instret\":{},\"total_instret\":{},\"mips\":{:.2},\"mtime\":{}",
+        "\"arch\":\"rv64\",\"ver\":{},\"delta\":false,\"running\":{},\"halted\":{},\"wfi\":{},\"block_cache\":{},\"prof_enabled\":{},\"selected_hart\":{},\"instret\":{},\"total_instret\":{},\"mips\":{:.2},\"mtime\":{}",
         session.state_ver,
         session.running,
         should_stop(machine),
         wfi,
+        !hart.no_cache,
+        hart.profiler.is_some(),
         sel,
         hart.csr.minstret,
         total_ins,
@@ -2860,7 +3141,11 @@ fn build_state_json64(
         hart.enable_b,
         hart.enable_zicond,
     ));
-    out.push_str(",\"tt\":{\"oldest\":0,\"max\":0,\"checkpoints\":0},\"cow\":{\"ready\":false,\"last_restored_pages\":0}");
+    out.push_str(&format!(
+        ",\"tt\":{{\"oldest\":0,\"max\":0,\"checkpoints\":0}},\"cow\":{{\"ready\":{},\"last_restored_pages\":{}}}",
+        session.cow_baseline.is_some(),
+        session.cow_last_restored_pages,
+    ));
 
     let c = &hart.csr;
     let satp_mode = match c.satp >> SATP64_MODE_SHIFT {
@@ -2934,7 +3219,49 @@ fn build_state_json64(
         machine.bus.display.dirty_seq,
         machine.bus.display.frames_flushed,
     ));
-    out.push_str(",\"watchpoints\":[],\"cov\":{\"enabled\":false,\"unique\":0,\"total\":0,\"buckets\":[]},\"prof\":{\"enabled\":false,\"samples\":0,\"steps\":0,\"hotspots\":[],\"flame\":[]},\"crashes\":[]");
+    out.push_str(",\"watchpoints\":[");
+    for (i, wp) in hart.watchpoints.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let ks = match wp.kind {
+            1 => "W",
+            2 => "R",
+            _ => "RW",
+        };
+        out.push_str(&format!(
+            "{{\"addr\":\"{:#018x}\",\"len\":{},\"kind\":\"{ks}\"}}",
+            wp.addr, wp.len
+        ));
+    }
+    out.push_str("],");
+    let cov_iter = machine.harts.iter().filter_map(|h| h.coverage.as_ref());
+    append_cov_json_from(&mut out, cov_iter);
+    out.push(',');
+    append_prof_json_opt(&mut out, hart.profiler.as_ref(), &machine.bus.symbols);
+    out.push(',');
+    append_crashes_json(&mut out, session.fuzz_dir.as_deref());
+    if let Some(ref eng) = session.fuzz_engine {
+        append_live_fuzz_values(
+            &mut out,
+            session.fuzz_running,
+            Some(&eng.stats),
+            eng.cfg.ram_addr_u64(),
+            eng.cfg.inject_uart,
+            eng.corpus.len(),
+        );
+    } else if let Some(ref dcfg) = session.fuzz_cfg_default {
+        append_live_fuzz_values(
+            &mut out,
+            false,
+            None,
+            dcfg.ram_addr_u64(),
+            dcfg.inject_uart,
+            session.fuzz_initial_seeds.len(),
+        );
+    } else {
+        append_live_fuzz_values(&mut out, false, None, None, false, 0);
+    }
 
     // Memory peek (RAM_BASE fallback + Sv39/Sv48 VA translation)
     let mem_va = parse_u64_flex(&format!("{:#x}", q.mem_addr)).unwrap_or(RAM_BASE as u64);

@@ -16,7 +16,7 @@ use rv32ima_rs::csr64::MENVCFG_STCE;
 use rv32ima_rs::elf;
 use rv32ima_rs::ext::{CoverageMap, CustomDemoExt};
 use rv32ima_rs::fdt::{self, FdtConfig};
-use rv32ima_rs::fuzz::{FuzzConfig, FuzzerEngine};
+use rv32ima_rs::fuzz::{FuzzConfig, FuzzStats, FuzzerEngine, FuzzerEngine64};
 use rv32ima_rs::gdb;
 use rv32ima_rs::gpu::{DEFAULT_FB_HEIGHT, DEFAULT_FB_WIDTH};
 use rv32ima_rs::profile::CallProfiler;
@@ -166,11 +166,11 @@ fn print_usage(bin: &str) {
     );
 }
 
-fn parse_u32_cli(val: &str, opt: &str) -> Result<u32, i32> {
+fn parse_u64_cli(val: &str, opt: &str) -> Result<u64, i32> {
     let parsed = if let Some(hex) = val.strip_prefix("0x").or_else(|| val.strip_prefix("0X")) {
-        u32::from_str_radix(hex, 16)
+        u64::from_str_radix(hex, 16)
     } else {
-        val.parse::<u32>()
+        val.parse::<u64>()
     };
     parsed.map_err(|_| {
         eprintln!("Error: invalid {opt} value '{val}'");
@@ -680,7 +680,11 @@ fn parse_args() -> Result<Config, i32> {
                     eprintln!("Error: --fuzz-ram requires a hex or decimal address");
                     1
                 })?;
-                fuzz_cfg.ram_addr = Some(parse_u32_cli(val, "--fuzz-ram")?);
+                let v = parse_u64_cli(val, "--fuzz-ram")?;
+                fuzz_cfg.ram_addr64 = Some(v);
+                if v <= u32::MAX as u64 {
+                    fuzz_cfg.ram_addr = Some(v as u32);
+                }
             }
             "--fuzz-addr-reg" => {
                 i += 1;
@@ -721,7 +725,11 @@ fn parse_args() -> Result<Config, i32> {
                     eprintln!("Error: --fuzz-init-pc requires a hex/dec PC");
                     1
                 })?;
-                fuzz_cfg.init_pc = Some(parse_u32_cli(val, "--fuzz-init-pc")?);
+                let v = parse_u64_cli(val, "--fuzz-init-pc")?;
+                fuzz_cfg.init_pc64 = Some(v);
+                if v <= u32::MAX as u64 {
+                    fuzz_cfg.init_pc = Some(v as u32);
+                }
             }
             "--fuzz-stop-pc" => {
                 i += 1;
@@ -729,7 +737,11 @@ fn parse_args() -> Result<Config, i32> {
                     eprintln!("Error: --fuzz-stop-pc requires a hex/dec PC");
                     1
                 })?;
-                fuzz_cfg.stop_pc = Some(parse_u32_cli(val, "--fuzz-stop-pc")?);
+                let v = parse_u64_cli(val, "--fuzz-stop-pc")?;
+                fuzz_cfg.stop_pc64 = Some(v);
+                if v <= u32::MAX as u64 {
+                    fuzz_cfg.stop_pc = Some(v as u32);
+                }
             }
             "--fuzz-crash-pc" => {
                 i += 1;
@@ -737,7 +749,11 @@ fn parse_args() -> Result<Config, i32> {
                     eprintln!("Error: --fuzz-crash-pc requires a hex/dec PC");
                     1
                 })?;
-                fuzz_cfg.crash_pc = Some(parse_u32_cli(val, "--fuzz-crash-pc")?);
+                let v = parse_u64_cli(val, "--fuzz-crash-pc")?;
+                fuzz_cfg.crash_pc64 = Some(v);
+                if v <= u32::MAX as u64 {
+                    fuzz_cfg.crash_pc = Some(v as u32);
+                }
             }
             "--fuzz-max-steps" => {
                 i += 1;
@@ -1378,26 +1394,7 @@ pub fn main() -> ExitCode {
             } else {
                 engine.run_campaign(&mut machine, None)
             };
-            eprintln!(
-                "Fuzz done: {} iters in {:.3}s ({:.1} exec/s) | edges={} | corpus={} | cmplog={} hits ({} cmp) | crashes={} (unique={}) | timeouts={} | CoW pages={}",
-                stats.iterations,
-                stats.elapsed_secs,
-                stats.execs_per_sec,
-                stats.unique_edges,
-                stats.corpus_len,
-                stats.cmplog_hits,
-                stats.cmplog_entries,
-                stats.total_crashes,
-                stats.unique_crashes,
-                stats.timeouts,
-                stats.total_dirty_pages_restored,
-            );
-            for c in &stats.crashes {
-                eprintln!(
-                    "  crash #{}: {} (cause={}, pc={:#010x}, tval={:#010x}, iter={})",
-                    c.id, c.dir_name, c.cause, c.pc, c.tval, c.iter
-                );
-            }
+            print_fuzz_summary(&stats);
             if let Err(e) = save_runtime_outputs(&machine, &cfg) {
                 eprintln!("{e}");
                 return ExitCode::from(1);
@@ -1429,26 +1426,6 @@ pub fn main() -> ExitCode {
         } else {
             1
         };
-        let use_rv64 = match cfg.arch {
-            ArchMode::Rv64 => true,
-            ArchMode::Rv32 => false,
-            ArchMode::Auto => {
-                image_bytes.as_deref().is_some_and(elf::is_elf64)
-                    || kernel_bytes.as_deref().is_some_and(elf::is_elf64)
-            }
-        };
-
-        if use_rv64 {
-            return run_rv64(
-                &cfg,
-                image_bytes.as_deref(),
-                kernel_bytes.as_deref(),
-                initrd_bytes.as_deref(),
-                dtb_bytes.as_deref(),
-                disk_bytes.as_deref(),
-                run_start,
-            );
-        }
 
         loop {
             match machine.bus.uart.take_monitor_request() {
@@ -1620,16 +1597,42 @@ fn finish_server_exit(machine: &Machine, cfg: &Config, run_start: Instant) -> Re
     Ok(())
 }
 
-fn save_runtime_outputs(machine: &Machine, cfg: &Config) -> Result<(), String> {
+fn print_fuzz_summary(stats: &FuzzStats) {
+    eprintln!(
+        "Fuzz done: {} iters in {:.3}s ({:.1} exec/s) | edges={} | corpus={} | cmplog={} hits ({} cmp) | crashes={} (unique={}) | timeouts={} | CoW pages={}",
+        stats.iterations,
+        stats.elapsed_secs,
+        stats.execs_per_sec,
+        stats.unique_edges,
+        stats.corpus_len,
+        stats.cmplog_hits,
+        stats.cmplog_entries,
+        stats.total_crashes,
+        stats.unique_crashes,
+        stats.timeouts,
+        stats.total_dirty_pages_restored,
+    );
+    for c in &stats.crashes {
+        eprintln!(
+            "  crash #{}: {} (cause={}, pc={:#010x}, tval={:#010x}, iter={})",
+            c.id, c.dir_name, c.cause, c.pc, c.tval, c.iter
+        );
+    }
+}
+
+fn write_runtime_outputs<'a>(
+    bus: &Bus,
+    cfg: &Config,
+    covs: impl Iterator<Item = &'a CoverageMap>,
+    profs: impl Iterator<Item = &'a CallProfiler>,
+) -> Result<(), String> {
     if let Some(cov_path) = &cfg.coverage_path {
         let mut combined = [0u8; rv32ima_rs::ext::COVERAGE_MAP_SIZE];
         let mut total_hits = 0u64;
-        for hart in &machine.harts {
-            if let Some(cov) = &hart.coverage {
-                total_hits += cov.total_edges;
-                for (dst, &src) in combined.iter_mut().zip(cov.bitmap.iter()) {
-                    *dst = dst.saturating_add(src);
-                }
+        for cov in covs {
+            total_hits += cov.total_edges;
+            for (dst, &src) in combined.iter_mut().zip(cov.bitmap.iter()) {
+                *dst = dst.saturating_add(src);
             }
         }
         let unique = combined.iter().filter(|&&b| b > 0).count();
@@ -1645,33 +1648,44 @@ fn save_runtime_outputs(machine: &Machine, cfg: &Config) -> Result<(), String> {
     }
     if let Some(prof_path) = &cfg.profile_path {
         let mut combined = String::new();
-        for hart in &machine.harts {
-            if let Some(prof) = &hart.profiler {
-                combined.push_str(&prof.export_folded(&machine.bus.symbols));
-            }
+        let mut total_samples = 0u64;
+        for prof in profs {
+            total_samples += prof.total_samples;
+            combined.push_str(&prof.export_folded(&bus.symbols));
         }
         fs::write(prof_path, combined)
             .map_err(|e| format!("Failed to save profile '{prof_path}': {e}"))?;
-        let total_samples: u64 = machine
-            .harts
-            .iter()
-            .filter_map(|h| h.profiler.as_ref().map(|p| p.total_samples))
-            .sum();
         eprintln!("Profile: {total_samples} samples -> {prof_path}");
     }
     if let Some(rec_path) = &cfg.record_path {
-        machine
-            .bus
-            .recorder
+        bus.recorder
             .save_file(rec_path)
             .map_err(|e| format!("Failed to save replay log '{rec_path}': {e}"))?;
         eprintln!(
             "Replay log: {} non-deterministic events -> {}",
-            machine.bus.recorder.events.len(),
+            bus.recorder.events.len(),
             rec_path
         );
     }
     Ok(())
+}
+
+fn save_runtime_outputs(machine: &Machine, cfg: &Config) -> Result<(), String> {
+    write_runtime_outputs(
+        &machine.bus,
+        cfg,
+        machine.harts.iter().filter_map(|h| h.coverage.as_deref()),
+        machine.harts.iter().filter_map(|h| h.profiler.as_deref()),
+    )
+}
+
+fn save_runtime_outputs64(machine: &Machine64, cfg: &Config) -> Result<(), String> {
+    write_runtime_outputs(
+        &machine.bus,
+        cfg,
+        machine.harts.iter().filter_map(|h| h.coverage.as_ref()),
+        machine.harts.iter().filter_map(|h| h.profiler.as_ref()),
+    )
 }
 
 fn load_fuzz_seeds(dir: &Path) -> Vec<Vec<u8>> {
@@ -1908,8 +1922,55 @@ fn run_rv64(
         };
 
         if let Some(addr) = &cfg.ui_addr {
-            if let Err(e) = ui::serve_machine64_ui(&mut machine, addr, cfg.ui_paused) {
+            let fuzz_dir = cfg.fuzz_cfg.out_dir.as_deref().filter(|p| p.exists());
+            let live_fuzz = if cfg.fuzz_cfg.ram_addr_u64().is_some() || cfg.fuzz_cfg.inject_uart {
+                let seeds = cfg
+                    .fuzz_corpus_dir
+                    .as_deref()
+                    .map(load_fuzz_seeds)
+                    .unwrap_or_default();
+                Some((cfg.fuzz_cfg.clone(), seeds))
+            } else {
+                None
+            };
+            if let Err(e) = ui::serve_machine64_ui_with_fuzz_cfg(
+                &mut machine,
+                addr,
+                cfg.ui_paused,
+                fuzz_dir,
+                live_fuzz,
+            ) {
                 eprintln!("Web UI server error: {e}");
+                return ExitCode::from(1);
+            }
+            if let Err(e) = save_runtime_outputs64(&machine, cfg) {
+                eprintln!("{e}");
+                return ExitCode::from(1);
+            }
+            break;
+        }
+
+        if cfg.fuzz_mode {
+            let seeds = cfg
+                .fuzz_corpus_dir
+                .as_deref()
+                .map(load_fuzz_seeds)
+                .unwrap_or_default();
+            let mut engine = match FuzzerEngine64::new(&mut machine, cfg.fuzz_cfg.clone(), seeds) {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("RV64 fuzzer initialization error: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            let stats = if cfg.fuzz_cfg.jobs != 1 {
+                engine.run_parallel(&mut machine, cfg.fuzz_cfg.jobs, None)
+            } else {
+                engine.run_campaign(&mut machine, None)
+            };
+            print_fuzz_summary(&stats);
+            if let Err(e) = save_runtime_outputs64(&machine, cfg) {
+                eprintln!("{e}");
                 return ExitCode::from(1);
             }
             break;
@@ -1918,6 +1979,10 @@ fn run_rv64(
         if let Some(addr) = &cfg.gdb_addr {
             if let Err(e) = gdb::serve_machine64(&mut machine, addr) {
                 eprintln!("GDB server error: {e}");
+                return ExitCode::from(1);
+            }
+            if let Err(e) = save_runtime_outputs64(&machine, cfg) {
+                eprintln!("{e}");
                 return ExitCode::from(1);
             }
             break;
@@ -2021,6 +2086,10 @@ fn run_rv64(
 
         if cfg.disk_rw && machine.bus.virtio.dirty {
             let _ = machine.bus.virtio.sync();
+        }
+        if let Err(e) = save_runtime_outputs64(&machine, cfg) {
+            eprintln!("{e}");
+            return ExitCode::from(1);
         }
         if let Some(save_path) = &cfg.save_path {
             if let Err(e) = snapshot::save_machine64_snapshot(&machine, save_path) {

@@ -8,7 +8,9 @@ use std::collections::VecDeque;
 use crate::bus::{Bus, MachineKind, RAM_BASE};
 use crate::clint::{Clint, MAX_HARTS};
 use crate::cpu::{Cpu, Hart, Machine};
+use crate::cpu64::{Hart64, Machine64};
 use crate::csr::CsrFile;
+use crate::csr64::{Csr64File, MISA_BIT_C, MISA_BIT_D, MISA_BIT_F};
 use crate::plic::Plic;
 use crate::rtc::GoldfishRtc;
 use crate::virtq::{VirtioMmio, VirtioMmioMulti};
@@ -91,7 +93,11 @@ pub struct DeviceSnap {
     pub virtio_9p: VirtioMmio,
     pub virtio_net: VirtioMmioMulti<2>,
     pub smp_reservations: [Option<u32>; MAX_HARTS],
+    pub smp_reservations64: [Option<u64>; MAX_HARTS],
+    pub smp_res64_mask: u8,
+    pub tohost_addr64: Option<u64>,
     pub tohost_value: Option<u32>,
+    pub tohost_value64: Option<u64>,
     pub machine: MachineKind,
     pub strict_align: bool,
 }
@@ -117,7 +123,11 @@ impl DeviceSnap {
             virtio_9p,
             virtio_net,
             smp_reservations: bus.smp_reservations,
+            smp_reservations64: bus.smp_reservations64,
+            smp_res64_mask: bus.smp_res64_mask,
+            tohost_addr64: bus.tohost_addr64,
             tohost_value: bus.tohost_value,
+            tohost_value64: bus.tohost_value64,
             machine: bus.machine,
             strict_align: bus.strict_align,
         }
@@ -149,11 +159,41 @@ impl DeviceSnap {
         bus.virtio_net.mmio.dirty_dma.clear();
 
         bus.smp_reservations = self.smp_reservations;
+        bus.smp_reservations64 = self.smp_reservations64;
+        bus.smp_res64_mask = self.smp_res64_mask;
+        bus.tohost_addr64 = self.tohost_addr64;
         bus.syscon_action = None;
         bus.tohost_value = self.tohost_value;
+        bus.tohost_value64 = self.tohost_value64;
         bus.machine = self.machine;
         bus.strict_align = self.strict_align;
     }
+}
+
+fn restore_dirty_pages(base_ram: &[u8], bus: &mut Bus) -> usize {
+    let ram_len = bus.ram.len().min(base_ram.len());
+    let mut restored_pages = 0usize;
+    for word_idx in 0..bus.dirty_bitmap.len() {
+        let mut w = bus.dirty_bitmap[word_idx];
+        if w == 0 {
+            continue;
+        }
+        bus.dirty_bitmap[word_idx] = 0;
+        while w != 0 {
+            let bit = w.trailing_zeros() as usize;
+            w &= w - 1;
+            let page_idx = (word_idx << 6) | bit;
+            let start = page_idx << 12;
+            if start < ram_len {
+                let end = (start + PAGE_SIZE).min(ram_len);
+                bus.ram[start..end].copy_from_slice(&base_ram[start..end]);
+                bus.invalidate_code_page(page_idx);
+                restored_pages += 1;
+            }
+        }
+    }
+    bus.enable_dirty_tracking();
+    restored_pages
 }
 
 /// High-frequency Copy-on-Write baseline snapshot for microsecond VM resets.
@@ -214,36 +254,120 @@ impl CowSnapshot {
             snap.restore(hart);
         }
         self.devices.restore(bus);
-
-        let ram_len = bus.ram.len().min(self.base_ram.len());
-        let mut restored_pages = 0usize;
-        for word_idx in 0..bus.dirty_bitmap.len() {
-            let mut w = bus.dirty_bitmap[word_idx];
-            if w == 0 {
-                continue;
-            }
-            bus.dirty_bitmap[word_idx] = 0;
-            while w != 0 {
-                let bit = w.trailing_zeros() as usize;
-                w &= w - 1;
-                let page_idx = (word_idx << 6) | bit;
-                let start = page_idx << 12;
-                if start < ram_len {
-                    let end = (start + PAGE_SIZE).min(ram_len);
-                    bus.ram[start..end].copy_from_slice(&self.base_ram[start..end]);
-                    bus.invalidate_code_page(page_idx);
-                    restored_pages += 1;
-                }
-            }
-        }
-        bus.enable_dirty_tracking();
-        restored_pages
+        restore_dirty_pages(&self.base_ram, bus)
     }
 
     /// Marks the entire `[addr, addr + len)` range as dirty if manually copied into RAM outside `Bus`.
     pub fn mark_external_dirty(bus: &mut Bus, addr: u32, len: usize) {
         if addr >= RAM_BASE {
             bus.mark_dirty_pa(addr, len);
+        }
+    }
+}
+
+/// Captured architectural state of a single RV64 hart.
+#[derive(Clone)]
+pub struct HartSnap64 {
+    pub regs: [u64; 32],
+    pub fprs: [u64; 32],
+    pub pc: u64,
+    pub priv_mode: u8,
+    pub csr: Csr64File,
+    pub reservation: Option<(u64, bool)>,
+    pub wfi: bool,
+    pub halted: bool,
+    pub enable_b: bool,
+    pub enable_zicond: bool,
+    pub poll_tick: u8,
+}
+
+impl HartSnap64 {
+    /// Captures all architectural state from `hart`.
+    pub fn capture(hart: &Hart64) -> Self {
+        Self {
+            regs: hart.regs,
+            fprs: hart.fprs,
+            pc: hart.pc,
+            priv_mode: hart.priv_mode,
+            csr: hart.csr.clone(),
+            reservation: hart.reservation,
+            wfi: hart.wfi,
+            halted: hart.halted,
+            enable_b: hart.enable_b,
+            enable_zicond: hart.enable_zicond,
+            poll_tick: hart.poll_tick_raw(),
+        }
+    }
+
+    /// Restores captured architectural state back into `hart` and flushes its TLB.
+    pub fn restore(&self, hart: &mut Hart64) {
+        hart.regs = self.regs;
+        hart.fprs = self.fprs;
+        hart.pc = self.pc;
+        hart.priv_mode = self.priv_mode;
+        hart.csr = self.csr.clone();
+        hart.reservation = self.reservation;
+        hart.wfi = self.wfi;
+        hart.halted = self.halted;
+        hart.set_enable_c((self.csr.misa & MISA_BIT_C) != 0);
+        hart.set_enable_f((self.csr.misa & MISA_BIT_F) != 0);
+        hart.set_enable_d((self.csr.misa & MISA_BIT_D) != 0);
+        hart.set_enable_b(self.enable_b);
+        hart.set_enable_zicond(self.enable_zicond);
+        hart.set_poll_tick_raw(self.poll_tick);
+        hart.mmu.flush_all();
+        hart.mmu.last_ad_write_pa = 0;
+    }
+}
+
+/// High-frequency Copy-on-Write baseline snapshot for microsecond RV64 VM resets.
+pub struct CowSnapshot64 {
+    base_ram: Vec<u8>,
+    harts: Vec<HartSnap64>,
+    devices: DeviceSnap,
+}
+
+impl CowSnapshot64 {
+    /// Captures a baseline snapshot from an RV64 `Machine64` and enables dirty-page tracking.
+    pub fn capture_machine(machine: &mut Machine64) -> Self {
+        Self::capture_harts(&machine.harts, &mut machine.bus)
+    }
+
+    /// Captures a baseline snapshot from RV64 `harts` + `bus` and enables dirty-page tracking.
+    pub fn capture_harts(harts: &[Hart64], bus: &mut Bus) -> Self {
+        bus.enable_dirty_tracking();
+        Self {
+            base_ram: bus.ram.clone(),
+            harts: harts.iter().map(HartSnap64::capture).collect(),
+            devices: DeviceSnap::capture(bus),
+        }
+    }
+
+    /// Returns the number of 4 KiB pages currently marked dirty on `bus`.
+    pub fn dirty_page_count(bus: &Bus) -> usize {
+        CowSnapshot::dirty_page_count(bus)
+    }
+
+    /// Restores `machine` back to this baseline snapshot in O(dirty pages) time.
+    pub fn restore_machine(&self, machine: &mut Machine64) -> usize {
+        self.restore_harts(&mut machine.harts, &mut machine.bus)
+    }
+
+    /// Restores RV64 `harts` and `bus` back to this baseline snapshot in O(dirty pages) time.
+    pub fn restore_harts(&self, harts: &mut [Hart64], bus: &mut Bus) -> usize {
+        for (snap, hart) in self.harts.iter().zip(harts.iter_mut()) {
+            snap.restore(hart);
+        }
+        self.devices.restore(bus);
+        restore_dirty_pages(&self.base_ram, bus)
+    }
+
+    /// Marks the entire `[addr, addr + len)` range as dirty if manually copied into RAM outside `Bus`.
+    pub fn mark_external_dirty(bus: &mut Bus, addr: u64, len: usize) {
+        if let Some(off) = addr.checked_sub(RAM_BASE as u64) {
+            if off <= u32::MAX as u64 {
+                bus.mark_dirty_pa(addr as u32, len);
+            }
         }
     }
 }
