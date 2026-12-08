@@ -5,17 +5,21 @@
 //! - Phase 13 `CoverageMap` 64 KiB AFL-style branch-edge feedback
 //! - Phase 16 `ReplayTape` deterministic crash reproduction (`repro.rec`) + `FVSNAP03` (`state.snap`)
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use crate::bus::RAM_BASE;
+use crate::bus::{Bus, RAM_BASE};
 use crate::cow_snap::CowSnapshot;
 use crate::cpu::Machine;
-use crate::ext::{CoverageMap, COVERAGE_MAP_SIZE};
+use crate::ext::{CmpLog, CmpLogEntry, CmpOp, CoverageMap, COVERAGE_MAP_SIZE};
 use crate::replay::ReplayTape;
 use crate::snapshot;
+use crate::uart::Uart8250;
 
 /// Deterministic PRNG (`SplitMix64` / `Xorshift64*`) for reproducible input mutations.
 #[derive(Debug, Clone)]
@@ -194,6 +198,7 @@ pub struct FuzzConfig {
     pub max_steps: u64,
     pub iterations: Option<u64>,
     pub seed: u64,
+    pub jobs: usize,
     pub out_dir: Option<PathBuf>,
 }
 
@@ -214,6 +219,7 @@ impl Default for FuzzConfig {
             max_steps: 50_000,
             iterations: None,
             seed: 0x5EED_F00D_CAFE_BABEu64,
+            jobs: 1,
             out_dir: Some(PathBuf::from("fuzz-out")),
         }
     }
@@ -263,7 +269,355 @@ pub struct FuzzStats {
     pub total_dirty_pages_restored: u64,
     pub elapsed_secs: f64,
     pub execs_per_sec: f64,
+    pub cmplog_hits: u64,
+    pub cmplog_entries: usize,
     pub crashes: Vec<FuzzCrashSummary>,
+}
+
+#[derive(Clone)]
+struct FuzzExecSpec {
+    cfg: FuzzConfig,
+    base_instret: u64,
+    base_mtvec: u32,
+    base_stvec: u32,
+    base_mcause: u32,
+    base_scause: u32,
+}
+
+impl FuzzExecSpec {
+    fn inject_input(&self, machine: &mut Machine, input: &[u8]) {
+        if let Some(target_addr) = self.cfg.ram_addr {
+            let hart = &machine.harts[0];
+            let mmu_active = (hart.csr.satp >> 31) != 0;
+            for (off, &byte) in input.iter().enumerate() {
+                let va = target_addr.wrapping_add(off as u32);
+                let pa = if mmu_active {
+                    hart.mmu
+                        .peek_translate(va, hart.priv_mode, hart.csr.satp, &machine.bus.ram)
+                        .unwrap_or(va)
+                } else {
+                    va
+                };
+                if let Some(ram_off) = pa.checked_sub(RAM_BASE).map(|v| v as usize) {
+                    if ram_off < machine.bus.ram.len() {
+                        machine.bus.ram[ram_off] = byte;
+                        machine.bus.mark_dirty_off(ram_off, 1);
+                    }
+                }
+            }
+            if let Some(r_addr) = self.cfg.addr_reg {
+                machine.harts[0].set_reg(r_addr as u32, target_addr);
+            }
+        }
+        if let Some(r_len) = self.cfg.len_reg {
+            machine.harts[0].set_reg(r_len as u32, input.len() as u32);
+        }
+        if self.cfg.inject_uart {
+            for &b in input {
+                machine.bus.uart.push_rx_byte(b);
+            }
+        }
+    }
+
+    #[inline]
+    fn is_crash_cause(&self, cause: u32) -> bool {
+        match cause {
+            0..=7 => true,
+            12 | 13 | 15 => self.cfg.page_fault_crash || self.base_mtvec == 0,
+            _ => false,
+        }
+    }
+
+    fn classify_outcome(&self, machine: &Machine, steps: u64) -> FuzzOutcome {
+        let h = &machine.harts[0];
+        if let Some(tohost) = machine.bus.tohost_value {
+            if tohost == 1 {
+                return FuzzOutcome::Ok { steps };
+            }
+            return FuzzOutcome::Crash {
+                reason: format!("tohost_fail({tohost:#x})"),
+                cause: tohost,
+                pc: h.pc,
+                tval: 0,
+                steps,
+            };
+        }
+        if let Some(crash_pc) = self.cfg.crash_pc {
+            if h.pc == crash_pc {
+                return FuzzOutcome::Crash {
+                    reason: "crash_pc".to_string(),
+                    cause: h.csr.mcause,
+                    pc: h.pc,
+                    tval: h.csr.mtval,
+                    steps,
+                };
+            }
+        }
+        if let Some((kind, addr)) = h.hit_watchpoint {
+            return FuzzOutcome::Crash {
+                reason: format!("watchpoint_k{kind}"),
+                cause: kind as u32,
+                pc: h.pc,
+                tval: addr,
+                steps,
+            };
+        }
+        if self.cfg.trap_crash {
+            let sync_mcause = h.csr.mcause != self.base_mcause && (h.csr.mcause >> 31) == 0;
+            let at_mtvec = h.pc == (self.base_mtvec & !3);
+            if sync_mcause && at_mtvec && self.is_crash_cause(h.csr.mcause) {
+                return FuzzOutcome::Crash {
+                    reason: format!("mtrap_{}", cause_name(h.csr.mcause)),
+                    cause: h.csr.mcause,
+                    pc: h.csr.mepc,
+                    tval: h.csr.mtval,
+                    steps,
+                };
+            }
+            let sync_scause = h.csr.scause != self.base_scause && (h.csr.scause >> 31) == 0;
+            let at_stvec = self.base_stvec != 0 && h.pc == (self.base_stvec & !3);
+            if sync_scause && at_stvec && self.is_crash_cause(h.csr.scause) {
+                return FuzzOutcome::Crash {
+                    reason: format!("strap_{}", cause_name(h.csr.scause)),
+                    cause: h.csr.scause,
+                    pc: h.csr.sepc,
+                    tval: h.csr.stval,
+                    steps,
+                };
+            }
+        }
+        if let Some(stop_pc) = self.cfg.stop_pc {
+            if h.pc == stop_pc {
+                return FuzzOutcome::Ok { steps };
+            }
+        }
+        if h.halted || h.wfi || machine.should_stop() {
+            return FuzzOutcome::Ok { steps };
+        }
+        if steps >= self.cfg.max_steps {
+            return FuzzOutcome::Timeout { steps };
+        }
+        FuzzOutcome::Ok { steps }
+    }
+
+    fn execute_iteration(
+        &self,
+        baseline: &CowSnapshot,
+        machine: &mut Machine,
+        input: &[u8],
+    ) -> FuzzOutcome {
+        let _ = baseline.restore_machine(machine);
+        if let Some(cov) = &mut machine.harts[0].coverage {
+            cov.clear();
+        }
+        machine.harts[0].hit_watchpoint = None;
+        self.inject_input(machine, input);
+        self.run_guest_only(machine)
+    }
+
+    fn run_guest_only(&self, machine: &mut Machine) -> FuzzOutcome {
+        let mut steps = 0u64;
+        let stop_pc = self.cfg.stop_pc;
+        let crash_pc = self.cfg.crash_pc;
+        let fine_pc = stop_pc.is_some() || crash_pc.is_some();
+
+        while steps < self.cfg.max_steps && !machine.should_stop() {
+            let h = &machine.harts[0];
+            if h.halted || h.wfi {
+                break;
+            }
+            if let Some(spc) = stop_pc {
+                if steps > 0 && h.pc == spc {
+                    break;
+                }
+            }
+            if let Some(cpc) = crash_pc {
+                if h.pc == cpc {
+                    break;
+                }
+            }
+            if self.cfg.trap_crash
+                && ((h.csr.mcause != self.base_mcause
+                    && (h.csr.mcause >> 31) == 0
+                    && h.pc == (self.base_mtvec & !3)
+                    && self.is_crash_cause(h.csr.mcause))
+                    || (self.base_stvec != 0
+                        && h.csr.scause != self.base_scause
+                        && (h.csr.scause >> 31) == 0
+                        && h.pc == (self.base_stvec & !3)
+                        && self.is_crash_cause(h.csr.scause)))
+            {
+                break;
+            }
+
+            if fine_pc {
+                machine.step_hart(0);
+                machine.bus.clint.tick(1);
+                steps += 1;
+            } else {
+                let rem = (self.cfg.max_steps - steps).min(1024) as usize;
+                let ran = machine.harts[0].step_block_batch(&mut machine.bus, rem, true);
+                if ran > 0 {
+                    steps += ran as u64;
+                } else {
+                    machine.step_hart(0);
+                    machine.bus.clint.tick(1);
+                    steps += 1;
+                }
+            }
+        }
+        self.classify_outcome(machine, steps)
+    }
+}
+
+fn push_cmplog_patch(
+    out: &mut Vec<Vec<u8>>,
+    seen: &mut HashSet<Vec<u8>>,
+    max_candidates: usize,
+    seed: &[u8],
+    offset: usize,
+    bytes: &[u8],
+) {
+    if out.len() >= max_candidates || offset + bytes.len() > seed.len() {
+        return;
+    }
+    let mut cand = seed.to_vec();
+    cand[offset..offset + bytes.len()].copy_from_slice(bytes);
+    if cand != seed && seen.insert(cand.clone()) {
+        out.push(cand);
+    }
+}
+
+/// Derives input-to-state mutation candidates by matching observed runtime CmpLog operands
+/// against LE/BE byte slices inside `seed` and substituting solved target values.
+pub fn derive_cmplog_candidates(
+    seed: &[u8],
+    entries: &[CmpLogEntry],
+    max_candidates: usize,
+) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    if seed.is_empty() || max_candidates == 0 {
+        return out;
+    }
+    let mut seen = HashSet::new();
+
+    for &ent in entries {
+        if out.len() >= max_candidates {
+            break;
+        }
+        if ent.lhs == ent.rhs {
+            continue;
+        }
+        let is_order = matches!(ent.op, CmpOp::LtS | CmpOp::GeS | CmpOp::LtU | CmpOp::GeU);
+
+        let pairs = [(ent.lhs, ent.rhs), (ent.rhs, ent.lhs)];
+        if seed.len() >= 4 {
+            for &(needle, repl) in &pairs {
+                for (pat, targets) in [
+                    (
+                        needle.to_le_bytes(),
+                        [
+                            Some(repl.to_le_bytes()),
+                            is_order.then(|| repl.wrapping_sub(1).to_le_bytes()),
+                            is_order.then(|| repl.wrapping_add(1).to_le_bytes()),
+                        ],
+                    ),
+                    (
+                        needle.to_be_bytes(),
+                        [
+                            Some(repl.to_be_bytes()),
+                            is_order.then(|| repl.wrapping_sub(1).to_be_bytes()),
+                            is_order.then(|| repl.wrapping_add(1).to_be_bytes()),
+                        ],
+                    ),
+                ] {
+                    for (off, w) in seed.windows(4).enumerate() {
+                        if w == pat {
+                            for target in targets.into_iter().flatten() {
+                                push_cmplog_patch(
+                                    &mut out,
+                                    &mut seen,
+                                    max_candidates,
+                                    seed,
+                                    off,
+                                    &target,
+                                );
+                            }
+                            if out.len() >= max_candidates {
+                                return out;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if seed.len() >= 2 && ent.lhs <= 0xFFFF && ent.rhs <= 0xFFFF {
+            for &(needle, repl) in &pairs {
+                let n16 = needle as u16;
+                let r16 = repl as u16;
+                for (pat, rep) in [
+                    (n16.to_le_bytes(), r16.to_le_bytes()),
+                    (n16.to_be_bytes(), r16.to_be_bytes()),
+                ] {
+                    if pat == [0, 0] && out.len() >= max_candidates / 2 {
+                        continue;
+                    }
+                    for (off, w) in seed.windows(2).enumerate() {
+                        if w == pat {
+                            push_cmplog_patch(&mut out, &mut seen, max_candidates, seed, off, &rep);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if ent.lhs <= 0xFF && ent.rhs <= 0xFF {
+            for &(needle, repl) in &pairs {
+                let nb = needle as u8;
+                let rb = repl as u8;
+                let mut hits = 0usize;
+                for (off, &b) in seed.iter().enumerate() {
+                    if b == nb {
+                        push_cmplog_patch(&mut out, &mut seen, max_candidates, seed, off, &[rb]);
+                        hits += 1;
+                        if hits >= 2 || out.len() >= max_candidates {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn absorb_bitmap(cov: &CoverageMap, global_cov: &mut [u8], unique_edges: &mut usize) -> bool {
+    let mut improved = false;
+    for chunk_idx in 0..(COVERAGE_MAP_SIZE / 8) {
+        let base = chunk_idx * 8;
+        let raw = u64::from_le_bytes(cov.bitmap[base..base + 8].try_into().unwrap());
+        if raw == 0 {
+            continue;
+        }
+        for k in 0..8 {
+            let b = cov.bitmap[base + k];
+            if b != 0 {
+                let bucket = afl_bucket(b);
+                let slot = &mut global_cov[base + k];
+                if bucket > *slot {
+                    if *slot == 0 {
+                        *unique_edges += 1;
+                    }
+                    *slot = bucket;
+                    improved = true;
+                }
+            }
+        }
+    }
+    improved
 }
 
 /// Copy-on-Write snapshot-reset micro-fuzzer operating directly on a `Machine`.
@@ -276,11 +630,11 @@ pub struct FuzzerEngine {
     pub stats: FuzzStats,
     seen_crashes: HashSet<(u8, u32, u32)>,
     rng: Rng64,
-    base_instret: u64,
-    base_mtvec: u32,
-    base_stvec: u32,
-    base_mcause: u32,
-    base_scause: u32,
+    exec: FuzzExecSpec,
+    initial_seed_count: usize,
+    initial_primed: usize,
+    cmplog_queue: VecDeque<(Vec<u8>, bool)>,
+    live_started: Option<Instant>,
 }
 
 impl FuzzerEngine {
@@ -357,12 +711,21 @@ impl FuzzerEngine {
             }
         }
 
+        let initial_seed_count = corpus.len();
         let corpus_len = corpus.len();
         let stats = FuzzStats {
             corpus_len,
             ..Default::default()
         };
         let rng = Rng64::new(cfg.seed);
+        let exec = FuzzExecSpec {
+            cfg: cfg.clone(),
+            base_instret,
+            base_mtvec,
+            base_stvec,
+            base_mcause,
+            base_scause,
+        };
 
         Ok(Self {
             cfg,
@@ -373,224 +736,66 @@ impl FuzzerEngine {
             stats,
             seen_crashes: HashSet::new(),
             rng,
-            base_instret,
-            base_mtvec,
-            base_stvec,
-            base_mcause,
-            base_scause,
+            exec,
+            initial_seed_count,
+            initial_primed: 0,
+            cmplog_queue: VecDeque::new(),
+            live_started: None,
         })
     }
 
-    fn inject_input(&self, machine: &mut Machine, input: &[u8]) {
-        if let Some(target_addr) = self.cfg.ram_addr {
-            let hart = &machine.harts[0];
-            let mmu_active = (hart.csr.satp >> 31) != 0;
-            for (off, &byte) in input.iter().enumerate() {
-                let va = target_addr.wrapping_add(off as u32);
-                let pa = if mmu_active {
-                    hart.mmu
-                        .peek_translate(va, hart.priv_mode, hart.csr.satp, &machine.bus.ram)
-                        .unwrap_or(va)
-                } else {
-                    va
-                };
-                if let Some(ram_off) = pa.checked_sub(RAM_BASE).map(|v| v as usize) {
-                    if ram_off < machine.bus.ram.len() {
-                        machine.bus.ram[ram_off] = byte;
-                        machine.bus.mark_dirty_off(ram_off, 1);
-                    }
-                }
-            }
-            if let Some(r_addr) = self.cfg.addr_reg {
-                machine.harts[0].set_reg(r_addr as u32, target_addr);
-            }
-        }
-        if let Some(r_len) = self.cfg.len_reg {
-            machine.harts[0].set_reg(r_len as u32, input.len() as u32);
-        }
-        if self.cfg.inject_uart {
-            for &b in input {
-                machine.bus.uart.push_rx_byte(b);
-            }
-        }
-    }
-
-    fn classify_outcome(&self, machine: &Machine, steps: u64) -> FuzzOutcome {
-        let h = &machine.harts[0];
-        if let Some(tohost) = machine.bus.tohost_value {
-            if tohost == 1 {
-                return FuzzOutcome::Ok { steps };
-            }
-            return FuzzOutcome::Crash {
-                reason: format!("tohost_fail({tohost:#x})"),
-                cause: tohost,
-                pc: h.pc,
-                tval: 0,
-                steps,
-            };
-        }
-        if let Some(crash_pc) = self.cfg.crash_pc {
-            if h.pc == crash_pc {
-                return FuzzOutcome::Crash {
-                    reason: "crash_pc".to_string(),
-                    cause: h.csr.mcause,
-                    pc: h.pc,
-                    tval: h.csr.mtval,
-                    steps,
-                };
-            }
-        }
-        if let Some((kind, addr)) = h.hit_watchpoint {
-            return FuzzOutcome::Crash {
-                reason: format!("watchpoint_k{kind}"),
-                cause: kind as u32,
-                pc: h.pc,
-                tval: addr,
-                steps,
-            };
-        }
-        if self.cfg.trap_crash {
-            let sync_mcause = h.csr.mcause != self.base_mcause && (h.csr.mcause >> 31) == 0;
-            let at_mtvec = h.pc == (self.base_mtvec & !3);
-            if sync_mcause && at_mtvec && self.is_crash_cause(h.csr.mcause) {
-                return FuzzOutcome::Crash {
-                    reason: format!("mtrap_{}", cause_name(h.csr.mcause)),
-                    cause: h.csr.mcause,
-                    pc: h.csr.mepc,
-                    tval: h.csr.mtval,
-                    steps,
-                };
-            }
-            let sync_scause = h.csr.scause != self.base_scause && (h.csr.scause >> 31) == 0;
-            let at_stvec = self.base_stvec != 0 && h.pc == (self.base_stvec & !3);
-            if sync_scause && at_stvec && self.is_crash_cause(h.csr.scause) {
-                return FuzzOutcome::Crash {
-                    reason: format!("strap_{}", cause_name(h.csr.scause)),
-                    cause: h.csr.scause,
-                    pc: h.csr.sepc,
-                    tval: h.csr.stval,
-                    steps,
-                };
-            }
-        }
-        if let Some(stop_pc) = self.cfg.stop_pc {
-            if h.pc == stop_pc {
-                return FuzzOutcome::Ok { steps };
-            }
-        }
-        if h.halted || h.wfi || machine.should_stop() {
-            return FuzzOutcome::Ok { steps };
-        }
-        if steps >= self.cfg.max_steps {
-            return FuzzOutcome::Timeout { steps };
-        }
-        FuzzOutcome::Ok { steps }
-    }
-
     #[inline]
-    fn is_crash_cause(&self, cause: u32) -> bool {
-        match cause {
-            0..=7 => true,
-            12 | 13 | 15 => self.cfg.page_fault_crash || self.base_mtvec == 0,
-            _ => false,
-        }
-    }
-
     fn execute_iteration(&self, machine: &mut Machine, input: &[u8]) -> FuzzOutcome {
-        let _ = self.baseline.restore_machine(machine);
-        if let Some(cov) = &mut machine.harts[0].coverage {
-            cov.clear();
-        }
-        machine.harts[0].hit_watchpoint = None;
-        self.inject_input(machine, input);
-        self.run_guest_only(machine)
-    }
-
-    fn run_guest_only(&self, machine: &mut Machine) -> FuzzOutcome {
-        let mut steps = 0u64;
-        let stop_pc = self.cfg.stop_pc;
-        let crash_pc = self.cfg.crash_pc;
-        let fine_pc = stop_pc.is_some() || crash_pc.is_some();
-
-        while steps < self.cfg.max_steps && !machine.should_stop() {
-            let h = &machine.harts[0];
-            if h.halted || h.wfi {
-                break;
-            }
-            if let Some(spc) = stop_pc {
-                if steps > 0 && h.pc == spc {
-                    break;
-                }
-            }
-            if let Some(cpc) = crash_pc {
-                if h.pc == cpc {
-                    break;
-                }
-            }
-            if self.cfg.trap_crash
-                && ((h.csr.mcause != self.base_mcause
-                    && (h.csr.mcause >> 31) == 0
-                    && h.pc == (self.base_mtvec & !3)
-                    && self.is_crash_cause(h.csr.mcause))
-                    || (self.base_stvec != 0
-                        && h.csr.scause != self.base_scause
-                        && (h.csr.scause >> 31) == 0
-                        && h.pc == (self.base_stvec & !3)
-                        && self.is_crash_cause(h.csr.scause)))
-            {
-                break;
-            }
-
-            if fine_pc {
-                machine.step_hart(0);
-                machine.bus.clint.tick(1);
-                steps += 1;
-            } else {
-                let rem = (self.cfg.max_steps - steps).min(1024) as usize;
-                let ran = machine.harts[0].step_block_batch(&mut machine.bus, rem, true);
-                if ran > 0 {
-                    steps += ran as u64;
-                } else {
-                    machine.step_hart(0);
-                    machine.bus.clint.tick(1);
-                    steps += 1;
-                }
-            }
-        }
-        self.classify_outcome(machine, steps)
+        self.exec.execute_iteration(&self.baseline, machine, input)
     }
 
     fn absorb_coverage(&mut self, machine: &Machine) -> bool {
         let Some(cov) = &machine.harts[0].coverage else {
             return false;
         };
-        let mut improved = false;
-        // Scan 64 KiB coverage bitmap in 8-byte aligned chunks skipping untouched regions cleanly.
-        for chunk_idx in 0..(COVERAGE_MAP_SIZE / 8) {
-            let base = chunk_idx * 8;
-            let raw = u64::from_le_bytes(cov.bitmap[base..base + 8].try_into().unwrap());
-            if raw == 0 {
-                continue;
-            }
-            for k in 0..8 {
-                let b = cov.bitmap[base + k];
-                if b != 0 {
-                    let bucket = afl_bucket(b);
-                    let slot = &mut self.global_cov[base + k];
-                    if bucket > *slot {
-                        if *slot == 0 {
-                            self.unique_edges += 1;
-                        }
-                        *slot = bucket;
-                        improved = true;
-                    }
-                }
-            }
-        }
-        improved
+        absorb_bitmap(cov, &mut self.global_cov, &mut self.unique_edges)
     }
 
-    fn save_crash_bundle(&mut self, machine: &mut Machine, input: &[u8], info: CrashRecord<'_>) {
+    fn trace_cmplog_on(
+        exec: &FuzzExecSpec,
+        baseline: &CowSnapshot,
+        machine: &mut Machine,
+        seed: &[u8],
+    ) -> Vec<CmpLogEntry> {
+        machine.harts[0].cmp_log = Some(Box::new(CmpLog::new(256)));
+        let _ = exec.execute_iteration(baseline, machine, seed);
+        machine.harts[0]
+            .cmp_log
+            .take()
+            .map(|b| b.entries)
+            .unwrap_or_default()
+    }
+
+    fn enqueue_cmplog_candidates(&mut self, machine: &mut Machine, seed: &[u8]) {
+        if self.cmplog_queue.len() >= 512 {
+            return;
+        }
+        let entries = Self::trace_cmplog_on(&self.exec, &self.baseline, machine, seed);
+        self.stats.cmplog_entries += entries.len();
+        let _ = self.absorb_coverage(machine);
+        self.stats.unique_edges = self.unique_edges;
+        for cand in derive_cmplog_candidates(seed, &entries, 48) {
+            if self.cmplog_queue.len() >= 512 {
+                break;
+            }
+            self.cmplog_queue.push_back((cand, true));
+        }
+    }
+
+    fn save_crash_bundle_with(
+        exec: &FuzzExecSpec,
+        baseline: &CowSnapshot,
+        seen_crashes: &mut HashSet<(u8, u32, u32)>,
+        stats: &mut FuzzStats,
+        machine: &mut Machine,
+        input: &[u8],
+        info: CrashRecord<'_>,
+    ) {
         let CrashRecord {
             kind_tag,
             reason,
@@ -599,12 +804,12 @@ impl FuzzerEngine {
             tval,
             iter,
         } = info;
-        self.stats.total_crashes += 1;
-        if !self.seen_crashes.insert((kind_tag, cause, pc)) {
+        stats.total_crashes += 1;
+        if !seen_crashes.insert((kind_tag, cause, pc)) {
             return;
         }
-        let id = self.seen_crashes.len();
-        self.stats.unique_crashes = id;
+        let id = seen_crashes.len();
+        stats.unique_crashes = id;
 
         let dir_name = format!("crash_{id:04}_{reason}_pc_{pc:08x}")
             .chars()
@@ -619,7 +824,7 @@ impl FuzzerEngine {
 
         let instret = machine.harts[0].instret;
         let input_hex: String = input.iter().take(64).map(|b| format!("{b:02x}")).collect();
-        self.stats.crashes.push(FuzzCrashSummary {
+        stats.crashes.push(FuzzCrashSummary {
             id,
             dir_name: dir_name.clone(),
             reason: reason.to_string(),
@@ -631,7 +836,7 @@ impl FuzzerEngine {
             input_hex: input_hex.clone(),
         });
 
-        let Some(ref out_dir) = self.cfg.out_dir else {
+        let Some(ref out_dir) = exec.cfg.out_dir else {
             return;
         };
         let crash_dir = out_dir.join("crashes").join(&dir_name);
@@ -642,15 +847,15 @@ impl FuzzerEngine {
         let _ = snapshot::save_machine_snapshot(machine, crash_dir.join("state.snap"));
 
         // Capture `seed.snap` (baseline + injected input at step 0) and record `repro.rec`.
-        let _ = self.baseline.restore_machine(machine);
+        let _ = baseline.restore_machine(machine);
         if let Some(cov) = &mut machine.harts[0].coverage {
             cov.clear();
         }
         machine.harts[0].hit_watchpoint = None;
-        self.inject_input(machine, input);
+        exec.inject_input(machine, input);
         let _ = snapshot::save_machine_snapshot(machine, crash_dir.join("seed.snap"));
         machine.bus.recorder = ReplayTape::record();
-        let _ = self.run_guest_only(machine);
+        let _ = exec.run_guest_only(machine);
         let _ = machine.bus.recorder.save_file(crash_dir.join("repro.rec"));
         machine.bus.recorder = ReplayTape::off();
 
@@ -660,10 +865,22 @@ impl FuzzerEngine {
             .unwrap_or(0);
         let meta = format!(
             "{{\"id\":{id},\"reason\":\"{reason}\",\"cause\":{cause},\"pc\":\"{pc:#010x}\",\"tval\":\"{tval:#010x}\",\"iter\":{iter},\"instret\":{instret},\"base_instret\":{},\"ts\":{ts},\"input_len\":{},\"input_hex\":\"{input_hex}\"}}\n",
-            self.base_instret,
+            exec.base_instret,
             input.len(),
         );
         let _ = fs::write(crash_dir.join("meta.json"), meta);
+    }
+
+    fn save_crash_bundle(&mut self, machine: &mut Machine, input: &[u8], info: CrashRecord<'_>) {
+        Self::save_crash_bundle_with(
+            &self.exec,
+            &self.baseline,
+            &mut self.seen_crashes,
+            &mut self.stats,
+            machine,
+            input,
+            info,
+        );
     }
 
     /// Executes a single deterministic input (reusing `CowSnapshot`) without mutation.
@@ -743,71 +960,449 @@ impl FuzzerEngine {
         }
     }
 
-    /// Runs the full CoW coverage-guided fuzzing loop until `cfg.iterations` completes
-    /// or `abort_flag` is signaled (e.g., Ctrl+C).
-    pub fn run_campaign(
+    /// Executes up to `burst_iters` fuzzing iterations cleanly, priming initial seeds
+    /// and running CmpLog input-to-state derivation on newly discovered corpus entries.
+    pub fn step_burst(
         &mut self,
         machine: &mut Machine,
-        abort_flag: Option<&std::sync::atomic::AtomicBool>,
-    ) -> FuzzStats {
-        let started = Instant::now();
-        let mut candidate = Vec::with_capacity(self.cfg.max_input_len.max(64));
-
-        // First run all initial seeds to establish baseline edge map.
-        let seed_count = self.corpus.len();
-        for s_idx in 0..seed_count {
-            if abort_flag.is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
-                break;
-            }
-            if let Some(limit) = self.cfg.iterations {
-                if self.stats.iterations >= limit {
-                    break;
-                }
-            }
-            let seed = self.corpus[s_idx].clone();
-            let dirty_before = CowSnapshot::dirty_page_count(&machine.bus) as u64;
-            self.stats.total_dirty_pages_restored += dirty_before;
-            let outcome = self.execute_iteration(machine, &seed);
-            self.stats.iterations += 1;
-            self.absorb_coverage(machine);
-            self.stats.unique_edges = self.unique_edges;
-            self.handle_outcome(machine, &seed, &outcome, self.stats.iterations);
+        burst_iters: usize,
+        abort_flag: Option<&AtomicBool>,
+    ) -> bool {
+        if self.live_started.is_none() {
+            self.live_started = Some(Instant::now());
         }
-
-        loop {
-            if abort_flag.is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
-                break;
+        let mut candidate = Vec::with_capacity(self.cfg.max_input_len.max(64));
+        for _ in 0..burst_iters.max(1) {
+            if abort_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                return false;
             }
             if let Some(limit) = self.cfg.iterations {
                 if self.stats.iterations >= limit {
-                    break;
+                    return false;
                 }
             }
-            let parent_idx = self.rng.next_usize(self.corpus.len());
-            mutate_input(
-                &mut self.rng,
-                &self.corpus[parent_idx],
-                self.cfg.max_input_len,
-                &mut candidate,
-            );
+
+            if self.initial_primed < self.initial_seed_count {
+                let seed = self.corpus[self.initial_primed].clone();
+                self.initial_primed += 1;
+                let dirty_before = CowSnapshot::dirty_page_count(&machine.bus) as u64;
+                self.stats.total_dirty_pages_restored += dirty_before;
+                let outcome = self.execute_iteration(machine, &seed);
+                self.stats.iterations += 1;
+                let iter_no = self.stats.iterations;
+                self.absorb_coverage(machine);
+                self.stats.unique_edges = self.unique_edges;
+                self.handle_outcome(machine, &seed, &outcome, iter_no);
+                self.enqueue_cmplog_candidates(machine, &seed);
+                continue;
+            }
+
+            let from_cmplog = if let Some((cand, is_cmp)) = self.cmplog_queue.pop_front() {
+                candidate.clear();
+                candidate.extend_from_slice(&cand);
+                is_cmp
+            } else {
+                let parent_idx = self.rng.next_usize(self.corpus.len());
+                mutate_input(
+                    &mut self.rng,
+                    &self.corpus[parent_idx],
+                    self.cfg.max_input_len,
+                    &mut candidate,
+                );
+                false
+            };
+
             let dirty_before = CowSnapshot::dirty_page_count(&machine.bus) as u64;
             self.stats.total_dirty_pages_restored += dirty_before;
             let outcome = self.execute_iteration(machine, &candidate);
             self.stats.iterations += 1;
             let iter_no = self.stats.iterations;
             let new_cov = self.absorb_coverage(machine);
+            let crashed = matches!(outcome, FuzzOutcome::Crash { .. });
+            if from_cmplog && (new_cov || crashed) {
+                self.stats.cmplog_hits += 1;
+            }
             if new_cov {
                 self.record_corpus_entry(&candidate);
+                self.enqueue_cmplog_candidates(machine, &candidate);
             } else {
                 self.stats.unique_edges = self.unique_edges;
             }
             self.handle_outcome(machine, &candidate, &outcome, iter_no);
         }
+        true
+    }
 
+    /// Runs a live interactive UI fuzzing burst (`burst_iters` iterations) and updates telemetry.
+    pub fn fuzz_once_live(&mut self, machine: &mut Machine, burst_iters: usize) -> FuzzStats {
+        let _ = self.step_burst(machine, burst_iters, None);
+        let secs = self
+            .live_started
+            .map(|t| t.elapsed().as_secs_f64().max(1e-6))
+            .unwrap_or(1e-6);
+        self.stats.elapsed_secs = secs;
+        self.stats.execs_per_sec = self.stats.iterations as f64 / secs;
+        self.stats.unique_edges = self.unique_edges;
+        self.stats.clone()
+    }
+
+    /// Runs the full CoW coverage-guided fuzzing loop until `cfg.iterations` completes
+    /// or `abort_flag` is signaled (e.g., Ctrl+C).
+    pub fn run_campaign(
+        &mut self,
+        machine: &mut Machine,
+        abort_flag: Option<&AtomicBool>,
+    ) -> FuzzStats {
+        let started = Instant::now();
+        self.live_started = Some(started);
+        while self.step_burst(machine, 64, abort_flag) {}
         let secs = started.elapsed().as_secs_f64().max(1e-6);
         self.stats.elapsed_secs = secs;
         self.stats.execs_per_sec = self.stats.iterations as f64 / secs;
         self.stats.unique_edges = self.unique_edges;
+        self.stats.clone()
+    }
+
+    /// Runs multi-core parallel CoW fuzzing across `jobs` worker threads (`0` = auto core count).
+    /// Each worker owns an isolated `Machine` + `CowSnapshot` + `CoverageMap` + `Rng64`,
+    /// synchronizing global edges, corpus seeds, CmpLog candidates, and crashes via a shared state mutex.
+    pub fn run_parallel(
+        &mut self,
+        machine: &mut Machine,
+        jobs: usize,
+        abort_flag: Option<&AtomicBool>,
+    ) -> FuzzStats {
+        let workers = if jobs == 0 {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+        } else {
+            jobs
+        };
+        if workers <= 1 {
+            return self.run_campaign(machine, abort_flag);
+        }
+
+        let started = Instant::now();
+        self.live_started = Some(started);
+
+        // Prime all initial seeds on the primary machine before spawning workers.
+        while self.initial_primed < self.initial_seed_count {
+            if !self.step_burst(machine, 1, abort_flag) {
+                break;
+            }
+        }
+        let _ = self.baseline.restore_machine(machine);
+        let Ok(base_bytes) = snapshot::encode_machine_snapshot(machine) else {
+            return self.run_campaign(machine, abort_flag);
+        };
+        let hart_cache_flags: Vec<(bool, bool)> = machine
+            .harts
+            .iter()
+            .map(|h| (h.cache_enabled, h.block_cache_enabled))
+            .collect();
+        let ram_len = machine.bus.ram.len();
+        let n_harts = machine.harts.len();
+        let strict_align = machine.bus.strict_align;
+
+        struct SharedParallelState {
+            corpus: Vec<Vec<u8>>,
+            global_cov: Vec<u8>,
+            unique_edges: usize,
+            seen_crashes: HashSet<(u8, u32, u32)>,
+            stats: FuzzStats,
+            cmplog_queue: VecDeque<(Vec<u8>, bool)>,
+            exec: FuzzExecSpec,
+        }
+
+        let shared = Mutex::new(SharedParallelState {
+            corpus: std::mem::take(&mut self.corpus),
+            global_cov: std::mem::take(&mut self.global_cov),
+            unique_edges: self.unique_edges,
+            seen_crashes: std::mem::take(&mut self.seen_crashes),
+            stats: std::mem::take(&mut self.stats),
+            cmplog_queue: std::mem::take(&mut self.cmplog_queue),
+            exec: self.exec.clone(),
+        });
+
+        let exec_spec = &self.exec;
+        let base_bytes_ref = &base_bytes;
+        let cache_flags_ref = &hart_cache_flags;
+        let shared_ref = &shared;
+
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for wid in 0..workers {
+                handles.push(scope.spawn(move || {
+                    let mut local_bus =
+                        Bus::with_ram_size(ram_len, Uart8250::new_headless(None, None));
+                    local_bus.strict_align = strict_align;
+                    let mut local_machine = Machine::new(local_bus, n_harts);
+                    if snapshot::load_machine_snapshot_from(
+                        &mut local_machine,
+                        Cursor::new(base_bytes_ref),
+                    )
+                    .is_err()
+                    {
+                        return;
+                    }
+                    for (idx, h) in local_machine.harts.iter_mut().enumerate() {
+                        h.coverage = Some(Box::new(CoverageMap::new()));
+                        let (c_on, bc_on) =
+                            cache_flags_ref.get(idx).copied().unwrap_or((true, true));
+                        h.cache_enabled = c_on;
+                        h.block_cache_enabled = bc_on;
+                        h.halted = false;
+                        h.wfi = false;
+                    }
+                    let local_baseline = CowSnapshot::capture_machine(&mut local_machine);
+                    let mut local_rng = Rng64::new(
+                        exec_spec
+                            .cfg
+                            .seed
+                            .wrapping_add((wid as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                    );
+                    let mut local_cov = vec![0u8; COVERAGE_MAP_SIZE];
+                    let mut local_edges = 0usize;
+                    let mut candidate = Vec::with_capacity(exec_spec.cfg.max_input_len.max(64));
+
+                    loop {
+                        if abort_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                            break;
+                        }
+                        let (seed_parent, queued_cand) = {
+                            let Ok(mut st) = shared_ref.lock() else {
+                                break;
+                            };
+                            if let Some(limit) = exec_spec.cfg.iterations {
+                                if st.stats.iterations >= limit {
+                                    break;
+                                }
+                            }
+                            if st.unique_edges > local_edges {
+                                local_cov.copy_from_slice(&st.global_cov);
+                                local_edges = st.unique_edges;
+                            }
+                            let q = st.cmplog_queue.pop_front();
+                            let p = if q.is_none() {
+                                let idx = local_rng.next_usize(st.corpus.len());
+                                st.corpus[idx].clone()
+                            } else {
+                                Vec::new()
+                            };
+                            (p, q)
+                        };
+
+                        let mut batch_dirty = 0u64;
+                        let mut batch_iters = 0u64;
+                        let mut batch_timeouts = 0u64;
+
+                        for sub in 0..32usize {
+                            if abort_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                                break;
+                            }
+                            let (cand_slice, is_cmplog) = if sub == 0 {
+                                if let Some((c, is_cmp)) = queued_cand.as_ref() {
+                                    candidate.clear();
+                                    candidate.extend_from_slice(c);
+                                    (&candidate[..], *is_cmp)
+                                } else {
+                                    mutate_input(
+                                        &mut local_rng,
+                                        &seed_parent,
+                                        exec_spec.cfg.max_input_len,
+                                        &mut candidate,
+                                    );
+                                    (&candidate[..], false)
+                                }
+                            } else {
+                                mutate_input(
+                                    &mut local_rng,
+                                    &seed_parent,
+                                    exec_spec.cfg.max_input_len,
+                                    &mut candidate,
+                                );
+                                (&candidate[..], false)
+                            };
+
+                            batch_dirty += CowSnapshot::dirty_page_count(&local_machine.bus) as u64;
+                            let outcome = exec_spec.execute_iteration(
+                                &local_baseline,
+                                &mut local_machine,
+                                cand_slice,
+                            );
+                            batch_iters += 1;
+
+                            let local_new_cov = local_machine.harts[0]
+                                .coverage
+                                .as_deref()
+                                .is_some_and(|cov| {
+                                    absorb_bitmap(cov, &mut local_cov, &mut local_edges)
+                                });
+                            let is_crash = matches!(outcome, FuzzOutcome::Crash { .. });
+                            if let FuzzOutcome::Timeout { .. } = outcome {
+                                batch_timeouts += 1;
+                            }
+
+                            if local_new_cov
+                                || is_crash
+                                || (exec_spec.cfg.timeout_as_crash
+                                    && matches!(outcome, FuzzOutcome::Timeout { .. }))
+                            {
+                                let mut traced_entries = Vec::new();
+                                if local_new_cov {
+                                    traced_entries = Self::trace_cmplog_on(
+                                        exec_spec,
+                                        &local_baseline,
+                                        &mut local_machine,
+                                        cand_slice,
+                                    );
+                                }
+                                let Ok(mut st) = shared_ref.lock() else {
+                                    break;
+                                };
+                                st.stats.iterations += batch_iters;
+                                st.stats.total_dirty_pages_restored += batch_dirty;
+                                st.stats.timeouts += batch_timeouts;
+                                batch_iters = 0;
+                                batch_dirty = 0;
+                                batch_timeouts = 0;
+                                let iter_no = st.stats.iterations;
+
+                                let global_new = if let Some(cov) = &local_machine.harts[0].coverage
+                                {
+                                    let SharedParallelState {
+                                        global_cov,
+                                        unique_edges,
+                                        ..
+                                    } = &mut *st;
+                                    absorb_bitmap(cov, global_cov, unique_edges)
+                                } else {
+                                    false
+                                };
+                                if is_cmplog && (global_new || is_crash) {
+                                    st.stats.cmplog_hits += 1;
+                                }
+                                if global_new {
+                                    let idx = st.corpus.len();
+                                    st.corpus.push(cand_slice.to_vec());
+                                    st.stats.corpus_len = st.corpus.len();
+                                    st.stats.unique_edges = st.unique_edges;
+                                    if let Some(ref out_dir) = exec_spec.cfg.out_dir {
+                                        let _ = fs::write(
+                                            out_dir.join("corpus").join(format!("id_{idx:06}.bin")),
+                                            cand_slice,
+                                        );
+                                    }
+                                    st.stats.cmplog_entries += traced_entries.len();
+                                    for derived in
+                                        derive_cmplog_candidates(cand_slice, &traced_entries, 48)
+                                    {
+                                        if st.cmplog_queue.len() >= 512 {
+                                            break;
+                                        }
+                                        st.cmplog_queue.push_back((derived, true));
+                                    }
+                                }
+                                match &outcome {
+                                    FuzzOutcome::Crash {
+                                        reason,
+                                        cause,
+                                        pc,
+                                        tval,
+                                        ..
+                                    } => {
+                                        let SharedParallelState {
+                                            seen_crashes,
+                                            stats,
+                                            exec,
+                                            ..
+                                        } = &mut *st;
+                                        Self::save_crash_bundle_with(
+                                            exec,
+                                            &local_baseline,
+                                            seen_crashes,
+                                            stats,
+                                            &mut local_machine,
+                                            cand_slice,
+                                            CrashRecord {
+                                                kind_tag: 1,
+                                                reason,
+                                                cause: *cause,
+                                                pc: *pc,
+                                                tval: *tval,
+                                                iter: iter_no,
+                                            },
+                                        );
+                                    }
+                                    FuzzOutcome::Timeout { .. }
+                                        if exec_spec.cfg.timeout_as_crash =>
+                                    {
+                                        let pc = local_machine.harts[0].pc;
+                                        let SharedParallelState {
+                                            seen_crashes,
+                                            stats,
+                                            exec,
+                                            ..
+                                        } = &mut *st;
+                                        Self::save_crash_bundle_with(
+                                            exec,
+                                            &local_baseline,
+                                            seen_crashes,
+                                            stats,
+                                            &mut local_machine,
+                                            cand_slice,
+                                            CrashRecord {
+                                                kind_tag: 2,
+                                                reason: "timeout",
+                                                cause: 0,
+                                                pc,
+                                                tval: 0,
+                                                iter: iter_no,
+                                            },
+                                        );
+                                    }
+                                    _ => {}
+                                }
+                                if exec_spec
+                                    .cfg
+                                    .iterations
+                                    .is_some_and(|l| st.stats.iterations >= l)
+                                {
+                                    break;
+                                }
+                            }
+                        }
+
+                        if batch_iters > 0 || batch_dirty > 0 || batch_timeouts > 0 {
+                            if let Ok(mut st) = shared_ref.lock() {
+                                st.stats.iterations += batch_iters;
+                                st.stats.total_dirty_pages_restored += batch_dirty;
+                                st.stats.timeouts += batch_timeouts;
+                            }
+                        }
+                    }
+                }));
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+        });
+
+        if let Ok(mut st) = shared.into_inner() {
+            self.corpus = st.corpus;
+            self.global_cov = st.global_cov;
+            self.unique_edges = st.unique_edges;
+            self.seen_crashes = st.seen_crashes;
+            self.cmplog_queue = st.cmplog_queue;
+            let secs = started.elapsed().as_secs_f64().max(1e-6);
+            st.stats.elapsed_secs = secs;
+            st.stats.execs_per_sec = st.stats.iterations as f64 / secs;
+            st.stats.unique_edges = self.unique_edges;
+            st.stats.corpus_len = self.corpus.len();
+            self.stats = st.stats;
+        }
+        let _ = self.baseline.restore_machine(machine);
         self.stats.clone()
     }
 }

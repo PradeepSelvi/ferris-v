@@ -58,6 +58,7 @@ struct Config {
     load_path: Option<String>,
     machine: MachineKind,
     smp_cpus: usize,
+    smp_mt: bool,
     ram_size: usize,
     use_tohost: bool,
     max_steps: Option<u64>,
@@ -103,6 +104,7 @@ fn print_usage(bin: &str) {
          \x20 --gpu                 Enable SimpleFB + VirtIO-GPU + VirtIO-Input (640x480)\n\
          \x20 --fb <WxH>            Enable display with custom WxH pixel dimensions\n\
          \x20 --smp <N>             Number of hardware harts (1..=8, default: 1)\n\
+         \x20 --smp-mt              Execute multi-hart rounds on scoped host OS threads\n\
          \x20 --dtb <path>          Override auto-generated Device Tree Blob with file path\n\
          \x20 --append <cmdline>    Kernel bootargs string for auto-generated DTB\n\
          \x20 --initrd <path>       Load initramfs/initrd near top of RAM for auto-DTB\n\
@@ -155,6 +157,7 @@ fn print_usage(bin: &str) {
          \x20 --fuzz-crash-pc <hex> Treat hitting PC as crash\n\
          \x20 --fuzz-max-steps <N>  Per-iteration step budget (default: 50000)\n\
          \x20 --fuzz-iters <N>      Stop after N fuzz iterations\n\
+         \x20 -j, --fuzz-jobs <N>   Parallel fuzzer worker threads (0 = auto host cores)\n\
          \x20 --fuzz-seed <u64>     Deterministic PRNG seed\n\
          \x20 --fuzz-timeout-crash  Save timeouts as findings\n\
          \x20 --no-trap-crash       Do not treat synchronous CPU faults as crashes\n\
@@ -276,6 +279,7 @@ fn parse_args() -> Result<Config, i32> {
     let mut load_path: Option<String> = None;
     let mut machine = MachineKind::Mini;
     let mut smp_cpus: usize = 1;
+    let mut smp_mt = false;
     let mut ram_size = RAM_SIZE;
     let mut use_tohost = false;
     let mut max_steps = None;
@@ -530,6 +534,9 @@ fn parse_args() -> Result<Config, i32> {
             "--no-raw" => {
                 no_raw = true;
             }
+            "--smp-mt" => {
+                smp_mt = true;
+            }
             "--strict-align" => {
                 strict_align = true;
             }
@@ -757,6 +764,17 @@ fn parse_args() -> Result<Config, i32> {
                     1
                 })?);
             }
+            "-j" | "--fuzz-jobs" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    eprintln!("Error: --fuzz-jobs requires a worker thread count (0 = auto)");
+                    1
+                })?;
+                fuzz_cfg.jobs = val.parse::<usize>().map_err(|_| {
+                    eprintln!("Error: invalid --fuzz-jobs value '{val}'");
+                    1
+                })?;
+            }
             "--fuzz-seed" => {
                 i += 1;
                 let val = args.get(i).ok_or_else(|| {
@@ -818,6 +836,7 @@ fn parse_args() -> Result<Config, i32> {
         load_path,
         machine,
         smp_cpus,
+        smp_mt,
         ram_size,
         use_tohost,
         max_steps,
@@ -1310,9 +1329,23 @@ pub fn main() -> ExitCode {
 
         if let Some(addr) = &cfg.ui_addr {
             let fuzz_dir = cfg.fuzz_cfg.out_dir.as_deref().filter(|p| p.exists());
-            if let Err(e) =
-                ui::serve_machine_ui_with_fuzz(&mut machine, addr, cfg.ui_paused, fuzz_dir)
-            {
+            let live_fuzz = if cfg.fuzz_cfg.ram_addr.is_some() || cfg.fuzz_cfg.inject_uart {
+                let seeds = cfg
+                    .fuzz_corpus_dir
+                    .as_deref()
+                    .map(load_fuzz_seeds)
+                    .unwrap_or_default();
+                Some((cfg.fuzz_cfg.clone(), seeds))
+            } else {
+                None
+            };
+            if let Err(e) = ui::serve_machine_ui_with_fuzz_cfg(
+                &mut machine,
+                addr,
+                cfg.ui_paused,
+                fuzz_dir,
+                live_fuzz,
+            ) {
                 eprintln!("Web UI server error: {e}");
                 return ExitCode::from(1);
             }
@@ -1336,14 +1369,20 @@ pub fn main() -> ExitCode {
                     return ExitCode::from(1);
                 }
             };
-            let stats = engine.run_campaign(&mut machine, None);
+            let stats = if cfg.fuzz_cfg.jobs != 1 {
+                engine.run_parallel(&mut machine, cfg.fuzz_cfg.jobs, None)
+            } else {
+                engine.run_campaign(&mut machine, None)
+            };
             eprintln!(
-                "Fuzz done: {} iters in {:.3}s ({:.1} exec/s) | edges={} | corpus={} | crashes={} (unique={}) | timeouts={} | CoW pages={}",
+                "Fuzz done: {} iters in {:.3}s ({:.1} exec/s) | edges={} | corpus={} | cmplog={} hits ({} cmp) | crashes={} (unique={}) | timeouts={} | CoW pages={}",
                 stats.iterations,
                 stats.elapsed_secs,
                 stats.execs_per_sec,
                 stats.unique_edges,
                 stats.corpus_len,
+                stats.cmplog_hits,
+                stats.cmplog_entries,
                 stats.total_crashes,
                 stats.unique_crashes,
                 stats.timeouts,
@@ -1495,7 +1534,11 @@ pub fn main() -> ExitCode {
                     }
                     let quantum = (rem as usize).min(64);
                     let before_i: u64 = machine.harts.iter().map(|h| h.instret).sum();
-                    machine.run_round(quantum);
+                    if cfg.smp_mt {
+                        machine.run_round_parallel(quantum);
+                    } else {
+                        machine.run_round(quantum);
+                    }
                     let after_i: u64 = machine.harts.iter().map(|h| h.instret).sum();
                     total_steps += after_i.saturating_sub(before_i).max(1);
                     rounds += 1;
@@ -1512,7 +1555,7 @@ pub fn main() -> ExitCode {
                 secs,
                 (total_instret as f64 / 1e6) / secs
             );
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
             eprintln!(
                 "JIT: compiled={} execs={} bailouts={}",
                 machine.bus.jit_cache.compiled_blocks,
