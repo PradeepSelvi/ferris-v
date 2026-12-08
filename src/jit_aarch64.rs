@@ -48,6 +48,8 @@ const CC_LS: u8 = 0x9; // unsigned <=
 const CC_GE: u8 = 0xA; // signed >=
 const CC_LT: u8 = 0xB; // signed <
 
+const CC_GT: u8 = 0xC; // signed >
+
 // Shared JitCtx byte offsets (identical to `src/jit.rs`)
 const CTX_CODE_BITMAP: u16 = 16;
 const CTX_DIRTY_BITMAP: u16 = 24;
@@ -80,6 +82,8 @@ const CTX_DIRTY_TRACKING: u16 = 172;
 const CTX_SLOW_STORE: u16 = 173;
 const CTX_PMP_BARE: u16 = 174;
 const CTX_ISA_FLAGS: u16 = 175;
+const CTX_ENABLE_B: u16 = 176;
+const CTX_ENABLE_ZICOND: u16 = 177;
 
 #[derive(Clone, Copy)]
 enum BranchKind {
@@ -867,7 +871,12 @@ pub fn compile_block_aarch64(blk: &DecodedBlock) -> Option<(Vec<u8>, usize)> {
             | DecodedOp::Jal { .. }
             | DecodedOp::Jalr { .. }
             | DecodedOp::Branch { .. } => {}
-            DecodedOp::Op { kind, .. } if kind <= 13 => {}
+            DecodedOp::Op { kind, .. } if kind <= 13 || (18..=36).contains(&kind) => {}
+            DecodedOp::UnaryB {
+                kind: 0 | 1 | 3 | 4 | 6,
+                ..
+            } => {}
+            DecodedOp::ImmB { .. } => {}
             DecodedOp::Load {
                 f3: 0 | 1 | 2 | 4 | 5,
                 ..
@@ -975,6 +984,15 @@ pub fn compile_block_aarch64(blk: &DecodedBlock) -> Option<(Vec<u8>, usize)> {
                 }
             }
             DecodedOp::Op { kind, rd, rs1, rs2 } => {
+                if kind == 35 || kind == 36 {
+                    cb.ldrb_imm(X2, X19, CTX_ENABLE_ZICOND);
+                    let b_zic = cb.emit_cbz32_placeholder(X2);
+                    cb.bail(b_zic, inst_idx, rel_pc);
+                } else if kind >= 18 {
+                    cb.ldrb_imm(X2, X19, CTX_ENABLE_B);
+                    let b_b = cb.emit_cbz32_placeholder(X2);
+                    cb.bail(b_b, inst_idx, rel_pc);
+                }
                 if rd != 0 {
                     cb.load_rv_reg(X0, rs1);
                     cb.load_rv_reg(X1, rs2);
@@ -1014,6 +1032,223 @@ pub fn compile_block_aarch64(blk: &DecodedBlock) -> Option<(Vec<u8>, usize)> {
                         13 => {
                             cb.umull(X0, X0, X1);
                             cb.lsr64_imm(X0, X0, 32);
+                        }
+                        18..=20 => {
+                            // add w0, w1, w0, lsl #(kind - 17)
+                            let sh = (kind - 17) as u32;
+                            cb.emit(
+                                0x0B00_0000
+                                    | (sh << 10)
+                                    | ((X0 as u32) << 16)
+                                    | ((X1 as u32) << 5)
+                                    | (X0 as u32),
+                            );
+                        }
+                        21 => {
+                            // bic w0, w0, w1
+                            cb.emit(
+                                0x0A20_0000
+                                    | ((X1 as u32) << 16)
+                                    | ((X0 as u32) << 5)
+                                    | (X0 as u32),
+                            );
+                        }
+                        22 => {
+                            // orn w0, w0, w1
+                            cb.emit(
+                                0x2A20_0000
+                                    | ((X1 as u32) << 16)
+                                    | ((X0 as u32) << 5)
+                                    | (X0 as u32),
+                            );
+                        }
+                        23 => {
+                            // eon w0, w0, w1
+                            cb.emit(
+                                0x4A20_0000
+                                    | ((X1 as u32) << 16)
+                                    | ((X0 as u32) << 5)
+                                    | (X0 as u32),
+                            );
+                        }
+                        24 => {
+                            cb.cmp32(X0, X1);
+                            cb.emit(
+                                0x1A80_0000
+                                    | ((X1 as u32) << 16)
+                                    | ((CC_LT as u32) << 12)
+                                    | ((X0 as u32) << 5)
+                                    | (X0 as u32),
+                            );
+                        }
+                        25 => {
+                            cb.cmp32(X0, X1);
+                            cb.emit(
+                                0x1A80_0000
+                                    | ((X1 as u32) << 16)
+                                    | ((CC_LO as u32) << 12)
+                                    | ((X0 as u32) << 5)
+                                    | (X0 as u32),
+                            );
+                        }
+                        26 => {
+                            cb.cmp32(X0, X1);
+                            cb.emit(
+                                0x1A80_0000
+                                    | ((X1 as u32) << 16)
+                                    | ((CC_GT as u32) << 12)
+                                    | ((X0 as u32) << 5)
+                                    | (X0 as u32),
+                            );
+                        }
+                        27 => {
+                            cb.cmp32(X0, X1);
+                            cb.emit(
+                                0x1A80_0000
+                                    | ((X1 as u32) << 16)
+                                    | ((CC_HI as u32) << 12)
+                                    | ((X0 as u32) << 5)
+                                    | (X0 as u32),
+                            );
+                        }
+                        28 => {
+                            // sub w1, wzr, w1; rorv w0, w0, w1
+                            cb.emit(
+                                0x4B00_0000
+                                    | ((X1 as u32) << 16)
+                                    | ((XZR as u32) << 5)
+                                    | (X1 as u32),
+                            );
+                            cb.emit(
+                                0x1AC0_2C00
+                                    | ((X1 as u32) << 16)
+                                    | ((X0 as u32) << 5)
+                                    | (X0 as u32),
+                            );
+                        }
+                        29 => {
+                            cb.emit(
+                                0x1AC0_2C00
+                                    | ((X1 as u32) << 16)
+                                    | ((X0 as u32) << 5)
+                                    | (X0 as u32),
+                            );
+                        }
+                        30..=33 => {
+                            cb.ubfx32_low(X1, X1, 5);
+                            cb.mov_u32(X2, 1);
+                            cb.lslv32(X2, X2, X1);
+                            match kind {
+                                30 => cb.emit(
+                                    0x0A20_0000
+                                        | ((X2 as u32) << 16)
+                                        | ((X0 as u32) << 5)
+                                        | (X0 as u32),
+                                ),
+                                31 => {
+                                    cb.tst32(X0, X2);
+                                    cb.cset32(X0, CC_NE);
+                                }
+                                32 => cb.eor32(X0, X0, X2),
+                                33 => cb.orr32(X0, X0, X2),
+                                _ => unreachable!(),
+                            }
+                        }
+                        34 => {
+                            cb.ubfx32_low(X0, X0, 16);
+                        }
+                        35 => {
+                            // cmp w1, wzr; csel w0, wzr, w0, eq
+                            cb.cmp32(X1, XZR);
+                            cb.emit(
+                                0x1A80_0000
+                                    | ((X0 as u32) << 16)
+                                    | ((CC_EQ as u32) << 12)
+                                    | ((XZR as u32) << 5)
+                                    | (X0 as u32),
+                            );
+                        }
+                        36 => {
+                            // cmp w1, wzr; csel w0, wzr, w0, ne
+                            cb.cmp32(X1, XZR);
+                            cb.emit(
+                                0x1A80_0000
+                                    | ((X0 as u32) << 16)
+                                    | ((CC_NE as u32) << 12)
+                                    | ((XZR as u32) << 5)
+                                    | (X0 as u32),
+                            );
+                        }
+                        _ => return None,
+                    }
+                    cb.store_rv_reg(rd, X0);
+                }
+            }
+            DecodedOp::UnaryB { kind, rd, rs1 } => {
+                cb.ldrb_imm(X2, X19, CTX_ENABLE_B);
+                let b_b = cb.emit_cbz32_placeholder(X2);
+                cb.bail(b_b, inst_idx, rel_pc);
+                if rd != 0 {
+                    cb.load_rv_reg(X0, rs1);
+                    match kind {
+                        0 => cb.emit(0x5AC0_1000 | ((X0 as u32) << 5) | (X0 as u32)),
+                        1 => {
+                            cb.emit(0x5AC0_0000 | ((X0 as u32) << 5) | (X0 as u32));
+                            cb.emit(0x5AC0_1000 | ((X0 as u32) << 5) | (X0 as u32));
+                        }
+                        3 => cb.emit(0x1300_1C00 | ((X0 as u32) << 5) | (X0 as u32)),
+                        4 => cb.emit(0x1300_3C00 | ((X0 as u32) << 5) | (X0 as u32)),
+                        6 => cb.emit(0x5AC0_0800 | ((X0 as u32) << 5) | (X0 as u32)),
+                        _ => return None,
+                    }
+                    cb.store_rv_reg(rd, X0);
+                }
+            }
+            DecodedOp::ImmB {
+                kind,
+                rd,
+                rs1,
+                shamt,
+            } => {
+                cb.ldrb_imm(X2, X19, CTX_ENABLE_B);
+                let b_b = cb.emit_cbz32_placeholder(X2);
+                cb.bail(b_b, inst_idx, rel_pc);
+                if rd != 0 {
+                    let s = shamt & 31;
+                    cb.load_rv_reg(X0, rs1);
+                    match kind {
+                        0 => {
+                            if s != 0 {
+                                cb.emit(
+                                    0x1380_0000
+                                        | ((X0 as u32) << 16)
+                                        | ((s as u32) << 10)
+                                        | ((X0 as u32) << 5)
+                                        | (X0 as u32),
+                                );
+                            }
+                        }
+                        1 => {
+                            cb.mov_u32(X1, 1u32 << s);
+                            cb.emit(
+                                0x0A20_0000
+                                    | ((X1 as u32) << 16)
+                                    | ((X0 as u32) << 5)
+                                    | (X0 as u32),
+                            );
+                        }
+                        2 => {
+                            cb.mov_u32(X1, 1u32 << s);
+                            cb.tst32(X0, X1);
+                            cb.cset32(X0, CC_NE);
+                        }
+                        3 => {
+                            cb.mov_u32(X1, 1u32 << s);
+                            cb.eor32(X0, X0, X1);
+                        }
+                        4 => {
+                            cb.mov_u32(X1, 1u32 << s);
+                            cb.orr32(X0, X0, X1);
                         }
                         _ => return None,
                     }

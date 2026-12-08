@@ -66,7 +66,13 @@ mod imp {
         pub pmp_bare_active: u8,             // +174
         pub isa_flags: u8,                   // +175
         pub canon_shift: u8,                 // +176
-        pub _pad: [u8; 7],                   // +177..184
+        pub enable_b: u8,                    // +177
+        pub enable_zicond: u8,               // +178
+        pub _pad: [u8; 5],                   // +179..184
+        pub cov_bitmap: *mut u8,             // +184
+        pub cov_prev_loc: *mut u32,          // +192
+        pub cov_unique_edges: *mut usize,    // +200
+        pub cov_total_edges: *mut u64,       // +208
     }
 
     const CTX_CODE_BITMAP: u16 = 16;
@@ -99,6 +105,12 @@ mod imp {
     const CTX_PMP_BARE: u16 = 174;
     const CTX_ISA_FLAGS: u16 = 175;
     const CTX_CANON_SHIFT: u16 = 176;
+    const CTX_ENABLE_B: u16 = 177;
+    const CTX_ENABLE_ZICOND: u16 = 178;
+    const CTX_COV_BITMAP: u16 = 184;
+    const CTX_COV_PREV: u16 = 192;
+    const CTX_COV_UNIQUE: u16 = 200;
+    const CTX_COV_TOTAL: u16 = 208;
 
     pub type Jit64Fn = unsafe extern "sysv64" fn(*mut Jit64Ctx) -> u32;
 
@@ -576,6 +588,106 @@ mod imp {
             self.emit_ctx_modrm(reg, off);
         }
 
+        // Emits inline `CoverageMap::record_edge` if `CTX_COV_BITMAP != null`.
+        // Expects `to_pc` in `RDI`; reads `from_pc` from `[rbp+CTX_PC] + from_rel_pc`.
+        // Preserves `RDI`; clobbers `RAX, RCX, RDX, R8, R9`.
+        fn emit_cov_edge(&mut self, from_rel_pc: u64) {
+            self.mov_reg64_ctx(R8, CTX_COV_BITMAP);
+            self.code.extend_from_slice(&[0x4D, 0x85, 0xC0]); // test r8, r8
+            let skip_cov = self.jcc_rel32(CC_E);
+
+            self.mov_reg64_ctx(RCX, CTX_PC);
+            self.add_reg64_imm64(RCX, from_rel_pc);
+            // ecx = ((from_pc >> 32) ^ from_pc) as u32
+            self.code.extend_from_slice(&[
+                0x48, 0x89, 0xCA, // mov rdx, rcx
+                0x48, 0xC1, 0xEA, 32, // shr rdx, 32
+                0x31, 0xD1, // xor ecx, edx
+            ]);
+            // eax = ((to_pc >> 32) ^ to_pc) as u32
+            self.code.extend_from_slice(&[
+                0x48, 0x89, 0xF8, // mov rax, rdi
+                0x48, 0x89, 0xC2, // mov rdx, rax
+                0x48, 0xC1, 0xEA, 32, // shr rdx, 32
+                0x31, 0xD0, // xor eax, edx
+            ]);
+            self.code.extend_from_slice(&[0xD1, 0xE8]); // shr eax, 1
+            self.code.extend_from_slice(&[0xC1, 0xE9, 0x02]); // shr ecx, 2
+            self.code.extend_from_slice(&[0x31, 0xC8]); // xor eax, ecx
+
+            self.mov_reg64_ctx(R9, CTX_COV_PREV);
+            self.code.extend_from_slice(&[0x41, 0x8B, 0x09]); // mov ecx, [r9]
+            self.code.extend_from_slice(&[0x89, 0xC2, 0xD1, 0xEA]); // mov edx, eax; shr edx, 1
+            self.code.extend_from_slice(&[0x81, 0xE2]);
+            self.push_u32(0xFFFF);
+            self.code.extend_from_slice(&[0x41, 0x89, 0x11]); // mov [r9], edx
+
+            self.code.extend_from_slice(&[0x31, 0xC8, 0x25]); // xor eax, ecx; and eax, 0xFFFF
+            self.push_u32(0xFFFF);
+            self.code.extend_from_slice(&[0x41, 0x0F, 0xB6, 0x14, 0x00]); // movzx edx, byte [r8+rax]
+            self.code.extend_from_slice(&[0x80, 0xFA, 0xFF]); // cmp dl, 0xFF
+            let skip_inc = self.jcc_rel32(CC_E);
+            self.code.extend_from_slice(&[0x84, 0xD2]); // test dl, dl
+            let not_new = self.jcc_rel32(CC_NE);
+            self.mov_reg64_ctx(R9, CTX_COV_UNIQUE);
+            self.code.extend_from_slice(&[0x49, 0xFF, 0x01]); // inc qword [r9]
+            let not_new_pos = self.pos();
+            self.patch_rel32(not_new, not_new_pos);
+            self.code.extend_from_slice(&[0x41, 0xFE, 0x04, 0x00]); // inc byte [r8+rax]
+            let skip_inc_pos = self.pos();
+            self.patch_rel32(skip_inc, skip_inc_pos);
+
+            self.mov_reg64_ctx(R9, CTX_COV_TOTAL);
+            self.code.extend_from_slice(&[0x49, 0xFF, 0x01]); // inc qword [r9]
+
+            let done = self.pos();
+            self.patch_rel32(skip_cov, done);
+        }
+
+        // Portable SWAR 64-bit popcount of `rax` into `rax` (clobbers `rcx, rdx`).
+        fn emit_swar_cpop64(&mut self) {
+            self.code
+                .extend_from_slice(&[0x48, 0x89, 0xC1, 0x48, 0xD1, 0xE9]); // mov rcx, rax; shr rcx, 1
+            self.mov_reg64_imm64(RDX, 0x5555_5555_5555_5555);
+            self.code
+                .extend_from_slice(&[0x48, 0x21, 0xD1, 0x48, 0x29, 0xC8]); // and rcx, rdx; sub rax, rcx
+            self.mov_reg64_imm64(RCX, 0x3333_3333_3333_3333);
+            self.code.extend_from_slice(&[
+                0x48, 0x89, 0xC2, 0x48, 0xC1, 0xEA, 2, 0x48, 0x21,
+                0xCA, // rdx = (rax>>2)&33..
+                0x48, 0x21, 0xC8, 0x48, 0x01, 0xD0, // rax = (rax&33..)+rdx
+            ]);
+            self.code
+                .extend_from_slice(&[0x48, 0x89, 0xC2, 0x48, 0xC1, 0xEA, 4, 0x48, 0x01, 0xD0]); // rdx=rax>>4; rax+=rdx
+            self.mov_reg64_imm64(RCX, 0x0F0F_0F0F_0F0F_0F0F);
+            self.code.extend_from_slice(&[0x48, 0x21, 0xC8]);
+            self.mov_reg64_imm64(RCX, 0x0101_0101_0101_0101);
+            self.code
+                .extend_from_slice(&[0x48, 0x0F, 0xAF, 0xC1, 0x48, 0xC1, 0xE8, 56]);
+            // imul rax, rcx; shr rax, 56
+        }
+
+        // Portable SWAR 32-bit popcount of `eax` into `eax` (clobbers `rcx, rdx`).
+        fn emit_swar_cpop32(&mut self) {
+            self.code.extend_from_slice(&[0x89, 0xC1, 0xD1, 0xE9]); // mov ecx, eax; shr ecx, 1
+            self.push(0xBA);
+            self.push_u32(0x5555_5555);
+            self.code.extend_from_slice(&[0x21, 0xD1, 0x29, 0xC8]);
+            self.push(0xB9);
+            self.push_u32(0x3333_3333);
+            self.code.extend_from_slice(&[
+                0x89, 0xC2, 0xC1, 0xEA, 2, 0x21, 0xCA, 0x21, 0xC8, 0x01, 0xD0,
+            ]);
+            self.code
+                .extend_from_slice(&[0x89, 0xC2, 0xC1, 0xEA, 4, 0x01, 0xD0]);
+            self.push(0x25);
+            self.push_u32(0x0F0F_0F0F);
+            self.push(0x69);
+            self.push(0xC0);
+            self.push_u32(0x0101_0101);
+            self.code.extend_from_slice(&[0xC1, 0xE8, 24]);
+        }
+
         /// Translates guest VA in `RCX` to RAM byte offset in `RDX` (`0..ram_limit`).
         fn emit_translate_mem(&mut self, size: u32, is_store: bool, idx: u32, rel_pc: u64) {
             if size > 1 {
@@ -727,28 +839,49 @@ mod imp {
                 | DecodedOp64::Branch { .. } => {}
                 DecodedOp64::Load { f3, .. } if f3 <= 6 => {}
                 DecodedOp64::Store { f3, .. } if f3 <= 3 => {}
-                DecodedOp64::OpImm { f3, f6, .. } => match f3 {
+                DecodedOp64::OpImm { f3, f6, f12, .. } => match f3 {
                     0 | 2 | 3 | 4 | 6 | 7 => {}
-                    1 if f6 == 0x00 => {}
-                    5 if f6 == 0x00 || f6 == 0x10 => {}
+                    1 if f6 == 0x00
+                        || matches!(f12, 0x600 | 0x601 | 0x602 | 0x604 | 0x605)
+                        || matches!(f6 & !0x1, 0x0A | 0x12 | 0x1A) => {}
+                    5 if matches!(f6, 0x00 | 0x10 | 0x18)
+                        || (f6 & !0x1) == 0x12
+                        || matches!(f12, 0x287 | 0x6B8) => {}
                     _ => return None,
                 },
-                DecodedOp64::OpImm32 { f3, f6, .. } => match f3 {
+                DecodedOp64::OpImm32 { f3, f6, f12, .. } => match f3 {
                     0 => {}
-                    1 if f6 == 0x00 => {}
-                    5 if f6 == 0x00 || f6 == 0x10 => {}
+                    1 if matches!(f6, 0x00 | 0x02) || matches!(f12, 0x600..=0x602) => {}
+                    5 if matches!(f6, 0x00 | 0x10 | 0x18) => {}
                     _ => return None,
                 },
                 DecodedOp64::Op { f3, f7, .. } => {
-                    if !(matches!(f7, 0x00 | 0x01) || (f7 == 0x20 && (f3 == 0 || f3 == 5))) {
+                    let ok = matches!(
+                        (f7, f3),
+                        (0x00 | 0x01, _)
+                            | (0x20, 0 | 4 | 5 | 6 | 7)
+                            | (0x10, 2 | 4 | 6)
+                            | (0x05, 4..=7)
+                            | (0x30, 1 | 5)
+                            | (0x24, 1 | 5)
+                            | (0x34, 1)
+                            | (0x14, 1)
+                            | (0x07, 5 | 7)
+                    );
+                    if !ok {
                         return None;
                     }
                 }
-                DecodedOp64::Op32 { f3, f7, .. } => {
+                DecodedOp64::Op32 { f3, f7, rs2, .. } => {
                     let ok = matches!(
                         (f7, f3),
-                        (0x00, 0 | 1 | 5) | (0x20, 0 | 5) | (0x01, 0 | 4 | 5 | 6 | 7)
-                    );
+                        (0x00, 0 | 1 | 5)
+                            | (0x20, 0 | 5)
+                            | (0x01, 0 | 4 | 5 | 6 | 7)
+                            | (0x04, 0)
+                            | (0x10, 2 | 4 | 6)
+                            | (0x30, 1 | 5)
+                    ) || (f7 == 0x04 && f3 == 4 && rs2 == 0);
                     if !ok {
                         return None;
                     }
@@ -786,12 +919,17 @@ mod imp {
                 DecodedOp64::OpImm {
                     f3,
                     f6,
+                    f12,
                     rd,
                     rs1,
                     imm,
                     shamt,
-                    ..
                 } => {
+                    let is_b = (f3 == 1 && f6 != 0x00) || (f3 == 5 && f6 != 0x00 && f6 != 0x10);
+                    if is_b {
+                        cb.cmp_ctx_u8_zero(CTX_ENABLE_B);
+                        cb.bail_jcc(CC_E, idx_u32, rel_pc);
+                    }
                     if rd != 0 {
                         cb.load_reg64(RAX, rs1);
                         match f3 {
@@ -820,18 +958,116 @@ mod imp {
                                 cb.mov_reg64_imm64(RCX, imm);
                                 cb.code.extend_from_slice(&[0x48, 0x21, 0xC8]);
                             }
-                            1 => {
+                            1 if f6 == 0x00 => {
                                 let s = (shamt & 63) as u8;
                                 if s != 0 {
                                     cb.code.extend_from_slice(&[0x48, 0xC1, 0xE0, s]);
                                 }
                             }
-                            5 => {
+                            1 if f12 == 0x600 => {
+                                cb.code.extend_from_slice(&[0x48, 0x85, 0xC0]);
+                                let nz = cb.jcc_rel32(CC_NE);
+                                cb.code.extend_from_slice(&[0xB8, 64, 0, 0, 0]);
+                                let done = cb.jmp_rel32();
+                                let nzp = cb.pos();
+                                cb.patch_rel32(nz, nzp);
+                                cb.code
+                                    .extend_from_slice(&[0x48, 0x0F, 0xBD, 0xC0, 0x83, 0xF0, 63]);
+                                let dp = cb.pos();
+                                cb.patch_rel32(done, dp);
+                            }
+                            1 if f12 == 0x601 => {
+                                cb.code.extend_from_slice(&[0x48, 0x85, 0xC0]);
+                                let nz = cb.jcc_rel32(CC_NE);
+                                cb.code.extend_from_slice(&[0xB8, 64, 0, 0, 0]);
+                                let done = cb.jmp_rel32();
+                                let nzp = cb.pos();
+                                cb.patch_rel32(nz, nzp);
+                                cb.code.extend_from_slice(&[0x48, 0x0F, 0xBC, 0xC0]);
+                                let dp = cb.pos();
+                                cb.patch_rel32(done, dp);
+                            }
+                            1 if f12 == 0x602 => cb.emit_swar_cpop64(),
+                            1 if f12 == 0x604 => {
+                                cb.code.extend_from_slice(&[0x48, 0x0F, 0xBE, 0xC0]);
+                            }
+                            1 if f12 == 0x605 => {
+                                cb.code.extend_from_slice(&[0x48, 0x0F, 0xBF, 0xC0]);
+                            }
+                            1 if (f6 & !0x1) == 0x0A => {
+                                cb.code.extend_from_slice(&[
+                                    0x48,
+                                    0x0F,
+                                    0xBA,
+                                    0xE8,
+                                    (shamt & 63) as u8,
+                                ]);
+                            }
+                            1 if (f6 & !0x1) == 0x12 => {
+                                cb.code.extend_from_slice(&[
+                                    0x48,
+                                    0x0F,
+                                    0xBA,
+                                    0xF0,
+                                    (shamt & 63) as u8,
+                                ]);
+                            }
+                            1 if (f6 & !0x1) == 0x1A => {
+                                cb.code.extend_from_slice(&[
+                                    0x48,
+                                    0x0F,
+                                    0xBA,
+                                    0xF8,
+                                    (shamt & 63) as u8,
+                                ]);
+                            }
+                            5 if f6 == 0x00 || f6 == 0x10 => {
                                 let s = (shamt & 63) as u8;
                                 if s != 0 {
                                     let ext = if f6 == 0x10 { 0xF8 } else { 0xE8 };
                                     cb.code.extend_from_slice(&[0x48, 0xC1, ext, s]);
                                 }
+                            }
+                            5 if f6 == 0x18 => {
+                                let s = (shamt & 63) as u8;
+                                if s != 0 {
+                                    cb.code.extend_from_slice(&[0x48, 0xC1, 0xC8, s]);
+                                }
+                            }
+                            5 if (f6 & !0x1) == 0x12 => {
+                                cb.code.extend_from_slice(&[
+                                    0x48,
+                                    0x0F,
+                                    0xBA,
+                                    0xE0,
+                                    (shamt & 63) as u8,
+                                    0x0F,
+                                    0x92,
+                                    0xC0,
+                                    0x0F,
+                                    0xB6,
+                                    0xC0,
+                                ]);
+                            }
+                            5 if f12 == 0x287 => {
+                                // orc.b64 SWAR
+                                cb.mov_reg64_imm64(RCX, 0x7F7F_7F7F_7F7F_7F7F);
+                                cb.code.extend_from_slice(&[
+                                    0x48, 0x89, 0xC2, // mov rdx, rax
+                                    0x48, 0x21, 0xCA, // and rdx, rcx
+                                    0x48, 0x01, 0xCA, // add rdx, rcx
+                                    0x48, 0x09, 0xD0, // or rax, rdx
+                                ]);
+                                cb.mov_reg64_imm64(RCX, 0x8080_8080_8080_8080);
+                                cb.code.extend_from_slice(&[
+                                    0x48, 0x21, 0xC8, // and rax, rcx
+                                    0x48, 0xC1, 0xE8, 7, // shr rax, 7
+                                    0x48, 0x69, 0xC0, 0xFF, 0x00, 0x00,
+                                    0x00, // imul rax, rax, 255
+                                ]);
+                            }
+                            5 if f12 == 0x6B8 => {
+                                cb.code.extend_from_slice(&[0x48, 0x0F, 0xC8]);
                             }
                             _ => unreachable!(),
                         }
@@ -841,14 +1077,20 @@ mod imp {
                 DecodedOp64::OpImm32 {
                     f3,
                     f6,
+                    f12,
                     rd,
                     rs1,
                     imm,
                     shamt,
-                    ..
                 } => {
+                    let is_b = (f3 == 1 && f6 != 0x00) || (f3 == 5 && f6 != 0x00 && f6 != 0x10);
+                    if is_b {
+                        cb.cmp_ctx_u8_zero(CTX_ENABLE_B);
+                        cb.bail_jcc(CC_E, idx_u32, rel_pc);
+                    }
                     if rd != 0 {
                         cb.load_reg64(RAX, rs1);
+                        let mut skip_sext = false;
                         match f3 {
                             0 => {
                                 if imm != 0 {
@@ -856,22 +1098,68 @@ mod imp {
                                     cb.push_i32(imm);
                                 }
                             }
-                            1 => {
+                            1 if f6 == 0x00 => {
                                 let s = (shamt & 31) as u8;
                                 if s != 0 {
                                     cb.code.extend_from_slice(&[0xC1, 0xE0, s]);
                                 }
                             }
-                            5 => {
+                            1 if f6 == 0x02 => {
+                                // slli.uw: zero-extend low 32 then shift left by f12 & 0x3F
+                                cb.code.extend_from_slice(&[0x89, 0xC0]);
+                                let s = (f12 & 0x3F) as u8;
+                                if s != 0 {
+                                    cb.code.extend_from_slice(&[0x48, 0xC1, 0xE0, s]);
+                                }
+                                skip_sext = true;
+                            }
+                            1 if f12 == 0x600 => {
+                                cb.code.extend_from_slice(&[0x85, 0xC0]);
+                                let nz = cb.jcc_rel32(CC_NE);
+                                cb.code.extend_from_slice(&[0xB8, 32, 0, 0, 0]);
+                                let done = cb.jmp_rel32();
+                                let nzp = cb.pos();
+                                cb.patch_rel32(nz, nzp);
+                                cb.code
+                                    .extend_from_slice(&[0x0F, 0xBD, 0xC0, 0x83, 0xF0, 31]);
+                                let dp = cb.pos();
+                                cb.patch_rel32(done, dp);
+                                skip_sext = true;
+                            }
+                            1 if f12 == 0x601 => {
+                                cb.code.extend_from_slice(&[0x85, 0xC0]);
+                                let nz = cb.jcc_rel32(CC_NE);
+                                cb.code.extend_from_slice(&[0xB8, 32, 0, 0, 0]);
+                                let done = cb.jmp_rel32();
+                                let nzp = cb.pos();
+                                cb.patch_rel32(nz, nzp);
+                                cb.code.extend_from_slice(&[0x0F, 0xBC, 0xC0]);
+                                let dp = cb.pos();
+                                cb.patch_rel32(done, dp);
+                                skip_sext = true;
+                            }
+                            1 if f12 == 0x602 => {
+                                cb.emit_swar_cpop32();
+                                skip_sext = true;
+                            }
+                            5 if f6 == 0x00 || f6 == 0x10 => {
                                 let s = (shamt & 31) as u8;
                                 if s != 0 {
                                     let ext = if f6 == 0x10 { 0xF8 } else { 0xE8 };
                                     cb.code.extend_from_slice(&[0xC1, ext, s]);
                                 }
                             }
+                            5 if f6 == 0x18 => {
+                                let s = (shamt & 31) as u8;
+                                if s != 0 {
+                                    cb.code.extend_from_slice(&[0xC1, 0xC8, s]);
+                                }
+                            }
                             _ => unreachable!(),
                         }
-                        cb.code.extend_from_slice(&[0x48, 0x63, 0xC0]); // movsxd rax, eax
+                        if !skip_sext {
+                            cb.code.extend_from_slice(&[0x48, 0x63, 0xC0]); // movsxd rax, eax
+                        }
                         cb.store_reg64(rd, RAX);
                     }
                 }
@@ -882,6 +1170,13 @@ mod imp {
                     rs1,
                     rs2,
                 } => {
+                    if f7 == 0x07 {
+                        cb.cmp_ctx_u8_zero(CTX_ENABLE_ZICOND);
+                        cb.bail_jcc(CC_E, idx_u32, rel_pc);
+                    } else if !matches!(f7, 0x00 | 0x01) && !(f7 == 0x20 && (f3 == 0 || f3 == 5)) {
+                        cb.cmp_ctx_u8_zero(CTX_ENABLE_B);
+                        cb.bail_jcc(CC_E, idx_u32, rel_pc);
+                    }
                     if rd != 0 {
                         cb.load_reg64(RAX, rs1);
                         cb.load_reg64(RCX, rs2);
@@ -981,6 +1276,67 @@ mod imp {
                                 let end_p = cb.pos();
                                 cb.patch_rel32(ok_d, end_p);
                             }
+                            (0x10, 2) => cb.code.extend_from_slice(&[0x48, 0x8D, 0x04, 0x41]), // sh1add
+                            (0x10, 4) => cb.code.extend_from_slice(&[0x48, 0x8D, 0x04, 0x81]), // sh2add
+                            (0x10, 6) => cb.code.extend_from_slice(&[0x48, 0x8D, 0x04, 0xC1]), // sh3add
+                            (0x20, 7) => {
+                                cb.code
+                                    .extend_from_slice(&[0x48, 0xF7, 0xD1, 0x48, 0x21, 0xC8]);
+                            }
+                            (0x20, 6) => {
+                                cb.code
+                                    .extend_from_slice(&[0x48, 0xF7, 0xD1, 0x48, 0x09, 0xC8]);
+                            }
+                            (0x20, 4) => {
+                                cb.code
+                                    .extend_from_slice(&[0x48, 0x31, 0xC8, 0x48, 0xF7, 0xD0]);
+                            }
+                            (0x05, 4) => {
+                                cb.code
+                                    .extend_from_slice(&[0x48, 0x39, 0xC8, 0x48, 0x0F, 0x4F, 0xC1]);
+                            }
+                            (0x05, 5) => {
+                                cb.code
+                                    .extend_from_slice(&[0x48, 0x39, 0xC8, 0x48, 0x0F, 0x47, 0xC1]);
+                            }
+                            (0x05, 6) => {
+                                cb.code
+                                    .extend_from_slice(&[0x48, 0x39, 0xC8, 0x48, 0x0F, 0x4C, 0xC1]);
+                            }
+                            (0x05, 7) => {
+                                cb.code
+                                    .extend_from_slice(&[0x48, 0x39, 0xC8, 0x48, 0x0F, 0x42, 0xC1]);
+                            }
+                            (0x30, 1) => cb.code.extend_from_slice(&[0x48, 0xD3, 0xC0]),
+                            (0x30, 5) => cb.code.extend_from_slice(&[0x48, 0xD3, 0xC8]),
+                            (0x24, 1) => {
+                                cb.code
+                                    .extend_from_slice(&[0x83, 0xE1, 63, 0x48, 0x0F, 0xB3, 0xC8]);
+                            }
+                            (0x24, 5) => {
+                                cb.code.extend_from_slice(&[
+                                    0x83, 0xE1, 63, 0x48, 0x0F, 0xA3, 0xC8, 0x0F, 0x92, 0xC0, 0x0F,
+                                    0xB6, 0xC0,
+                                ]);
+                            }
+                            (0x34, 1) => {
+                                cb.code
+                                    .extend_from_slice(&[0x83, 0xE1, 63, 0x48, 0x0F, 0xBB, 0xC8]);
+                            }
+                            (0x14, 1) => {
+                                cb.code
+                                    .extend_from_slice(&[0x83, 0xE1, 63, 0x48, 0x0F, 0xAB, 0xC8]);
+                            }
+                            (0x07, 5) => {
+                                cb.code.extend_from_slice(&[
+                                    0x31, 0xD2, 0x48, 0x85, 0xC9, 0x48, 0x0F, 0x44, 0xC2,
+                                ]);
+                            }
+                            (0x07, 7) => {
+                                cb.code.extend_from_slice(&[
+                                    0x31, 0xD2, 0x48, 0x85, 0xC9, 0x48, 0x0F, 0x45, 0xC2,
+                                ]);
+                            }
                             _ => return None,
                         }
                         cb.store_reg64(rd, RAX);
@@ -993,9 +1349,15 @@ mod imp {
                     rs1,
                     rs2,
                 } => {
+                    let is_b = matches!(f7, 0x04 | 0x10 | 0x30);
+                    if is_b {
+                        cb.cmp_ctx_u8_zero(CTX_ENABLE_B);
+                        cb.bail_jcc(CC_E, idx_u32, rel_pc);
+                    }
                     if rd != 0 {
                         cb.load_reg64(RAX, rs1);
                         cb.load_reg64(RCX, rs2);
+                        let mut skip_sext = false;
                         match (f7, f3) {
                             (0x00, 0) => cb.code.extend_from_slice(&[0x01, 0xC8]),
                             (0x20, 0) => cb.code.extend_from_slice(&[0x29, 0xC8]),
@@ -1052,9 +1414,36 @@ mod imp {
                                 let end_p = cb.pos();
                                 cb.patch_rel32(ok_d, end_p);
                             }
+                            (0x04, 0) => {
+                                cb.code.extend_from_slice(&[0x89, 0xC0, 0x48, 0x01, 0xC8]);
+                                skip_sext = true;
+                            }
+                            (0x04, 4) => {
+                                cb.code.extend_from_slice(&[0x0F, 0xB7, 0xC0]);
+                                skip_sext = true;
+                            }
+                            (0x10, 2) => {
+                                cb.code
+                                    .extend_from_slice(&[0x89, 0xC0, 0x48, 0x8D, 0x04, 0x41]);
+                                skip_sext = true;
+                            }
+                            (0x10, 4) => {
+                                cb.code
+                                    .extend_from_slice(&[0x89, 0xC0, 0x48, 0x8D, 0x04, 0x81]);
+                                skip_sext = true;
+                            }
+                            (0x10, 6) => {
+                                cb.code
+                                    .extend_from_slice(&[0x89, 0xC0, 0x48, 0x8D, 0x04, 0xC1]);
+                                skip_sext = true;
+                            }
+                            (0x30, 1) => cb.code.extend_from_slice(&[0xD3, 0xC0]),
+                            (0x30, 5) => cb.code.extend_from_slice(&[0xD3, 0xC8]),
                             _ => return None,
                         }
-                        cb.code.extend_from_slice(&[0x48, 0x63, 0xC0]); // movsxd rax, eax
+                        if !skip_sext {
+                            cb.code.extend_from_slice(&[0x48, 0x63, 0xC0]); // movsxd rax, eax
+                        }
                         cb.store_reg64(rd, RAX);
                     }
                 }
@@ -1123,6 +1512,7 @@ mod imp {
                     cb.code
                         .extend_from_slice(&[0x40, 0xF6, 0xC7, align_err_mask]);
                     cb.bail_jcc(CC_NE, idx_u32, rel_pc);
+                    cb.emit_cov_edge(rel_pc);
                     cb.mov_ctx_reg64(CTX_PC, RDI);
                     cb.add_ctx_u32(CTX_EXECUTED, idx_u32 + 1);
                     ended_with_terminator = true;
@@ -1140,6 +1530,7 @@ mod imp {
                         cb.add_reg64_imm64(RDX, rel_pc.wrapping_add(inst_len));
                         cb.store_reg64(rd, RDX);
                     }
+                    cb.emit_cov_edge(rel_pc);
                     cb.mov_ctx_reg64(CTX_PC, RDI);
                     cb.add_ctx_u32(CTX_EXECUTED, idx_u32 + 1);
                     ended_with_terminator = true;
@@ -1165,8 +1556,11 @@ mod imp {
                     cb.code.extend_from_slice(&[0x48, 0x39, 0xC8]); // cmp rax, rcx
                     let j_taken = cb.jcc_rel32(cc);
 
-                    // Not taken
-                    cb.add_ctx_u64(CTX_PC, rel_pc.wrapping_add(inst_len));
+                    // Not taken -> fallthrough
+                    cb.mov_reg64_ctx(RDI, CTX_PC);
+                    cb.add_reg64_imm64(RDI, rel_pc.wrapping_add(inst_len));
+                    cb.emit_cov_edge(rel_pc);
+                    cb.mov_ctx_reg64(CTX_PC, RDI);
                     cb.add_ctx_u32(CTX_EXECUTED, idx_u32 + 1);
                     let j_nt_done = cb.jmp_rel32();
 
@@ -1177,6 +1571,7 @@ mod imp {
                     cb.code
                         .extend_from_slice(&[0x40, 0xF6, 0xC7, align_err_mask]);
                     cb.bail_jcc(CC_NE, idx_u32, rel_pc);
+                    cb.emit_cov_edge(rel_pc);
                     cb.mov_ctx_reg64(CTX_PC, RDI);
                     cb.add_ctx_u32(CTX_EXECUTED, idx_u32 + 1);
 

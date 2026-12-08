@@ -9,7 +9,7 @@ use crate::csr64::{
     MSTATUS_TSR, MSTATUS_TVM, MSTATUS_TW,
 };
 use crate::decode;
-use crate::ext::CoverageMap;
+use crate::ext::{CmpLog, CmpOp, CoverageMap};
 use crate::fpu;
 use crate::mmu::AccessType;
 use crate::mmu64::Mmu64;
@@ -239,6 +239,7 @@ pub struct Hart64 {
     pub hit_watchpoint: Option<(u8, u64)>,
     pub coverage: Option<CoverageMap>,
     pub profiler: Option<CallProfiler>,
+    pub cmp_log: Option<Box<CmpLog>>,
     poll_tick: u8,
     icache: Vec<CachedInst64>,
     block_cache: Vec<DecodedBlock64>,
@@ -274,12 +275,23 @@ impl Hart64 {
             hit_watchpoint: None,
             coverage: None,
             profiler: None,
+            cmp_log: None,
             poll_tick: 0,
             icache: vec![CachedInst64::default(); ICACHE_SIZE],
             block_cache: vec![DecodedBlock64::empty(); BLOCK_CACHE_SIZE],
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             jit64: crate::jit64::Jit64Cache::new(BLOCK_CACHE_SIZE),
         }
+    }
+
+    #[inline]
+    pub fn poll_tick_raw(&self) -> u8 {
+        self.poll_tick
+    }
+
+    #[inline]
+    pub fn set_poll_tick_raw(&mut self, v: u8) {
+        self.poll_tick = v;
     }
 
     #[inline(always)]
@@ -1027,7 +1039,7 @@ impl Hart64 {
             }
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             if self.profiler.is_none()
-                && self.coverage.is_none()
+                && self.cmp_log.is_none()
                 && (budget - executed) >= (self.block_cache[slot].len as usize)
             {
                 let compiled = self.jit64.get_or_compile(slot, &self.block_cache[slot]);
@@ -1054,6 +1066,22 @@ impl Hart64 {
                             self.csr.satp,
                         );
                     let canon_shift = canon_load.max(canon_store).max(canon_fetch);
+                    let (cov_bitmap, cov_prev_loc, cov_unique_edges, cov_total_edges) =
+                        if let Some(cov) = self.coverage.as_mut() {
+                            (
+                                cov.bitmap.as_mut_ptr(),
+                                &mut cov.prev_loc as *mut u32,
+                                &mut cov.unique_edges as *mut usize,
+                                &mut cov.total_edges as *mut u64,
+                            )
+                        } else {
+                            (
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                            )
+                        };
                     let mut host64 = crate::jit64::JitHost64 {
                         mmu: &mut self.mmu as *mut Mmu64,
                         ram_ptr: bus.ram.as_mut_ptr(),
@@ -1101,7 +1129,13 @@ impl Hart64 {
                         pmp_bare_active: self.csr.pmp.is_active() as u8,
                         isa_flags,
                         canon_shift,
-                        _pad: [0; 7],
+                        enable_b: self.enable_b as u8,
+                        enable_zicond: self.enable_zicond as u8,
+                        _pad: [0; 5],
+                        cov_bitmap,
+                        cov_prev_loc,
+                        cov_unique_edges,
+                        cov_total_edges,
                     };
                     // SAFETY: `func` was emitted into W^X slab matching `Jit64Ctx` layout & Sv39/48 checks.
                     let exit_idx = unsafe { func(&mut jctx) };
@@ -1331,6 +1365,23 @@ impl Hart64 {
                     7 => a >= b,
                     _ => return Err(Trap64::IllegalInstruction(ir as u64)),
                 };
+                if let Some(cmp) = &mut self.cmp_log {
+                    let cop = match f3 {
+                        0 => CmpOp::Eq,
+                        1 => CmpOp::Ne,
+                        4 => CmpOp::LtS,
+                        5 => CmpOp::GeS,
+                        6 => CmpOp::LtU,
+                        _ => CmpOp::GeU,
+                    };
+                    cmp.record(
+                        ((self.pc >> 32) as u32) ^ (self.pc as u32),
+                        cop,
+                        a as u32,
+                        b as u32,
+                        taken,
+                    );
+                }
                 let dst = if taken {
                     let t = self.pc.wrapping_add(offset);
                     if (self.csr.misa & MISA_BIT_C) == 0 && (t & 2) != 0 {
@@ -2521,6 +2572,12 @@ impl Machine64 {
         for h in &mut self.harts {
             h.set_enable_zicond(enable);
         }
+    }
+
+    pub fn should_stop(&self) -> bool {
+        self.harts.iter().all(|h| h.halted)
+            || self.bus.tohost_value64.is_some()
+            || self.bus.syscon_action.is_some()
     }
 
     pub fn step_hart(&mut self, hart_id: usize) {

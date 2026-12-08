@@ -5557,3 +5557,377 @@ fn phase_k_aarch64_pinned_regs_codegen_parity() {
     ]);
     assert_eq!(last_w, 0xD65F_03C0); // RET
 }
+
+#[test]
+fn phase_l_jit64_bitmanip_zicond_and_in_jit_coverage_parity() {
+    use rv32ima_rs::cpu64::Machine64;
+    use rv32ima_rs::ext::CoverageMap;
+
+    let mut prog: Vec<u32> = vec![
+        // Initial operands via 32-bit sign-extended immediates / small positive seeds:
+        // x10 (a0) = 0x1234_5678, x11 (a1) = 0x8000_0001 (negative i64), x12 (a2) = 5 (shift/bit)
+        enc_u(0x1234_5000, 10, 0x37),    // lui a0, 0x12345
+        enc_i(0x678, 10, 0x0, 10, 0x13), // addi a0, a0, 0x678
+        enc_u(0x8000_0000, 11, 0x37),    // lui a1, 0x80000 -> sign-extended negative i64
+        enc_i(1, 11, 0x0, 11, 0x13),     // addi a1, a1, 1
+        enc_i(5, 0, 0x0, 12, 0x13),      // li a2, 5
+        enc_i(40, 0, 0x0, 20, 0x13),     // li s4, 40 iterations (> HOT_THRESHOLD)
+    ];
+
+    let loop_idx = prog.len();
+    // Zba 64 & .uw
+    prog.push(enc_r(0x10, 11, 10, 0x2, 13, 0x33)); // sh1add a3, a0, a1
+    prog.push(enc_r(0x10, 11, 10, 0x4, 14, 0x33)); // sh2add a4, a0, a1
+    prog.push(enc_r(0x10, 11, 10, 0x6, 15, 0x33)); // sh3add a5, a0, a1
+    prog.push(enc_r(0x04, 11, 13, 0x0, 13, 0x3B)); // add.uw a3, a3, a1
+    prog.push(enc_r(0x10, 11, 14, 0x4, 14, 0x3B)); // sh2add.uw a4, a4, a1
+    prog.push(enc_r(0x04, 0, 15, 0x4, 15, 0x3B)); // zext.h a5, a5 (RV64)
+    prog.push(enc_i((0x02 << 6) | 7, 13, 0x1, 13, 0x1B)); // slli.uw a3, a3, 7
+
+    // Zbb unary & binary & 32w
+    prog.push(enc_i(0x600, 10, 0x1, 16, 0x13)); // clz a6, a0
+    prog.push(enc_i(0x601, 11, 0x1, 17, 0x13)); // ctz a7, a1
+    prog.push(enc_i(0x602, 13, 0x1, 18, 0x13)); // cpop s2, a3
+    prog.push(enc_i(0x604, 18, 0x1, 18, 0x13)); // sext.b s2, s2
+    prog.push(enc_i(0x605, 14, 0x1, 14, 0x13)); // sext.h a4, a4
+    prog.push(enc_i(0x287, 13, 0x5, 19, 0x13)); // orc.b s3, a3
+    prog.push(enc_i(0x6B8, 19, 0x5, 19, 0x13)); // rev8 s3, s3
+    prog.push(enc_i(0x600, 10, 0x1, 21, 0x1B)); // clzw s5, a0
+    prog.push(enc_i(0x601, 11, 0x1, 22, 0x1B)); // ctzw s6, a1
+    prog.push(enc_i(0x602, 13, 0x1, 23, 0x1B)); // cpopw s7, a3
+    prog.push(enc_i((0x18 << 6) | 9, 23, 0x5, 23, 0x1B)); // roriw s7, s7, 9
+    prog.push(enc_r(0x20, 15, 19, 0x7, 19, 0x33)); // andn s3, s3, a5
+    prog.push(enc_r(0x20, 14, 19, 0x6, 19, 0x33)); // orn s3, s3, a4
+    prog.push(enc_r(0x20, 16, 19, 0x4, 19, 0x33)); // xnor s3, s3, a6
+    prog.push(enc_r(0x05, 11, 10, 0x4, 24, 0x33)); // min s8, a0, a1
+    prog.push(enc_r(0x05, 11, 10, 0x6, 25, 0x33)); // max s9, a0, a1
+    prog.push(enc_r(0x05, 11, 10, 0x5, 26, 0x33)); // minu s10, a0, a1
+    prog.push(enc_r(0x05, 11, 10, 0x7, 27, 0x33)); // maxu s11, a0, a1
+    prog.push(enc_r(0x30, 12, 13, 0x1, 13, 0x33)); // rol a3, a3, a2
+    prog.push(enc_r(0x30, 12, 14, 0x5, 14, 0x3B)); // rorw a4, a4, a2
+
+    // Zbs + Zicond + loop branch
+    prog.push(enc_i((0x0A << 6) | 39, 24, 0x1, 24, 0x13)); // bseti s8, s8, 39
+    prog.push(enc_r(0x24, 12, 24, 0x5, 28, 0x33)); // bext t3, s8, a2
+    prog.push(enc_r(0x34, 12, 24, 0x1, 24, 0x33)); // binv s8, s8, a2
+    prog.push(enc_r(0x07, 28, 25, 0x5, 29, 0x33)); // czero.eqz t4, s9, t3
+    prog.push(enc_r(0x07, 28, 25, 0x7, 30, 0x33)); // czero.nez t5, s9, t3
+
+    prog.push(enc_i(1, 10, 0x0, 10, 0x13)); // addi a0, a0, 1 (mutate across iters)
+    prog.push(enc_i(-1, 20, 0x0, 20, 0x13)); // addi s4, s4, -1
+    let back_off = -(((prog.len() - loop_idx) * 4) as i32);
+    prog.push(enc_b(back_off, 0, 20, 0x1)); // bne s4, x0, loop
+    prog.push(enc_j(0, 0)); // halt `j .`
+    let end_pc = RAM_BASE as u64 + ((prog.len() - 1) * 4) as u64;
+
+    let run_variant = |no_cache: bool| {
+        let mut bus = Bus::with_ram_size(1024 * 1024, Uart8250::new_headless(None, None));
+        for (i, w) in prog.iter().enumerate() {
+            bus.write32(RAM_BASE + (i as u32) * 4, *w).unwrap();
+        }
+        let mut m = Machine64::new(bus, 1);
+        m.set_enable_b(true);
+        m.set_enable_zicond(true);
+        m.harts[0].no_cache = no_cache;
+        m.harts[0].coverage = Some(CoverageMap::new());
+        m.harts[0].pc = RAM_BASE as u64;
+        for _ in 0..40 {
+            if m.harts[0].pc == end_pc {
+                break;
+            }
+            m.run_round(1024);
+        }
+        m
+    };
+
+    let m_ref = run_variant(true);
+    let m_fast = run_variant(false);
+    assert_eq!(m_ref.harts[0].pc, end_pc);
+    assert_eq!(m_fast.harts[0].pc, end_pc);
+    assert_eq!(
+        m_ref.harts[0].regs, m_fast.harts[0].regs,
+        "JIT64 Zba/Zbb/Zbs/Zicond register mismatch against interpreter"
+    );
+    let c_ref = m_ref.harts[0].coverage.as_ref().unwrap();
+    let c_fast = m_fast.harts[0].coverage.as_ref().unwrap();
+    assert!(c_ref.unique_edges > 0 && c_ref.total_edges >= 40);
+    assert_eq!(c_ref.unique_edges, c_fast.unique_edges);
+    assert_eq!(c_ref.total_edges, c_fast.total_edges);
+    assert_eq!(c_ref.prev_loc, c_fast.prev_loc);
+    assert_eq!(c_ref.bitmap, c_fast.bitmap);
+
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    {
+        assert!(m_fast.harts[0].jit64.compiled_blocks > 0);
+        assert!(m_fast.harts[0].jit64.jit_execs > 0);
+    }
+
+    // Verify disabled Zbb/Zicond inside hot JIT64 block cleanly traps with IllegalInstruction
+    let mut tbus = Bus::with_ram_size(512 * 1024, Uart8250::new_headless(None, None));
+    tbus.write32(RAM_BASE, enc_i(0x600, 10, 0x1, 11, 0x13))
+        .unwrap(); // clz (requires B)
+    let mut tm = Machine64::new(tbus, 1);
+    tm.harts[0].csr.mtvec = RAM_BASE as u64 + 0x100;
+    tm.harts[0].pc = RAM_BASE as u64;
+    tm.run_round(4);
+    assert_eq!(tm.harts[0].csr.mcause, 2);
+}
+
+#[test]
+fn phase_l_rv64_cow_snapshot64_and_parallel_cmplog_fuzzer() {
+    use rv32ima_rs::cow_snap::CowSnapshot64;
+    use rv32ima_rs::cpu64::Machine64;
+    use rv32ima_rs::fuzz::{FuzzConfig, FuzzOutcome, FuzzerEngine64};
+    use rv32ima_rs::snapshot;
+
+    // 1. CowSnapshot64 dirty-page reset parity
+    let mut cbus = Bus::with_ram_size(1024 * 1024, Uart8250::new_headless(None, None));
+    let test_pa = RAM_BASE + 0x3000;
+    cbus.write64(test_pa as u64, 0x1122_3344_5566_7788).unwrap();
+    let mut cm = Machine64::new(cbus, 1);
+    cm.harts[0].regs[5] = 0xCAFE_BABE_1234_5678;
+    let snap64 = CowSnapshot64::capture_machine(&mut cm);
+
+    cm.harts[0].regs[5] = 0x9999;
+    cm.bus
+        .write64(test_pa as u64, 0xDEAD_BEEF_0000_0001)
+        .unwrap();
+    assert_eq!(CowSnapshot64::dirty_page_count(&cm.bus), 1);
+    let restored = snap64.restore_machine(&mut cm);
+    assert_eq!(restored, 1);
+    assert_eq!(cm.harts[0].regs[5], 0xCAFE_BABE_1234_5678);
+    assert_eq!(
+        cm.bus.read64(test_pa as u64).unwrap(),
+        0x1122_3344_5566_7788
+    );
+
+    // 2. Multi-core FuzzerEngine64 with CmpLog + FVSNAP04 crash bundle
+    let tmp_dir =
+        std::env::temp_dir().join(format!("ferris_phase_l_fuzz64_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    let mut bus = Bus::with_ram_size(1024 * 1024, Uart8250::new_headless(None, None));
+    let in_addr = RAM_BASE + 0x2000;
+    // RV64 harness: lw t0, 0(a0); lui t1, 0x13370; addi t1, t1, 0x421; bne t0, t1, +8; ebreak; nop
+    let code = [
+        enc_i(0, 10, 0x2, 5, 0x03),     // lw t0, 0(a0)
+        enc_u(0x1337_0000u32, 6, 0x37), // lui t1, 0x13370
+        enc_i(0x421, 6, 0x0, 6, 0x13),  // addi t1, t1, 0x421 -> 0x13370421
+        enc_b(8, 6, 5, 0x1),            // bne t0, t1, +8
+        0x0010_0073u32,                 // ebreak
+        enc_i(0, 0, 0x0, 0, 0x13),      // stop_pc (0x14)
+    ];
+    for (idx, w) in code.iter().enumerate() {
+        bus.write32(RAM_BASE + (idx as u32) * 4, *w).unwrap();
+    }
+
+    let mut machine = Machine64::new(bus, 1);
+    machine.harts[0].pc = RAM_BASE as u64;
+    machine.harts[0].regs[10] = in_addr as u64;
+
+    let cfg = FuzzConfig {
+        ram_addr: Some(in_addr),
+        ram_addr64: Some(in_addr as u64),
+        stop_pc: Some(RAM_BASE + 0x14),
+        stop_pc64: Some(RAM_BASE as u64 + 0x14),
+        max_input_len: 4,
+        max_steps: 100,
+        iterations: Some(200),
+        seed: 99,
+        jobs: 2,
+        out_dir: Some(tmp_dir.clone()),
+        ..Default::default()
+    };
+    let mut engine = FuzzerEngine64::new(&mut machine, cfg, vec![vec![0u8; 4]]).unwrap();
+    let ok = engine.run_one(&mut machine, &0u32.to_le_bytes());
+    assert!(matches!(ok, FuzzOutcome::Ok { .. }));
+    let stats = engine.run_parallel(&mut machine, 2, None);
+
+    assert!(
+        stats.unique_crashes >= 1,
+        "expected RV64 fuzzer to crack magic"
+    );
+    assert!(snapshot::is_rv64_snapshot(tmp_dir.join("baseline.snap")));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn phase_l_rv64_ui_cow_profiler_and_live_fuzzer() {
+    use rv32ima_rs::cpu64::Machine64;
+    use rv32ima_rs::fuzz::FuzzConfig;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::thread;
+
+    let tmp_dir = std::env::temp_dir().join(format!("ferris_phase_l_ui64_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    let mut bus = Bus::with_ram_size(1024 * 1024, Uart8250::new_headless(None, None));
+    let in_addr = RAM_BASE + 0x2000;
+    // Call helper at +16 then loop cleanly at +0..+12:
+    // +0: jal ra, +16 ; +4: addi a0, a0, 1 ; +8: jal x0, -8 ; +12: nop ; +16: jalr x0, ra, 0
+    let prog = [
+        enc_j(1, 16),                // +0: jal ra, +16
+        enc_i(1, 10, 0x0, 10, 0x13), // +4: addi a0, a0, 1
+        enc_j(0, (-8i32) as u32),    // +8: j +0
+        enc_i(0, 0, 0x0, 0, 0x13),   // +12: nop
+        enc_i(0, 1, 0x0, 0, 0x67),   // +16: ret
+    ];
+    for (idx, w) in prog.iter().enumerate() {
+        bus.write32(RAM_BASE + (idx as u32) * 4, *w).unwrap();
+    }
+
+    let mut machine = Machine64::new(bus, 1);
+    machine.harts[0].pc = RAM_BASE as u64;
+    machine.harts[0].regs[10] = 7;
+
+    let fcfg = FuzzConfig {
+        ram_addr: Some(in_addr),
+        ram_addr64: Some(in_addr as u64),
+        stop_pc: Some(RAM_BASE + 12),
+        stop_pc64: Some(RAM_BASE as u64 + 12),
+        max_input_len: 4,
+        max_steps: 20,
+        iterations: Some(8),
+        out_dir: Some(tmp_dir.clone()),
+        ..Default::default()
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+        ui::serve_machine64_ui_listener_with_fuzz_cfg(
+            listener,
+            &mut machine,
+            true,
+            None,
+            Some((fcfg, vec![vec![0u8; 4]])),
+        )
+        .unwrap();
+    });
+
+    let http_get = |path: &str| -> String {
+        let mut s = TcpStream::connect(addr).unwrap();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).unwrap();
+        let mut buf = String::new();
+        s.read_to_string(&mut buf).unwrap();
+        buf
+    };
+    let post_cmd = |json: &str| -> String {
+        let mut s = TcpStream::connect(addr).unwrap();
+        let req = format!(
+            "POST /api/cmd HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            json.len(),
+            json
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut buf = String::new();
+        s.read_to_string(&mut buf).unwrap();
+        buf
+    };
+
+    // Enable profiler + coverage, step, verify folded profile & state JSON, then test CoW reset
+    let _ = post_cmd("{\"cmd\":\"toggle_prof\"}");
+    let _ = post_cmd("{\"cmd\":\"toggle_cov\"}");
+    let _ = post_cmd("{\"cmd\":\"step\",\"n\":30}");
+
+    let state = http_get("/api/state?ver=0");
+    assert!(state.contains("\"arch\":\"rv64\""));
+    assert!(state.contains("\"prof\":{\"enabled\":true"));
+    assert!(state.contains("\"cov\":{\"enabled\":true"));
+    assert!(state.contains("\"cow\":{\"ready\":true"));
+
+    let folded = http_get("/api/profile.folded");
+    assert!(
+        !folded.trim().is_empty(),
+        "expected non-empty RV64 folded profile"
+    );
+
+    let _ = post_cmd("{\"cmd\":\"cow_restore\"}");
+    let _ = post_cmd("{\"cmd\":\"fuzz_start\",\"ram_addr\":\"0x80002000\"}");
+    thread::sleep(std::time::Duration::from_millis(80));
+    let _ = post_cmd("{\"cmd\":\"fuzz_stop\"}");
+    let fuzz_state = http_get("/api/state?ver=0");
+    assert!(fuzz_state.contains("\"fuzz\":{"));
+
+    let _ = post_cmd("{\"cmd\":\"quit\"}");
+    srv.join().unwrap();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn phase_l_aarch64_bitmanip_and_zicond_codegen_parity() {
+    use rv32ima_rs::block::DecodedBlock;
+    use rv32ima_rs::bus::CachedInst;
+    use rv32ima_rs::cpu::DecodedOp;
+    use rv32ima_rs::jit_aarch64::compile_block_aarch64;
+
+    let mut blk = DecodedBlock::empty();
+    blk.len = 9;
+    blk.insts[0].op = DecodedOp::Op {
+        kind: 18,
+        rd: 10,
+        rs1: 10,
+        rs2: 11,
+    }; // sh1add
+    blk.insts[1].op = DecodedOp::Op {
+        kind: 21,
+        rd: 10,
+        rs1: 10,
+        rs2: 11,
+    }; // andn
+    blk.insts[2].op = DecodedOp::Op {
+        kind: 24,
+        rd: 10,
+        rs1: 10,
+        rs2: 11,
+    }; // min
+    blk.insts[3].op = DecodedOp::Op {
+        kind: 28,
+        rd: 10,
+        rs1: 10,
+        rs2: 12,
+    }; // rol
+    blk.insts[4].op = DecodedOp::Op {
+        kind: 33,
+        rd: 10,
+        rs1: 10,
+        rs2: 12,
+    }; // bset
+    blk.insts[5].op = DecodedOp::Op {
+        kind: 35,
+        rd: 10,
+        rs1: 10,
+        rs2: 11,
+    }; // czero.eqz
+    blk.insts[6].op = DecodedOp::UnaryB {
+        kind: 0,
+        rd: 10,
+        rs1: 10,
+    }; // clz
+    blk.insts[7].op = DecodedOp::UnaryB {
+        kind: 6,
+        rd: 10,
+        rs1: 10,
+    }; // rev8
+    blk.insts[8] = CachedInst {
+        ir: 0,
+        len: 4,
+        op: DecodedOp::ImmB {
+            kind: 0,
+            rd: 10,
+            rs1: 10,
+            shamt: 7,
+        },
+    };
+    let (code, loop_top) = compile_block_aarch64(&blk).expect("A64 Zba/Zbb/Zbs/Zicond codegen ok");
+    assert!(loop_top > 0 && (code.len() & 3) == 0);
+    let last_w = u32::from_le_bytes([
+        code[code.len() - 4],
+        code[code.len() - 3],
+        code[code.len() - 2],
+        code[code.len() - 1],
+    ]);
+    assert_eq!(last_w, 0xD65F_03C0);
+}
