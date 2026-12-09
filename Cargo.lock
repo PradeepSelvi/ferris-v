@@ -3,5 +3,5 @@
 version = 3
 
 [[package]]
-name = "rv32ima-rs"
+name = "ferris-v"
 version = "0.2.0"

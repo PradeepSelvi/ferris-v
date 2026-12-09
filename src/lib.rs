@@ -3,9 +3,9 @@
 //! # Library Example
 //!
 //! ```rust
-//! use rv32ima_rs::bus::{Bus, RAM_BASE};
-//! use rv32ima_rs::cpu::Cpu;
-//! use rv32ima_rs::uart::Uart8250;
+//! use ferris_v::bus::{Bus, RAM_BASE};
+//! use ferris_v::cpu::Cpu;
+//! use ferris_v::uart::Uart8250;
 //!
 //! let mut bus = Bus::with_ram_size(64 * 1024, Uart8250::new_headless(None, None));
 //! // ADDI x10, x0, 42
@@ -24,6 +24,7 @@ pub mod cpu64;
 pub mod csr;
 pub mod csr64;
 pub mod decode;
+pub mod demo;
 pub mod disasm;
 pub mod elf;
 pub mod ext;

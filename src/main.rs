@@ -7,28 +7,28 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use rv32ima_rs::bus::{Bus, MachineKind, RAM_BASE, RAM_SIZE};
-use rv32ima_rs::clint::MAX_HARTS;
-use rv32ima_rs::cpu::{Machine, LOG_IRQ, LOG_MMIO, LOG_MMU, LOG_TRAP};
-use rv32ima_rs::cpu64::Machine64;
-use rv32ima_rs::csr::MENVCFGH_STCE;
-use rv32ima_rs::csr64::MENVCFG_STCE;
-use rv32ima_rs::elf;
-use rv32ima_rs::ext::{CoverageMap, CustomDemoExt};
-use rv32ima_rs::fdt::{self, FdtConfig};
-use rv32ima_rs::fuzz::{FuzzConfig, FuzzStats, FuzzerEngine, FuzzerEngine64};
-use rv32ima_rs::gdb;
-use rv32ima_rs::gpu::{DEFAULT_FB_HEIGHT, DEFAULT_FB_WIDTH};
-use rv32ima_rs::profile::CallProfiler;
-use rv32ima_rs::replay::ReplayTape;
-use rv32ima_rs::slirp::{self, NetMode};
-use rv32ima_rs::snapshot;
-use rv32ima_rs::uart::{Uart8250, MONITOR_HELP, MONITOR_INFO, MONITOR_TRACE};
-use rv32ima_rs::ui;
-use rv32ima_rs::virtio::VirtioBlk;
-use rv32ima_rs::virtio_9p::Virtio9p;
-use rv32ima_rs::virtio_net::VirtioNet;
-use rv32ima_rs::virtio_rng::VirtioRng;
+use ferris_v::bus::{Bus, MachineKind, RAM_BASE, RAM_SIZE};
+use ferris_v::clint::MAX_HARTS;
+use ferris_v::cpu::{Machine, LOG_IRQ, LOG_MMIO, LOG_MMU, LOG_TRAP};
+use ferris_v::cpu64::Machine64;
+use ferris_v::csr::MENVCFGH_STCE;
+use ferris_v::csr64::MENVCFG_STCE;
+use ferris_v::elf;
+use ferris_v::ext::{CoverageMap, CustomDemoExt};
+use ferris_v::fdt::{self, FdtConfig};
+use ferris_v::fuzz::{FuzzConfig, FuzzStats, FuzzerEngine, FuzzerEngine64};
+use ferris_v::gdb;
+use ferris_v::gpu::{DEFAULT_FB_HEIGHT, DEFAULT_FB_WIDTH};
+use ferris_v::profile::CallProfiler;
+use ferris_v::replay::ReplayTape;
+use ferris_v::slirp::{self, NetMode};
+use ferris_v::snapshot;
+use ferris_v::uart::{Uart8250, MONITOR_HELP, MONITOR_INFO, MONITOR_TRACE};
+use ferris_v::ui;
+use ferris_v::virtio::VirtioBlk;
+use ferris_v::virtio_9p::Virtio9p;
+use ferris_v::virtio_net::VirtioNet;
+use ferris_v::virtio_rng::VirtioRng;
 
 const DEFAULT_VIRT_KERNEL_ADDR: u32 = 0x8040_0000;
 
@@ -89,15 +89,18 @@ struct Config {
     fuzz_mode: bool,
     fuzz_corpus_dir: Option<PathBuf>,
     fuzz_cfg: FuzzConfig,
+    demo_mode: bool,
 }
 
 fn print_usage(bin: &str) {
     eprintln!(
         "Usage: {bin} <image_or_elf> [dtb_file] [OPTIONS]\n\
+         \x20      {bin} --demo [--ui 127.0.0.1:8080]\n\
          \x20      {bin} --load <snapshot> [OPTIONS]\n\
          \x20      {bin} fuzz <image_or_elf|--load snap> [FUZZ OPTIONS]\n\
          \n\
          Options:\n\
+         \x20 --demo                Boot built-in interactive RV32IMAC shell + SimpleFB demo\n\
          \x20 --machine <kind>      Board profile: mini (default) or virt (OpenSBI/QEMU map)\n\
          \x20 --arch <rv32|rv64>    Select architecture width (auto-detected for ELFs)\n\
          \x20 --sv48                Advertise Sv48 MMU in auto-generated RV64 DTB\n\
@@ -310,6 +313,7 @@ fn parse_args() -> Result<Config, i32> {
     let mut fuzz_mode = false;
     let mut fuzz_corpus_dir: Option<PathBuf> = None;
     let mut fuzz_cfg = FuzzConfig::default();
+    let mut demo_mode = false;
 
     let mut i = 1;
     if args.get(1).map(String::as_str) == Some("fuzz") {
@@ -325,6 +329,14 @@ fn parse_args() -> Result<Config, i32> {
             "-V" | "--version" => {
                 println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
                 return Err(0);
+            }
+            "--demo" => {
+                demo_mode = true;
+                enable_c = true;
+                enable_b = true;
+                enable_gpu = true;
+                machine = MachineKind::Virt;
+                time_travel = true;
             }
             "--machine" => {
                 i += 1;
@@ -828,7 +840,7 @@ fn parse_args() -> Result<Config, i32> {
         i += 1;
     }
 
-    if image_path.is_none() && load_path.is_none() {
+    if image_path.is_none() && load_path.is_none() && !demo_mode {
         print_usage(bin);
         return Err(1);
     }
@@ -883,6 +895,7 @@ fn parse_args() -> Result<Config, i32> {
         fuzz_mode,
         fuzz_corpus_dir,
         fuzz_cfg,
+        demo_mode,
     })
 }
 
@@ -952,12 +965,17 @@ fn load_machine(
         if cfg.ext_custom {
             hart.extension = Some(Box::new(CustomDemoExt::new()));
         }
-        if cfg.coverage_path.is_some() {
+        if cfg.coverage_path.is_some() || cfg.demo_mode {
             hart.coverage = Some(Box::new(CoverageMap::new()));
         }
-        if cfg.profile_path.is_some() {
+        if cfg.profile_path.is_some() || cfg.demo_mode {
             hart.profiler = Some(Box::new(CallProfiler::new(cfg.profile_stride)));
         }
+    }
+
+    if cfg.demo_mode {
+        let (_, demo_syms) = ferris_v::demo::build_demo_with_symbols();
+        machine.bus.symbols = demo_syms;
     }
 
     if let Some(ref sym_file) = cfg.syms_path {
@@ -1247,6 +1265,12 @@ pub fn main() -> ExitCode {
         Err(code) => return ExitCode::from(code as u8),
     };
 
+    let demo_bytes = if cfg.demo_mode && cfg.image_path.is_none() {
+        Some(ferris_v::demo::build_demo_firmware())
+    } else {
+        None
+    };
+
     let image_bytes = match &cfg.image_path {
         Some(path) => match fs::read(path) {
             Ok(b) => Some(b),
@@ -1255,7 +1279,7 @@ pub fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
         },
-        None => None,
+        None => demo_bytes,
     };
 
     let dtb_bytes = match &cfg.dtb_path {
@@ -1627,7 +1651,7 @@ fn write_runtime_outputs<'a>(
     profs: impl Iterator<Item = &'a CallProfiler>,
 ) -> Result<(), String> {
     if let Some(cov_path) = &cfg.coverage_path {
-        let mut combined = [0u8; rv32ima_rs::ext::COVERAGE_MAP_SIZE];
+        let mut combined = [0u8; ferris_v::ext::COVERAGE_MAP_SIZE];
         let mut total_hits = 0u64;
         for cov in covs {
             total_hits += cov.total_edges;
@@ -1641,7 +1665,7 @@ fn write_runtime_outputs<'a>(
         eprintln!(
             "Coverage: {} unique edges ({:.2}% of 64 KiB map), {} total transitions -> {}",
             unique,
-            (unique as f64 * 100.0) / (rv32ima_rs::ext::COVERAGE_MAP_SIZE as f64),
+            (unique as f64 * 100.0) / (ferris_v::ext::COVERAGE_MAP_SIZE as f64),
             total_hits,
             cov_path
         );
@@ -2104,7 +2128,7 @@ fn run_rv64(
         }
         if matches!(
             machine.bus.syscon_action,
-            Some(rv32ima_rs::bus::SysconAction::Reboot)
+            Some(ferris_v::bus::SysconAction::Reboot)
         ) {
             continue;
         }

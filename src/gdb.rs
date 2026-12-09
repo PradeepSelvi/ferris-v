@@ -1,4 +1,4 @@
-//! Zero-dependency GDB Remote Serial Protocol (RSP) TCP stub for `rv32ima-rs`.
+//! Zero-dependency GDB Remote Serial Protocol (RSP) TCP stub for `ferris-v`.
 
 use std::collections::HashSet;
 use std::io::{self, Read, Write};
