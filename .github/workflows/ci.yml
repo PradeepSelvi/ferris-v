@@ -10,7 +10,7 @@ jobs:
   check:
     strategy:
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -25,3 +25,7 @@ jobs:
       - run: cargo test --doc
       - run: cargo build --release
       - run: cargo build --release --features jit
+      - name: Run cross-platform benchmark
+        run: |
+          cargo run --release --example bench
+          cargo run --release --features jit --example bench

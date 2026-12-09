@@ -4,7 +4,7 @@
 
 **Zero-dependency pure-Rust `RV32/RV64` RISC-V full-system emulator with time-travel debugging, microsecond CoW fuzzing, and a live browser cockpit.**
 
-![ferris-v Live Cockpit Demo: OpenMonitor boot, interactive UART0 shell, reverse step (bs), and timeline scrubbing](assets/demo.gif)
+<img src="assets/demo.gif" alt="ferris-v Live Cockpit Demo" width="880" />
 
 ```sh
 cargo run --release --features jit -- --demo --ui 127.0.0.1:8080
@@ -16,7 +16,6 @@ cargo run --release --features jit -- --demo --ui 127.0.0.1:8080
 [![Rust](https://img.shields.io/badge/rust-1.75%2B-orange.svg?logo=rust)](https://www.rust-lang.org/)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen.svg)](#why-ferris-v)
 [![riscv-tests](https://img.shields.io/badge/riscv--tests-180%2F180%20passing-brightgreen.svg)](#verification--benchmarks)
-[![Linux Sv32](https://img.shields.io/badge/OpenSBI%20%2B%20Linux%206.6-142.94%20MIPS-blue.svg)](#verification--benchmarks)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](Cargo.toml)
 
 [Cockpit Tour](#-live-browser-cockpit) ·
@@ -296,14 +295,24 @@ flowchart LR
 
 ## 🧪 Verification & Benchmarks
 
-| Check | Scope | Result |
+| Check / Workload | Scope & Platform | Result |
 | :--- | :--- | :--- |
-| **`cargo test`** (default & `--features jit`, Windows & WSL `rustc 1.75.0`) | Integration suite (`tests/isa_tests.rs`) + library doc-test (`src/lib.rs`) | **72 / 72** passed + **1 / 1** doc-test passed |
-| **`cargo clippy --all-targets -- -D warnings`** | Strict linting (default & `--features jit`, Windows `1.99.1` & Linux `1.75.0`) | **0 warnings** |
+| **`cargo test`** (default & `--features jit`) | `ubuntu-latest`, `macos-latest` (ARM64), `windows-latest`, WSL `rustc 1.75.0` | **72 / 72** passed + **1 / 1** doc-test passed |
+| **`cargo clippy --all-targets -- -D warnings`** | Strict linting (default & `--features jit`, Linux / macOS / Windows) | **0 warnings** |
 | **`cargo fmt --all -- --check`** | Workspace formatting check | **Passed** |
 | **Official `riscv-tests` ISA Suite** | `rv32{ui,um,ua,uc,uf,ud,mi,si}-(p\|v)-*` (`--tohost --ext-c --ext-d`) | **180 / 180** ELFs passed |
-| **OpenSBI v1.9 + Linux 6.6.163 (`Sv32`, safe Rust)** | `--machine virt --ext-c --disk ... --net user --max-steps 220000000 --stats` | **86.45 MIPS** (`220,000,000` insts in `2.545s`, Windows release) |
-| **OpenSBI v1.9 + Linux 6.6.163 (`Sv32`, `--features jit`)** | `--machine virt --ext-c --max-steps 220000000 --stats` (`x86_64` W^X JIT) | **142.94 MIPS** (`220,000,000` insts in `1.539s`; `133.91 MIPS` w/ disk+SLIRP) |
+| **Linux (`WSL2 x86_64`) `examples/bench.rs`** | `cargo run --release [--features jit] --example bench` (`100M` inst loop) | **250.37 MIPS** safe / **1,991.82 MIPS** JIT (`RV32I`), **154.44** / **1,951.32 MIPS** (`RV64I`), **0.20 µs** CoW reset |
+| **Windows (`x86_64`) `examples/bench.rs`** | `cargo run --release [--features jit] --example bench` (`100M` inst loop) | **214.57 MIPS** safe / **1,902.54 MIPS** JIT (`RV32I`), **131.52** / **1,794.87 MIPS** (`RV64I`), **0.27 µs** CoW reset |
+| **macOS (`macos-latest` ARM64)** | Verified in CI (`cargo test --features jit` + `cargo run --release [--features jit] --example bench`) | **72 / 72** passing + live CI benchmark output in Actions logs |
+| **Built-in `--demo` Interactive Shell** | `ferris-v --demo --max-steps 50000000 --stats` (`TimeTravel` + MMIO poll loop) | **30.69 MIPS** (Linux WSL2) / **37.09 MIPS** (Windows) |
+| **OpenSBI v1.9 + Linux 6.6.163 (`Sv32`)** | `--machine virt --ext-c --max-steps 220000000 --stats` (Windows `x86_64` release) | **86.45 MIPS** safe (`2.545s`) / **142.94 MIPS** JIT (`1.539s`; `133.91 MIPS` w/ disk+SLIRP) |
+
+Reproduce cross-platform numbers locally in seconds:
+
+```sh
+cargo run --release --example bench
+cargo run --release --features jit --example bench
+```
 
 ## 📄 License
 

@@ -841,14 +841,15 @@ impl A64Buf {
         self.patch_branch(&jmp_done, done_pos);
     }
 
-    fn emit_inline_cov(&mut self, to_pc_reg: u8) {
+    fn emit_inline_cov(&mut self, to_pc_reg: u8, from_rel_pc: u32) {
         self.ldr64_imm(X5, X19, CTX_COV_BITMAP);
         let skip = self.emit_cbz64_placeholder(X5);
-        self.mov_u32(X6, 0x9E37_79B9);
-        self.mul32(X7, to_pc_reg, X6);
-        self.lsr32_imm(X8, to_pc_reg, 16);
-        self.eor32(X7, X7, X8);
-        self.ubfx32_low(X7, X7, 16);
+        // Compute cur = (to_pc >> 1) ^ (from_pc >> 2) matching CoverageMap::record_edge.
+        self.ldr32_imm(X6, X19, CTX_PC);
+        self.emit_add_imm_32(X6, from_rel_pc);
+        self.lsr32_imm(X7, to_pc_reg, 1);
+        self.lsr32_imm(X6, X6, 2);
+        self.eor32(X7, X7, X6);
 
         self.ldr64_imm(X8, X19, CTX_COV_PREV);
         self.ldr32_imm(X9, X8, 0);
@@ -856,6 +857,7 @@ impl A64Buf {
         self.ubfx32_low(X10, X10, COVERAGE_MAP_SIZE.trailing_zeros() as u8);
 
         self.lsr32_imm(X9, X7, 1);
+        self.ubfx32_low(X9, X9, 16);
         self.str32_imm(X9, X8, 0);
 
         self.ldrb_reg(X11, X5, X10);
@@ -1478,17 +1480,21 @@ pub fn compile_block_aarch64(blk: &DecodedBlock) -> Option<(Vec<u8>, usize)> {
                 let j_taken = cb.emit_bcc_placeholder(cc);
 
                 let not_taken_delta = rel_pc.wrapping_add(inst_len);
-                cb.add_ctx_u32(CTX_PC, not_taken_delta);
                 cb.ldr32_imm(X0, X19, CTX_PC);
-                cb.emit_inline_cov(X0);
+                cb.emit_add_imm_32(X0, not_taken_delta);
+                cb.emit_inline_cov(X0, rel_pc);
+                cb.str32_imm(X0, X19, CTX_PC);
                 cb.add_ctx_u32(CTX_EXECUTED, inst_idx + 1);
                 to_dispatch_jmps.push(cb.emit_b_placeholder());
 
                 cb.patch_branch(&j_taken, cb.pos());
                 let taken_delta = rel_pc.wrapping_add(offset);
-                cb.add_ctx_u32(CTX_PC, taken_delta);
                 cb.ldr32_imm(X0, X19, CTX_PC);
-                cb.emit_inline_cov(X0);
+                cb.emit_add_imm_32(X0, taken_delta);
+                cb.emit_inline_cov(X0, rel_pc);
+                if taken_delta != 0 {
+                    cb.str32_imm(X0, X19, CTX_PC);
+                }
                 cb.add_ctx_u32(CTX_EXECUTED, inst_idx + 1);
                 break;
             }
@@ -1500,9 +1506,12 @@ pub fn compile_block_aarch64(blk: &DecodedBlock) -> Option<(Vec<u8>, usize)> {
                     cb.store_rv_reg(rd, X0);
                 }
                 let target_delta = rel_pc.wrapping_add(offset);
-                cb.add_ctx_u32(CTX_PC, target_delta);
                 cb.ldr32_imm(X0, X19, CTX_PC);
-                cb.emit_inline_cov(X0);
+                cb.emit_add_imm_32(X0, target_delta);
+                cb.emit_inline_cov(X0, rel_pc);
+                if target_delta != 0 {
+                    cb.str32_imm(X0, X19, CTX_PC);
+                }
                 cb.add_ctx_u32(CTX_EXECUTED, inst_idx + 1);
                 break;
             }
@@ -1529,8 +1538,8 @@ pub fn compile_block_aarch64(blk: &DecodedBlock) -> Option<(Vec<u8>, usize)> {
                     cb.emit_add_imm_32(X1, rel_pc.wrapping_add(inst_len));
                     cb.store_rv_reg(rd, X1);
                 }
+                cb.emit_inline_cov(X0, rel_pc);
                 cb.str32_imm(X0, X19, CTX_PC);
-                cb.emit_inline_cov(X0);
                 cb.add_ctx_u32(CTX_EXECUTED, inst_idx + 1);
                 break;
             }
