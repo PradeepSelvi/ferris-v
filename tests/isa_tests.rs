@@ -5,41 +5,41 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use rv32ima_rs::bus::{
+use ferris_v::bus::{
     Bus, MachineKind, CLINT_BASE, PLIC_BASE, RAM_BASE, RTC_BASE, SIFIVE_TEST_BASE, SIMPLEFB_BASE,
     SYSCON_BASE, SYSCON_POWEROFF, SYSCON_REBOOT, UART_BASE, VIRTIO_9P_BASE, VIRTIO_BASE,
     VIRTIO_GPU_BASE, VIRTIO_INPUT_BASE, VIRTIO_NET_BASE, VIRTIO_RNG_BASE, VIRT_CLINT_BASE,
 };
-use rv32ima_rs::cow_snap::{CowSnapshot, CowTimeline};
-use rv32ima_rs::cpu::{Cpu, Machine, PRIV_MACHINE, PRIV_SUPERVISOR, PRIV_USER};
-use rv32ima_rs::cpu64::{Cpu64, Machine64};
-use rv32ima_rs::csr::{
+use ferris_v::cow_snap::{CowSnapshot, CowTimeline};
+use ferris_v::cpu::{Cpu, Machine, PRIV_MACHINE, PRIV_SUPERVISOR, PRIV_USER};
+use ferris_v::cpu64::{Cpu64, Machine64};
+use ferris_v::csr::{
     addr as csr_addr, MCONTROL_EXEC, MCONTROL_LOAD, MENVCFGH_STCE, MIP_SEIP, MIP_STIP,
     MSTATUS_FS_DIRTY, MSTATUS_FS_MASK, MSTATUS_TSR, MSTATUS_TVM, MSTATUS_TW,
 };
-use rv32ima_rs::csr64::{SATP64_MODE_SHIFT, SATP64_MODE_SV39, SATP64_MODE_SV48};
-use rv32ima_rs::decode;
-use rv32ima_rs::disasm;
-use rv32ima_rs::elf;
-use rv32ima_rs::ext::{CoverageMap, CustomDemoExt, OPCODE_CUSTOM0};
-use rv32ima_rs::fdt::{self, FdtConfig};
-use rv32ima_rs::fpu;
-use rv32ima_rs::fuzz::{FuzzConfig, FuzzOutcome, FuzzerEngine};
-use rv32ima_rs::gdb;
-use rv32ima_rs::gpu::{EV_KEY, EV_SYN};
-use rv32ima_rs::mmu::{AccessType, Mmu};
-use rv32ima_rs::pmp::Pmp;
-use rv32ima_rs::profile::CallProfiler;
-use rv32ima_rs::replay::{ReplayTape, TimeTravelEngine};
-use rv32ima_rs::rvc;
-use rv32ima_rs::slirp::{self, NetMode, GATEWAY_IP, GATEWAY_MAC, GUEST_IP, GUEST_MAC};
-use rv32ima_rs::snapshot;
-use rv32ima_rs::uart::Uart8250;
-use rv32ima_rs::ui;
-use rv32ima_rs::virtio::VirtioBlk;
-use rv32ima_rs::virtio_9p::Virtio9p;
-use rv32ima_rs::virtio_net::VirtioNet;
-use rv32ima_rs::virtio_rng::VirtioRng;
+use ferris_v::csr64::{SATP64_MODE_SHIFT, SATP64_MODE_SV39, SATP64_MODE_SV48};
+use ferris_v::decode;
+use ferris_v::disasm;
+use ferris_v::elf;
+use ferris_v::ext::{CoverageMap, CustomDemoExt, OPCODE_CUSTOM0};
+use ferris_v::fdt::{self, FdtConfig};
+use ferris_v::fpu;
+use ferris_v::fuzz::{FuzzConfig, FuzzOutcome, FuzzerEngine};
+use ferris_v::gdb;
+use ferris_v::gpu::{EV_KEY, EV_SYN};
+use ferris_v::mmu::{AccessType, Mmu};
+use ferris_v::pmp::Pmp;
+use ferris_v::profile::CallProfiler;
+use ferris_v::replay::{ReplayTape, TimeTravelEngine};
+use ferris_v::rvc;
+use ferris_v::slirp::{self, NetMode, GATEWAY_IP, GATEWAY_MAC, GUEST_IP, GUEST_MAC};
+use ferris_v::snapshot;
+use ferris_v::uart::Uart8250;
+use ferris_v::ui;
+use ferris_v::virtio::VirtioBlk;
+use ferris_v::virtio_9p::Virtio9p;
+use ferris_v::virtio_net::VirtioNet;
+use ferris_v::virtio_rng::VirtioRng;
 
 // --- Minimal RV32IMA Instruction Encoders for Self-Contained Tests ---
 
@@ -372,14 +372,11 @@ fn uart_dlab_and_nonblocking_rx_and_syscon_reboot() {
 
     // SYSCON reboot & poweroff
     bus.write32(SYSCON_BASE, SYSCON_REBOOT).unwrap();
-    assert_eq!(
-        bus.syscon_action,
-        Some(rv32ima_rs::bus::SysconAction::Reboot)
-    );
+    assert_eq!(bus.syscon_action, Some(ferris_v::bus::SysconAction::Reboot));
     bus.write32(SYSCON_BASE, SYSCON_POWEROFF).unwrap();
     assert_eq!(
         bus.syscon_action,
-        Some(rv32ima_rs::bus::SysconAction::PowerOff)
+        Some(ferris_v::bus::SysconAction::PowerOff)
     );
 }
 
@@ -917,7 +914,7 @@ fn virt_machine_uart_plic_irq_and_virtio_subword_and_tvm_tw_tsr() {
     bus.write32(SIFIVE_TEST_BASE, SYSCON_POWEROFF).unwrap();
     assert_eq!(
         bus.syscon_action,
-        Some(rv32ima_rs::bus::SysconAction::PowerOff)
+        Some(ferris_v::bus::SysconAction::PowerOff)
     );
 
     // 2. OpenSBI CSRs + TVM/TW/TSR traps from S-mode
@@ -3706,7 +3703,7 @@ fn ui_json_escaping_save_snap_and_multitab_state_ver() {
 
 #[test]
 fn phase_e_code_page_bitmap_smc_and_watchpoint_coverage_batch() {
-    use rv32ima_rs::cpu::Watchpoint;
+    use ferris_v::cpu::Watchpoint;
 
     // Code page 0 (0x8000_0000) stores data into non-code page 16 (0x8001_0000),
     // verifying `block_page_gen[16]` is untouched and page 0 catches self-modifying code.
@@ -3934,7 +3931,7 @@ fn phase_h_cow_snapshot_fuzzer_finds_crash_and_saves_repro_bundle() {
         other => panic!("expected Crash outcome, got {other:?}"),
     }
 
-    let bundles = rv32ima_rs::fuzz::list_crash_bundles(&tmp);
+    let bundles = ferris_v::fuzz::list_crash_bundles(&tmp);
     assert!(!bundles.is_empty(), "expected saved crash triage bundle");
     let crash_dir = tmp.join("crashes").join(&bundles[0].0);
     assert!(crash_dir.join("input.bin").exists());
@@ -4566,7 +4563,7 @@ fn phase_g_rv64_sv39_sv48_mmu_pmp64_and_gdb64() {
         &mut m.bus.ram,
         None,
     );
-    assert!(matches!(err, Err(rv32ima_rs::trap::Trap64::LoadPageFault(v)) if v == bad_va));
+    assert!(matches!(err, Err(ferris_v::trap::Trap64::LoadPageFault(v)) if v == bad_va));
 
     // Build Sv48 4-level PT: PML4 @ 0x8000_5000, index 256 (canonical VA 0xFFFF_8000_0000_1040 -> sign-extended bit 47 = 1, VPN[3]=256)
     // Wait: for 512 GiB terapage at VPN[3]=256, PPN[2..0] (27 bits) must be 0. Instead point PML4[256] -> l2_pa -> l1_pa -> l0_pa -> 0x8000_1000!
@@ -4866,7 +4863,7 @@ fn phase_g_simplefb_virtio_gpu_input_and_ui_canvas() {
 
 #[test]
 fn phase_j_cmplog_cracks_multibyte_magic_comparisons() {
-    use rv32ima_rs::fuzz::{FuzzConfig, FuzzerEngine};
+    use ferris_v::fuzz::{FuzzConfig, FuzzerEngine};
 
     let tmp_dir =
         std::env::temp_dir().join(format!("ferris_phase_j_cmplog_{}", std::process::id()));
@@ -4923,7 +4920,7 @@ fn phase_j_cmplog_cracks_multibyte_magic_comparisons() {
 
 #[test]
 fn phase_j_parallel_fuzzer_multicore_and_smp_mt() {
-    use rv32ima_rs::fuzz::{FuzzConfig, FuzzerEngine};
+    use ferris_v::fuzz::{FuzzConfig, FuzzerEngine};
 
     // 1. Multi-core `ferris-v fuzz -j 2` parallel worker execution
     let tmp_dir =
@@ -4993,8 +4990,8 @@ fn phase_j_parallel_fuzzer_multicore_and_smp_mt() {
 
 #[test]
 fn phase_j_live_ui_interactive_fuzzer_start_and_stop() {
-    use rv32ima_rs::fuzz::FuzzConfig;
-    use rv32ima_rs::ui;
+    use ferris_v::fuzz::FuzzConfig;
+    use ferris_v::ui;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::thread;
@@ -5085,10 +5082,10 @@ fn phase_j_live_ui_interactive_fuzzer_start_and_stop() {
 
 #[test]
 fn phase_j_aarch64_jit_codegen_valid_instructions() {
-    use rv32ima_rs::block::{DecodedBlock, BLOCK_MAX_LEN};
-    use rv32ima_rs::bus::CachedInst;
-    use rv32ima_rs::cpu::DecodedOp;
-    use rv32ima_rs::jit_aarch64::compile_block_aarch64;
+    use ferris_v::block::{DecodedBlock, BLOCK_MAX_LEN};
+    use ferris_v::bus::CachedInst;
+    use ferris_v::cpu::DecodedOp;
+    use ferris_v::jit_aarch64::compile_block_aarch64;
 
     let mut blk = DecodedBlock::empty();
     blk.len = 6;
@@ -5179,9 +5176,9 @@ fn phase_j_aarch64_jit_codegen_valid_instructions() {
 
 #[test]
 fn phase_k_fdt_64bit_ram_and_rv64_snapshot_fvsnap04_and_smp_mt() {
-    use rv32ima_rs::cpu64::Machine64;
-    use rv32ima_rs::snapshot;
-    use rv32ima_rs::ui;
+    use ferris_v::cpu64::Machine64;
+    use ferris_v::snapshot;
+    use ferris_v::ui;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::thread;
@@ -5353,7 +5350,7 @@ fn phase_k_adaptive_poll_stride_and_jit32_tlb_refill_trampoline() {
 
 #[test]
 fn phase_k_rv64_jit64_alu_op32_sv39_cross_page_and_smc_parity() {
-    use rv32ima_rs::cpu64::Hart64;
+    use ferris_v::cpu64::Hart64;
 
     let enc64_opimm32 =
         |imm: i32, rs1: u32, f3: u32, rd: u32| -> u32 { enc_i(imm, rs1, f3, rd, 0x1B) };
@@ -5500,10 +5497,10 @@ fn phase_k_rv64_jit64_alu_op32_sv39_cross_page_and_smc_parity() {
 
 #[test]
 fn phase_k_aarch64_pinned_regs_codegen_parity() {
-    use rv32ima_rs::block::DecodedBlock;
-    use rv32ima_rs::bus::CachedInst;
-    use rv32ima_rs::cpu::DecodedOp;
-    use rv32ima_rs::jit_aarch64::compile_block_aarch64;
+    use ferris_v::block::DecodedBlock;
+    use ferris_v::bus::CachedInst;
+    use ferris_v::cpu::DecodedOp;
+    use ferris_v::jit_aarch64::compile_block_aarch64;
 
     let mut blk = DecodedBlock::empty();
     blk.len = 4;
@@ -5560,8 +5557,8 @@ fn phase_k_aarch64_pinned_regs_codegen_parity() {
 
 #[test]
 fn phase_l_jit64_bitmanip_zicond_and_in_jit_coverage_parity() {
-    use rv32ima_rs::cpu64::Machine64;
-    use rv32ima_rs::ext::CoverageMap;
+    use ferris_v::cpu64::Machine64;
+    use ferris_v::ext::CoverageMap;
 
     let mut prog: Vec<u32> = vec![
         // Initial operands via 32-bit sign-extended immediates / small positive seeds:
@@ -5675,10 +5672,10 @@ fn phase_l_jit64_bitmanip_zicond_and_in_jit_coverage_parity() {
 
 #[test]
 fn phase_l_rv64_cow_snapshot64_and_parallel_cmplog_fuzzer() {
-    use rv32ima_rs::cow_snap::CowSnapshot64;
-    use rv32ima_rs::cpu64::Machine64;
-    use rv32ima_rs::fuzz::{FuzzConfig, FuzzOutcome, FuzzerEngine64};
-    use rv32ima_rs::snapshot;
+    use ferris_v::cow_snap::CowSnapshot64;
+    use ferris_v::cpu64::Machine64;
+    use ferris_v::fuzz::{FuzzConfig, FuzzOutcome, FuzzerEngine64};
+    use ferris_v::snapshot;
 
     // 1. CowSnapshot64 dirty-page reset parity
     let mut cbus = Bus::with_ram_size(1024 * 1024, Uart8250::new_headless(None, None));
@@ -5753,8 +5750,8 @@ fn phase_l_rv64_cow_snapshot64_and_parallel_cmplog_fuzzer() {
 
 #[test]
 fn phase_l_rv64_ui_cow_profiler_and_live_fuzzer() {
-    use rv32ima_rs::cpu64::Machine64;
-    use rv32ima_rs::fuzz::FuzzConfig;
+    use ferris_v::cpu64::Machine64;
+    use ferris_v::fuzz::FuzzConfig;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::thread;
@@ -5858,10 +5855,10 @@ fn phase_l_rv64_ui_cow_profiler_and_live_fuzzer() {
 
 #[test]
 fn phase_l_aarch64_bitmanip_and_zicond_codegen_parity() {
-    use rv32ima_rs::block::DecodedBlock;
-    use rv32ima_rs::bus::CachedInst;
-    use rv32ima_rs::cpu::DecodedOp;
-    use rv32ima_rs::jit_aarch64::compile_block_aarch64;
+    use ferris_v::block::DecodedBlock;
+    use ferris_v::bus::CachedInst;
+    use ferris_v::cpu::DecodedOp;
+    use ferris_v::jit_aarch64::compile_block_aarch64;
 
     let mut blk = DecodedBlock::empty();
     blk.len = 9;
@@ -5934,7 +5931,7 @@ fn phase_l_aarch64_bitmanip_and_zicond_codegen_parity() {
 
 #[test]
 fn phase_m_cpu64_and_jit64_fence_coalescing() {
-    use rv32ima_rs::cpu64::Machine64;
+    use ferris_v::cpu64::Machine64;
 
     let fence = 0x0FF0_000Fu32; // FENCE iorw, iorw
     let prog = [
@@ -5970,7 +5967,7 @@ fn phase_m_cpu64_and_jit64_fence_coalescing() {
 
 #[test]
 fn phase_m_rv64_time_travel_and_gdb_bs_bc() {
-    use rv32ima_rs::cpu64::Machine64;
+    use ferris_v::cpu64::Machine64;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::thread;
@@ -6078,7 +6075,7 @@ fn phase_m_rv64_time_travel_and_gdb_bs_bc() {
 
 #[test]
 fn phase_m_rv64_ui_time_travel_scrubber() {
-    use rv32ima_rs::cpu64::Machine64;
+    use ferris_v::cpu64::Machine64;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::thread;
@@ -6142,10 +6139,10 @@ fn phase_m_rv64_ui_time_travel_scrubber() {
 
 #[test]
 fn phase_m_aarch64_div_rem_and_sv32_refill_codegen() {
-    use rv32ima_rs::block::DecodedBlock;
-    use rv32ima_rs::bus::CachedInst;
-    use rv32ima_rs::cpu::DecodedOp;
-    use rv32ima_rs::jit_aarch64::compile_block_aarch64;
+    use ferris_v::block::DecodedBlock;
+    use ferris_v::bus::CachedInst;
+    use ferris_v::cpu::DecodedOp;
+    use ferris_v::jit_aarch64::compile_block_aarch64;
 
     let mut blk = DecodedBlock::empty();
     blk.len = 6;
@@ -6205,4 +6202,42 @@ fn phase_m_aarch64_div_rem_and_sv32_refill_codegen() {
         code[code.len() - 1],
     ]);
     assert_eq!(last_w, 0xD65F_03C0);
+}
+
+#[test]
+fn built_in_demo_firmware_boots_and_renders() {
+    use ferris_v::demo::build_demo_with_symbols;
+
+    let (fw, syms) = build_demo_with_symbols();
+    assert!(!fw.is_empty());
+    assert!(syms.iter().any(|s| s.name == "start"));
+    assert!(syms.iter().any(|s| s.name == "shell_loop"));
+    assert!(syms.iter().any(|s| s.name == "bench_fib"));
+    assert!(syms.iter().any(|s| s.name == "draw_fb"));
+
+    let tx_buf = Arc::new(Mutex::new(Vec::new()));
+    let uart = Uart8250::new_headless(None, Some(Arc::clone(&tx_buf)));
+    let mut bus = Bus::with_ram_size(4 * 1024 * 1024, uart);
+    bus.enable_gpu(640, 480);
+    bus.symbols = syms;
+    for (idx, chunk) in fw.chunks(4).enumerate() {
+        let mut word = [0u8; 4];
+        word[..chunk.len()].copy_from_slice(chunk);
+        bus.write32(RAM_BASE + (idx as u32) * 4, u32::from_le_bytes(word))
+            .unwrap();
+    }
+
+    let mut cpu = Cpu::new(bus);
+    cpu.set_enable_c(true);
+    cpu.set_enable_b(true);
+    cpu.run_steps(400_000);
+
+    let output = String::from_utf8_lossy(&tx_buf.lock().unwrap()).into_owned();
+    assert!(output.contains("[ferris-v] OpenMonitor RV32IMAC booting"));
+    assert!(output.contains("fib(12)=144"));
+    assert!(output.contains("ferris-v> "));
+
+    assert_eq!(cpu.bus.read32(RAM_BASE + 0x0002_0000).unwrap(), 0x5252_4546);
+    assert_eq!(cpu.bus.read32(RAM_BASE + 0x0002_0004).unwrap(), 144);
+    assert_ne!(cpu.bus.display.simplefb_read32(0), 0);
 }

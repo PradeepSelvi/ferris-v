@@ -1,25 +1,28 @@
 [package]
-name = "rv32ima-rs"
+name = "ferris-v"
 version = "0.2.0"
 edition = "2021"
-description = "Zero-dependency RV32IMAC (M/S/U + Sv32 MMU + PMP) RISC-V system emulator with OpenSBI and Linux boot support"
+description = "Zero-dependency, pure-Rust RISC-V full-system emulator (RV32IMAFDC + RV64IMAFDC, Sv32/Sv39/Sv48, VirtIO, CoW fuzzing, and time-travel GDB/Web UI)"
 license = "MIT"
 repository = "https://github.com/PradeepSelvi/ferris-v"
+homepage = "https://github.com/PradeepSelvi/ferris-v"
+documentation = "https://docs.rs/ferris-v"
 readme = "README.md"
-keywords = ["riscv", "emulator", "rv32imac", "sv32", "gdb"]
+keywords = ["riscv", "emulator", "jit", "gdb", "fuzzing"]
 categories = ["emulators", "hardware-support"]
+exclude = ["assets/*", "target/*"]
 
 [features]
 default = []
 jit = []
 
-[[bin]]
-name = "rv32ima-rs"
-path = "src/main.rs"
+[lib]
+name = "ferris_v"
+path = "src/lib.rs"
 
 [[bin]]
 name = "ferris-v"
-path = "src/bin/ferris-v.rs"
+path = "src/main.rs"
 
 [profile.release]
 opt-level = 3
