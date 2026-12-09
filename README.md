@@ -4,7 +4,7 @@
 
 **Zero-dependency pure-Rust `RV32/RV64` RISC-V full-system emulator with time-travel debugging, microsecond CoW fuzzing, and a live browser cockpit.**
 
-![ferris-v Live Cockpit Demo: OpenMonitor boot, interactive UART0 shell, reverse step (bs), and timeline scrubbing](assets/demo.gif)
+<img src="assets/demo.gif" alt="ferris-v Live Cockpit Demo" width="880" />
 
 ```sh
 cargo run --release --features jit -- --demo --ui 127.0.0.1:8080
@@ -16,7 +16,6 @@ cargo run --release --features jit -- --demo --ui 127.0.0.1:8080
 [![Rust](https://img.shields.io/badge/rust-1.75%2B-orange.svg?logo=rust)](https://www.rust-lang.org/)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen.svg)](#why-ferris-v)
 [![riscv-tests](https://img.shields.io/badge/riscv--tests-180%2F180%20passing-brightgreen.svg)](#verification--benchmarks)
-[![Linux Sv32](https://img.shields.io/badge/OpenSBI%20%2B%20Linux%206.6-142.94%20MIPS-blue.svg)](#verification--benchmarks)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](Cargo.toml)
 
 [Cockpit Tour](#-live-browser-cockpit) ·

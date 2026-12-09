@@ -97,5 +97,43 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          body: |
+            ## Highlights
+
+            - **Instant `--demo` Live Cockpit**: Boot an interactive `RV32IMAC` OpenMonitor shell (`SimpleFB` 640x480, live Flamegraph, Coverage heat map, and Time-Travel debugger) with zero external images via `ferris-v --demo --ui 127.0.0.1:8080`.
+            - **Full-System `RV32` & `RV64` + Opt-In Native JIT**: Zero-dependency Rust core (`Sv32`/`Sv39`/`Sv48` MMU, `1-8` harts SMP, VirtIO + pure-Rust SLIRP NAT) with optional `--features jit` W^X compilers for `x86_64` and `AArch64` (Linux ARM64 & Apple Silicon).
+            - **Microsecond CoW Fuzzing & Reverse Debugging**: 4 KiB dirty-page snapshot resets (`ferris-v fuzz` w/ CmpLog), `FVREC01` deterministic I/O replay, and GDB `bs` / `bc` time-travel debugging.
+
+            ## Install
+
+            **crates.io:**
+            ```sh
+            cargo install ferris-v
+            ```
+
+            **Linux (`x86_64`):**
+            ```sh
+            curl -fL https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/ferris-v-linux-x86_64.tar.gz | tar -xz
+            ./ferris-v --demo --ui 127.0.0.1:8080
+            ```
+
+            **Linux (`aarch64`):**
+            ```sh
+            curl -fL https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/ferris-v-linux-aarch64.tar.gz | tar -xz
+            ./ferris-v --demo --ui 127.0.0.1:8080
+            ```
+
+            **macOS (`aarch64`, Apple Silicon):**
+            ```sh
+            curl -fL https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/ferris-v-macos-aarch64.tar.gz | tar -xz
+            ./ferris-v --demo --ui 127.0.0.1:8080
+            ```
+
+            **Windows (`x86_64`, PowerShell):**
+            ```powershell
+            Invoke-WebRequest -Uri "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/ferris-v-windows-x86_64.zip" -OutFile ferris-v.zip
+            Expand-Archive ferris-v.zip -DestinationPath ferris-v-bin
+            .\ferris-v-bin\ferris-v.exe --demo --ui 127.0.0.1:8080
+            ```
           files: |
             artifacts/*
