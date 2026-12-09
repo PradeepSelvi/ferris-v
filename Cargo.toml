@@ -5,7 +5,6 @@ edition = "2021"
 description = "Zero-dependency, pure-Rust RISC-V full-system emulator (RV32IMAFDC + RV64IMAFDC, Sv32/Sv39/Sv48, VirtIO, CoW fuzzing, and time-travel GDB/Web UI)"
 license = "MIT"
 repository = "https://github.com/PradeepSelvi/ferris-v"
-homepage = "https://github.com/PradeepSelvi/ferris-v"
 documentation = "https://docs.rs/ferris-v"
 readme = "README.md"
 keywords = ["riscv", "emulator", "jit", "gdb", "fuzzing"]

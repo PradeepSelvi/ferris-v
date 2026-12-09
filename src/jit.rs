@@ -9,7 +9,6 @@
 #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod imp {
     use crate::block::DecodedBlock;
-    #[cfg(target_arch = "x86_64")]
     use crate::bus::RAM_BASE;
     #[cfg(target_arch = "x86_64")]
     use crate::cpu::DecodedOp;
