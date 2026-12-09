@@ -1275,6 +1275,8 @@ fn handle_http_client(
     uart_tap: &UiUartTap,
     shutdown: &AtomicBool,
 ) -> io::Result<()> {
+    // BSD/macOS inherits O_NONBLOCK from the non-blocking accept listener.
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
     let _ = stream.set_nodelay(true);
 
