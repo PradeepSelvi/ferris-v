@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -32,6 +32,43 @@ use crate::uart::UiUartTap;
 const INDEX_HTML: &str = include_str!("ui.html");
 const COARSE_TT_INTERVAL: u64 = 262_144;
 const DENSE_TT_INTERVAL: u64 = 128;
+const MAX_UI_CLIENTS: usize = 64;
+const MAX_HTTP_LINE: usize = 8192;
+const MAX_HTTP_HEADERS: usize = 64;
+
+struct ClientSlot(Arc<AtomicUsize>);
+impl Drop for ClientSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn spawn_ui_client(
+    active: &Arc<AtomicUsize>,
+    stream: TcpStream,
+    hub: Arc<UiMailbox>,
+    tap: Arc<UiUartTap>,
+    shut: Arc<AtomicBool>,
+) {
+    let cur = active.load(Ordering::Acquire);
+    if cur >= MAX_UI_CLIENTS {
+        return;
+    }
+    active.fetch_add(1, Ordering::AcqRel);
+    let slot = ClientSlot(Arc::clone(active));
+    thread::spawn(move || {
+        let _guard = slot;
+        let _ = handle_http_client(stream, &hub, &tap, &shut);
+    });
+}
+
+fn is_safe_snap_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.ends_with(".snap")
+        && !Path::new(path)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+}
 
 /// Control commands dispatched from the browser UI to the emulator loop.
 #[derive(Debug, Clone)]
@@ -489,18 +526,20 @@ pub fn serve_machine_ui_listener_with_fuzz_cfg(
     let accept_hub = Arc::clone(&hub);
     let accept_tap = Arc::clone(&tap);
     let accept_shut = Arc::clone(&shutdown);
+    let active_clients = Arc::new(AtomicUsize::new(0));
     let _ = listener.set_nonblocking(true);
 
     let accept_thread = thread::spawn(move || {
         while !accept_shut.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((stream, _)) => {
-                    let c_hub = Arc::clone(&accept_hub);
-                    let c_tap = Arc::clone(&accept_tap);
-                    let c_shut = Arc::clone(&accept_shut);
-                    thread::spawn(move || {
-                        let _ = handle_http_client(stream, &c_hub, &c_tap, &c_shut);
-                    });
+                    spawn_ui_client(
+                        &active_clients,
+                        stream,
+                        Arc::clone(&accept_hub),
+                        Arc::clone(&accept_tap),
+                        Arc::clone(&accept_shut),
+                    );
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(15));
@@ -518,7 +557,7 @@ pub fn serve_machine_ui_listener_with_fuzz_cfg(
                 !session.breakpoints.is_empty() || session.temp_bp.is_some() || has_watch;
 
             if all_wfi {
-                machine.bus.uart.wait_rx_timeout(Duration::from_millis(2));
+                machine.bus.wait_uart_rx_timeout(Duration::from_millis(2));
                 machine.bus.clint.tick(50);
                 machine.run_round(1);
                 session
@@ -1128,9 +1167,17 @@ fn process_batch(
                 } else {
                     path
                 };
-                match crate::snapshot::save_machine_snapshot(machine, &target) {
-                    Ok(()) => session.push_event(format!("Saved snapshot to {target}")),
-                    Err(e) => session.push_event(format!("Snapshot save failed ({target}): {e}")),
+                if !is_safe_snap_path(&target) {
+                    session.push_event(format!(
+                        "Rejected unsafe snapshot path '{target}' (must end with .snap without '..')"
+                    ));
+                } else {
+                    match crate::snapshot::save_machine_snapshot(machine, &target) {
+                        Ok(()) => session.push_event(format!("Saved snapshot to {target}")),
+                        Err(e) => {
+                            session.push_event(format!("Snapshot save failed ({target}): {e}"))
+                        }
+                    }
                 }
             }
             UiCommand::InputKey { code, down } => {
@@ -1280,10 +1327,44 @@ fn handle_http_client(
     let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
     let _ = stream.set_nodelay(true);
 
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let read_capped_line =
+        |rdr: &mut BufReader<TcpStream>, out: &mut String| -> io::Result<usize> {
+            out.clear();
+            let mut total = 0usize;
+            loop {
+                let chunk = rdr.fill_buf()?;
+                if chunk.is_empty() {
+                    return Ok(total);
+                }
+                if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                    let take = pos + 1;
+                    if total + take > MAX_HTTP_LINE {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "HTTP header line too long",
+                        ));
+                    }
+                    out.push_str(&String::from_utf8_lossy(&chunk[..take]));
+                    rdr.consume(take);
+                    return Ok(total + take);
+                }
+                let take = chunk.len();
+                if total + take > MAX_HTTP_LINE {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "HTTP header line too long",
+                    ));
+                }
+                out.push_str(&String::from_utf8_lossy(chunk));
+                rdr.consume(take);
+                total += take;
+            }
+        };
+
     while !shutdown.load(Ordering::Relaxed) {
-        let mut reader = BufReader::new(&stream);
         let mut req_line = String::new();
-        match reader.read_line(&mut req_line) {
+        match read_capped_line(&mut reader, &mut req_line) {
             Ok(0) => break,
             Ok(_) => {}
             Err(e)
@@ -1304,14 +1385,30 @@ fn handle_http_client(
 
         let mut content_len = 0usize;
         let mut want_close = false;
+        let mut hdr_count = 0usize;
         loop {
             let mut h = String::new();
-            if reader.read_line(&mut h)? == 0 {
-                return Ok(());
+            match read_capped_line(&mut reader, &mut h) {
+                Ok(0) => return Ok(()),
+                Ok(_) => {}
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut =>
+                {
+                    if shutdown.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
             }
             let h = h.trim_end_matches(&['\r', '\n'][..]);
             if h.is_empty() {
                 break;
+            }
+            hdr_count += 1;
+            if hdr_count > MAX_HTTP_HEADERS {
+                return Ok(());
             }
             if let Some((k, v)) = h.split_once(':') {
                 let kl = k.trim().to_ascii_lowercase();
@@ -1328,7 +1425,6 @@ fn handle_http_client(
         if content_len > 0 {
             reader.read_exact(&mut body)?;
         }
-        drop(reader);
 
         let (path, query) = match target.split_once('?') {
             Some((p, q)) => (p, q),
@@ -2804,7 +2900,7 @@ pub fn serve_machine64_ui_listener_with_fuzz_cfg(
                 .sync_mode_for_forward(&machine.harts, &mut machine.bus);
             let all_wfi = machine.harts.iter().all(|h| h.wfi || h.halted);
             if all_wfi {
-                machine.bus.uart.wait_rx_timeout(Duration::from_millis(2));
+                machine.bus.wait_uart_rx_timeout(Duration::from_millis(2));
                 machine.bus.clint.tick(50);
                 machine.run_round(1);
             } else if session.breakpoints.is_empty() && session.temp_bp.is_none() {

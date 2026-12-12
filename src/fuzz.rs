@@ -152,7 +152,7 @@ pub fn mutate_input(rng: &mut Rng64, base: &[u8], max_len: usize, buf: &mut Vec<
             // Delete slice
             7 if buf.len() > 1 => {
                 let del_len = 1 + rng.next_usize((buf.len() - 1).min(8));
-                let pos = rng.next_usize(buf.len() - del_len);
+                let pos = rng.next_usize(buf.len() - del_len + 1);
                 buf.drain(pos..pos + del_len);
             }
             // Overwrite contiguous run
@@ -454,7 +454,7 @@ impl FuzzExecSpec {
 
         while steps < self.cfg.max_steps && !machine.should_stop() {
             let h = &machine.harts[0];
-            if h.halted || h.wfi {
+            if h.halted || h.wfi || h.hit_watchpoint.is_some() {
                 break;
             }
             if let Some(spc) = stop_pc {
@@ -1480,22 +1480,20 @@ struct FuzzExecSpec64 {
 impl FuzzExecSpec64 {
     fn inject_input(&self, machine: &mut Machine64, input: &[u8]) {
         if let Some(target_addr) = self.cfg.ram_addr_u64() {
-            let hart = &mut machine.harts[0];
+            let hart = &machine.harts[0];
             let mmu_active = (hart.csr.satp >> 60) != 0;
             for (off, &byte) in input.iter().enumerate() {
                 let va = target_addr.wrapping_add(off as u64);
                 let pa = if mmu_active {
-                    hart.mmu
-                        .translate_checked(
-                            va,
-                            crate::mmu::AccessType::Store,
-                            hart.priv_mode,
-                            hart.csr.mstatus,
-                            hart.csr.satp,
-                            &mut machine.bus.ram,
-                            None,
-                        )
-                        .unwrap_or(va)
+                    let Some(pa) = hart.mmu.peek_translate(
+                        va,
+                        hart.priv_mode,
+                        hart.csr.satp,
+                        &machine.bus.ram,
+                    ) else {
+                        break;
+                    };
+                    pa
                 } else {
                     va
                 };
@@ -1624,7 +1622,7 @@ impl FuzzExecSpec64 {
 
         while steps < self.cfg.max_steps && !machine.should_stop() {
             let h = &machine.harts[0];
-            if h.halted || h.wfi {
+            if h.halted || h.wfi || h.hit_watchpoint.is_some() {
                 break;
             }
             if let Some(spc) = stop_pc {

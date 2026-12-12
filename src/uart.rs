@@ -93,6 +93,7 @@ pub const MONITOR_TRACE: u8 = 3;
 pub struct Uart8250 {
     rx: Option<Receiver<u8>>,
     pending: Option<u8>,
+    rx_fifo: VecDeque<u8>,
     tx_sink: Option<Arc<Mutex<Vec<u8>>>>,
     host_exit: Arc<AtomicBool>,
     monitor_req: Arc<AtomicU8>,
@@ -208,6 +209,7 @@ impl Uart8250 {
         Self {
             rx,
             pending: None,
+            rx_fifo: VecDeque::new(),
             tx_sink,
             host_exit,
             monitor_req,
@@ -257,8 +259,19 @@ impl Uart8250 {
 
     /// Waits up to `timeout` for incoming UART stdin bytes without missing concurrent notifications.
     pub fn wait_rx_timeout(&mut self, timeout: Duration) {
+        self.wait_rx_inner(timeout, true);
+    }
+
+    /// Waits up to `timeout` during WFI without pulling RX bytes directly into `pending` (for replay fidelity).
+    pub fn wait_rx_idle_only(&mut self, timeout: Duration) {
+        self.wait_rx_inner(timeout, false);
+    }
+
+    fn wait_rx_inner(&mut self, timeout: Duration, poll_live: bool) {
         self.flush_stdout();
-        self.poll_rx();
+        if poll_live {
+            self.poll_rx();
+        }
         if self.pending.is_some()
             || self.host_exit_requested()
             || self.monitor_req.load(Ordering::Relaxed) != MONITOR_NONE
@@ -268,9 +281,12 @@ impl Uart8250 {
         }
         if let Some(wake) = self.rx_wake.clone() {
             let seq_before = wake.0.lock().map(|g| *g).unwrap_or(0);
-            self.poll_rx();
+            if poll_live {
+                self.poll_rx();
+            }
             if self.pending.is_some()
                 || self.host_exit_requested()
+                || self.monitor_req.load(Ordering::Relaxed) != MONITOR_NONE
                 || self.ui_tap.as_ref().is_some_and(|t| t.has_rx())
             {
                 return;
@@ -280,7 +296,9 @@ impl Uart8250 {
                     let _ = wake.1.wait_timeout(guard, timeout);
                 }
             }
-            self.poll_rx();
+            if poll_live {
+                self.poll_rx();
+            }
         } else {
             thread::sleep(timeout);
         }
@@ -332,6 +350,7 @@ impl Uart8250 {
         self.dll = dll;
         self.dlm = dlm;
         self.pending = pending;
+        self.rx_fifo.clear();
     }
 
     /// Returns `true` when an unread RX byte is already buffered in the UART.
@@ -364,16 +383,20 @@ impl Uart8250 {
         None
     }
 
-    /// Injects a received byte (live or replayed) into the UART RX holding register.
-    #[inline(always)]
+    /// Injects a received byte (live, fuzzed, or replayed) into the UART RX FIFO.
+    #[inline]
     pub fn push_rx_byte(&mut self, byte: u8) {
-        self.pending = Some(byte);
+        if self.pending.is_none() {
+            self.pending = Some(byte);
+        } else if self.rx_fifo.len() < 4096 {
+            self.rx_fifo.push_back(byte);
+        }
     }
 
     /// Polls the background receiver channel if no byte is currently buffered.
     pub fn poll_rx(&mut self) {
         if let Some(byte) = self.try_recv_live() {
-            self.pending = Some(byte);
+            self.push_rx_byte(byte);
         }
     }
 
@@ -385,7 +408,11 @@ impl Uart8250 {
                 if dlab {
                     self.dll
                 } else {
-                    self.pending.take().unwrap_or(0)
+                    let out = self.pending.take().unwrap_or(0);
+                    if self.pending.is_none() {
+                        self.pending = self.rx_fifo.pop_front();
+                    }
+                    out
                 }
             }
             0x01 => {

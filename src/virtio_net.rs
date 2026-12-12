@@ -218,11 +218,16 @@ impl VirtioNet {
     }
 }
 
+const MAX_NET_TX_FRAME: usize = 65536;
+
 fn handle_tx_chain(ram: &[u8], segs: &[DescSeg], backend: &mut SlirpBackend) {
     let mut raw = Vec::new();
     for &(pa, len, is_write) in segs {
         if is_write || len == 0 {
             continue;
+        }
+        if raw.len().saturating_add(len) > MAX_NET_TX_FRAME {
+            return;
         }
         if let Some(off) = crate::virtq::ram_slice(ram, pa, len) {
             raw.extend_from_slice(&ram[off..off + len]);

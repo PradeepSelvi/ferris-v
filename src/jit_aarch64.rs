@@ -792,6 +792,16 @@ impl A64Buf {
 
         // MMU Sv32 fast-TLB path
         self.patch_branch(&mmu_branch, self.pos());
+        if size > 1 {
+            // Never read/write past the translated 4 KiB page under Sv32; bail to interpreter on straddle.
+            self.ubfx32_low(X1, X0, 12);
+            self.mov_u32(X2, 4096 - (size as u32));
+            self.cmp32(X1, X2);
+            let in_page = self.emit_bcc_placeholder(CC_LS);
+            let b_cross = self.emit_b_placeholder();
+            self.bail(b_cross, inst_idx, rel_pc);
+            self.patch_branch(&in_page, self.pos());
+        }
         self.lsr32_imm(X3, X0, 12);
         self.mov32(X4, X3);
         let tlb_mask_bits = A64_JIT_TLB_SIZE.trailing_zeros() as u8;
@@ -839,6 +849,19 @@ impl A64Buf {
         let done_pos = self.pos();
         self.patch_branch(&bare_ok, done_pos);
         self.patch_branch(&jmp_done, done_pos);
+    }
+
+    fn emit_check_pc_align(&mut self, target_reg: u8, scratch: u8, inst_idx: u32, rel_pc: u32) {
+        self.ldrb_imm(scratch, X19, CTX_ISA_FLAGS);
+        let is_rvc = self.emit_tbnz32_placeholder(scratch, 0);
+        self.mov_u32(scratch, 2);
+        self.tst32(target_reg, scratch);
+        let align_ok = self.emit_bcc_placeholder(CC_EQ);
+        let b_align = self.emit_b_placeholder();
+        self.bail(b_align, inst_idx, rel_pc);
+        let ok_pos = self.pos();
+        self.patch_branch(&is_rvc, ok_pos);
+        self.patch_branch(&align_ok, ok_pos);
     }
 
     fn emit_inline_cov(&mut self, to_pc_reg: u8, from_rel_pc: u32) {
@@ -1491,6 +1514,7 @@ pub fn compile_block_aarch64(blk: &DecodedBlock) -> Option<(Vec<u8>, usize)> {
                 let taken_delta = rel_pc.wrapping_add(offset);
                 cb.ldr32_imm(X0, X19, CTX_PC);
                 cb.emit_add_imm_32(X0, taken_delta);
+                cb.emit_check_pc_align(X0, X2, inst_idx, rel_pc);
                 cb.emit_inline_cov(X0, rel_pc);
                 if taken_delta != 0 {
                     cb.str32_imm(X0, X19, CTX_PC);
@@ -1500,14 +1524,15 @@ pub fn compile_block_aarch64(blk: &DecodedBlock) -> Option<(Vec<u8>, usize)> {
             }
             DecodedOp::Jal { rd, offset } => {
                 ended_with_terminator = true;
-                if rd != 0 {
-                    cb.ldr32_imm(X0, X19, CTX_PC);
-                    cb.emit_add_imm_32(X0, rel_pc.wrapping_add(inst_len));
-                    cb.store_rv_reg(rd, X0);
-                }
                 let target_delta = rel_pc.wrapping_add(offset);
                 cb.ldr32_imm(X0, X19, CTX_PC);
                 cb.emit_add_imm_32(X0, target_delta);
+                cb.emit_check_pc_align(X0, X2, inst_idx, rel_pc);
+                if rd != 0 {
+                    cb.ldr32_imm(X1, X19, CTX_PC);
+                    cb.emit_add_imm_32(X1, rel_pc.wrapping_add(inst_len));
+                    cb.store_rv_reg(rd, X1);
+                }
                 cb.emit_inline_cov(X0, rel_pc);
                 if target_delta != 0 {
                     cb.str32_imm(X0, X19, CTX_PC);
@@ -1521,17 +1546,7 @@ pub fn compile_block_aarch64(blk: &DecodedBlock) -> Option<(Vec<u8>, usize)> {
                 cb.emit_add_imm_32(X0, offset);
                 cb.mov_u32(X2, !1u32);
                 cb.and32(X0, X0, X2);
-
-                cb.ldrb_imm(X2, X19, CTX_ISA_FLAGS);
-                let is_rvc = cb.emit_tbnz32_placeholder(X2, 0);
-                cb.mov_u32(X2, 2);
-                cb.tst32(X0, X2);
-                let align_ok = cb.emit_bcc_placeholder(CC_EQ);
-                let b_jalr = cb.emit_b_placeholder();
-                cb.bail(b_jalr, inst_idx, rel_pc);
-                let jalr_ok = cb.pos();
-                cb.patch_branch(&is_rvc, jalr_ok);
-                cb.patch_branch(&align_ok, jalr_ok);
+                cb.emit_check_pc_align(X0, X2, inst_idx, rel_pc);
 
                 if rd != 0 {
                     cb.ldr32_imm(X1, X19, CTX_PC);
@@ -1596,12 +1611,12 @@ pub fn compile_block_aarch64(blk: &DecodedBlock) -> Option<(Vec<u8>, usize)> {
     let f_hit = cb.emit_bcc_placeholder(CC_EQ);
     cb.ldr64_imm(X9, X19, CTX_TLB_REFILL);
     exit_ok_sites.push(cb.emit_cbz64_placeholder(X9));
-    cb.emit(0xA9BF_7FE0); // stp x0, xzr, [sp, #-16]!
+    cb.emit(0xA9BF_0BE0); // stp x0, x2, [sp, #-16]!
     cb.mov32(X1, X2);
     cb.ldr64_imm(X0, X19, CTX_TLB_HOST);
     cb.mov_u32(X2, 2);
     cb.emit(0xD63F_0000 | ((X9 as u32) << 5)); // blr x9
-    cb.emit(0xA8C1_7FE3); // ldp x3, xzr, [sp], #16
+    cb.emit(0xA8C1_0BE3); // ldp x3, x2, [sp], #16
     exit_ok_sites.push(cb.emit_tbnz64_placeholder(X0, 63));
     cb.mov32(X4, X0);
     cb.mov32(X0, X3);

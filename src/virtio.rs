@@ -247,8 +247,8 @@ fn handle_blk_chain(
         return 0;
     }
     let (hdr_pa, hdr_len, hdr_write) = segs[0];
-    let (status_pa, _status_len, status_write) = segs[segs.len() - 1];
-    if hdr_write || hdr_len < 16 || !status_write {
+    let (status_pa, status_len, status_write) = segs[segs.len() - 1];
+    if hdr_write || hdr_len < 16 || !status_write || status_len == 0 {
         return 0;
     }
     let req_type = read_u32(ram, hdr_pa).unwrap_or(u32::MAX);
@@ -278,7 +278,11 @@ fn handle_blk_chain(
                     break;
                 };
                 offset = next_off;
-                total_written += len as u32;
+                let Some(next_written) = total_written.checked_add(len as u32) else {
+                    ok = false;
+                    break;
+                };
+                total_written = next_written;
             }
             if ok {
                 VIRTIO_BLK_S_OK
@@ -340,5 +344,5 @@ fn handle_blk_chain(
     };
 
     let _ = write_u8(ram, status_pa, status);
-    total_written + 1
+    total_written.saturating_add(1)
 }

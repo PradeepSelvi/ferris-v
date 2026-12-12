@@ -350,6 +350,12 @@ impl Bus {
         }
     }
 
+    /// Waits for UART/timer idle without consuming RX bytes outside `ReplayTape`.
+    pub fn wait_uart_rx_timeout(&mut self, timeout: std::time::Duration) {
+        self.uart.wait_rx_idle_only(timeout);
+        self.poll_uart_rx();
+    }
+
     #[inline]
     fn uart_read8_recorded(&mut self, offset: u32) -> u8 {
         if self.uart.needs_rx_poll(offset) {
