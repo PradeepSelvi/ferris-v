@@ -34,26 +34,37 @@ pub struct LoadedElf64 {
 
 #[inline]
 fn read_u16(bytes: &[u8], off: usize) -> Result<u16, String> {
+    let end = off
+        .checked_add(2)
+        .ok_or_else(|| format!("ELF offset overflow at {off}"))?;
     let slice = bytes
-        .get(off..off + 2)
+        .get(off..end)
         .ok_or_else(|| format!("ELF truncated reading u16 at offset {off}"))?;
-    Ok(u16::from_le_bytes(slice.try_into().unwrap()))
+    Ok(u16::from_le_bytes([slice[0], slice[1]]))
 }
 
 #[inline]
 fn read_u32(bytes: &[u8], off: usize) -> Result<u32, String> {
+    let end = off
+        .checked_add(4)
+        .ok_or_else(|| format!("ELF offset overflow at {off}"))?;
     let slice = bytes
-        .get(off..off + 4)
+        .get(off..end)
         .ok_or_else(|| format!("ELF truncated reading u32 at offset {off}"))?;
-    Ok(u32::from_le_bytes(slice.try_into().unwrap()))
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
 #[inline]
 fn read_u64(bytes: &[u8], off: usize) -> Result<u64, String> {
+    let end = off
+        .checked_add(8)
+        .ok_or_else(|| format!("ELF offset overflow at {off}"))?;
     let slice = bytes
-        .get(off..off + 8)
+        .get(off..end)
         .ok_or_else(|| format!("ELF truncated reading u64 at offset {off}"))?;
-    Ok(u64::from_le_bytes(slice.try_into().unwrap()))
+    Ok(u64::from_le_bytes([
+        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+    ]))
 }
 
 /// Returns `true` if `data` begins with the 4-byte ELF magic header.
@@ -101,8 +112,16 @@ pub fn load_elf(bus: &mut Bus, data: &[u8]) -> Result<LoadedElf, String> {
     let shentsize = read_u16(data, 46)? as usize;
     let shnum = read_u16(data, 48)? as usize;
 
+    if phnum > 0 && phentsize < 32 {
+        return Err(format!(
+            "invalid ELF32 phentsize {phentsize} (expected >= 32)"
+        ));
+    }
     for i in 0..phnum {
-        let off = phoff + i * phentsize;
+        let off = i
+            .checked_mul(phentsize)
+            .and_then(|o| phoff.checked_add(o))
+            .ok_or_else(|| format!("ELF segment {i} header offset overflow"))?;
         let p_type = read_u32(data, off)?;
         if p_type != PT_LOAD {
             continue;
@@ -115,14 +134,30 @@ pub fn load_elf(bus: &mut Bus, data: &[u8]) -> Result<LoadedElf, String> {
 
         let dest_addr = if p_paddr != 0 { p_paddr } else { p_vaddr };
         if p_filesz > 0 {
+            let end = p_offset
+                .checked_add(p_filesz)
+                .ok_or_else(|| format!("ELF segment {i} file offset overflow"))?;
             let seg = data
-                .get(p_offset..p_offset + p_filesz)
+                .get(p_offset..end)
                 .ok_or_else(|| format!("ELF segment {i} out of file bounds"))?;
             bus.load_bytes(dest_addr, seg)?;
         }
         if p_memsz > p_filesz {
-            let zeros = vec![0u8; p_memsz - p_filesz];
-            bus.load_bytes(dest_addr.wrapping_add(p_filesz as u32), &zeros)?;
+            let zero_len = p_memsz - p_filesz;
+            let bss_start = dest_addr
+                .checked_add(p_filesz as u32)
+                .ok_or_else(|| format!("ELF segment {i} BSS address overflow"))?;
+            let zero_buf = [0u8; 65536];
+            let mut rem = zero_len;
+            let mut cur = bss_start;
+            while rem > 0 {
+                let chunk = rem.min(zero_buf.len());
+                bus.load_bytes(cur, &zero_buf[..chunk])?;
+                cur = cur
+                    .checked_add(chunk as u32)
+                    .ok_or_else(|| format!("ELF segment {i} BSS span overflow"))?;
+                rem -= chunk;
+            }
         }
     }
 
@@ -173,28 +208,54 @@ pub fn load_elf64(bus: &mut Bus, data: &[u8]) -> Result<LoadedElf64, String> {
     let shentsize = read_u16(data, 58)? as usize;
     let shnum = read_u16(data, 60)? as usize;
 
+    if phnum > 0 && phentsize < 56 {
+        return Err(format!(
+            "invalid ELF64 phentsize {phentsize} (expected >= 56)"
+        ));
+    }
     for i in 0..phnum {
-        let off = phoff + i * phentsize;
+        let off = i
+            .checked_mul(phentsize)
+            .and_then(|o| phoff.checked_add(o))
+            .ok_or_else(|| format!("ELF64 segment {i} header offset overflow"))?;
         let p_type = read_u32(data, off)?;
         if p_type != PT_LOAD {
             continue;
         }
-        let p_offset = read_u64(data, off + 8)? as usize;
+        let p_offset_u64 = read_u64(data, off + 8)?;
+        let p_offset = usize::try_from(p_offset_u64)
+            .map_err(|_| format!("ELF64 segment {i} offset overflow"))?;
         let p_vaddr = read_u64(data, off + 16)?;
         let p_paddr = read_u64(data, off + 24)?;
-        let p_filesz = read_u64(data, off + 32)? as usize;
-        let p_memsz = read_u64(data, off + 40)? as usize;
+        let p_filesz_u64 = read_u64(data, off + 32)?;
+        let p_memsz_u64 = read_u64(data, off + 40)?;
+        let p_filesz = usize::try_from(p_filesz_u64)
+            .map_err(|_| format!("ELF64 segment {i} filesz overflow"))?;
 
         let dest_addr = if p_paddr != 0 { p_paddr } else { p_vaddr };
         if p_filesz > 0 {
+            let end = p_offset
+                .checked_add(p_filesz)
+                .ok_or_else(|| format!("ELF64 segment {i} file offset overflow"))?;
             let seg = data
-                .get(p_offset..p_offset + p_filesz)
+                .get(p_offset..end)
                 .ok_or_else(|| format!("ELF64 segment {i} out of file bounds"))?;
             bus.load_bytes_u64(dest_addr, seg)?;
         }
-        if p_memsz > p_filesz {
-            let zeros = vec![0u8; p_memsz - p_filesz];
-            bus.load_bytes_u64(dest_addr.wrapping_add(p_filesz as u64), &zeros)?;
+        if p_memsz_u64 > p_filesz_u64 {
+            let mut rem = p_memsz_u64 - p_filesz_u64;
+            let mut cur = dest_addr
+                .checked_add(p_filesz_u64)
+                .ok_or_else(|| format!("ELF64 segment {i} BSS address overflow"))?;
+            let zero_buf = [0u8; 65536];
+            while rem > 0 {
+                let chunk = rem.min(zero_buf.len() as u64) as usize;
+                bus.load_bytes_u64(cur, &zero_buf[..chunk])?;
+                cur = cur
+                    .checked_add(chunk as u64)
+                    .ok_or_else(|| format!("ELF64 segment {i} BSS span overflow"))?;
+                rem -= chunk as u64;
+            }
         }
     }
 
@@ -222,26 +283,34 @@ fn find_symbol64(
     }
 
     for i in 0..shnum {
-        let sh = shoff + i * shentsize;
+        let sh = i
+            .checked_mul(shentsize)
+            .and_then(|o| shoff.checked_add(o))?;
         let sh_type = read_u32(data, sh + 4).ok()?;
         if sh_type != SHT_SYMTAB {
             continue;
         }
-        let sym_off = read_u64(data, sh + 24).ok()? as usize;
-        let sym_size = read_u64(data, sh + 32).ok()? as usize;
+        let sym_off = usize::try_from(read_u64(data, sh + 24).ok()?).ok()?;
+        let sym_size = usize::try_from(read_u64(data, sh + 32).ok()?).ok()?;
         let strtab_idx = read_u32(data, sh + 40).ok()? as usize;
-        let entsize = (read_u64(data, sh + 56).ok()? as usize).max(24);
-        if strtab_idx >= shnum {
+        let entsize = usize::try_from(read_u64(data, sh + 56).ok()?).ok()?.max(24);
+        if strtab_idx >= shnum || sym_off >= data.len() {
             continue;
         }
-        let str_sh = shoff + strtab_idx * shentsize;
-        let str_off = read_u64(data, str_sh + 24).ok()? as usize;
-        let str_size = read_u64(data, str_sh + 32).ok()? as usize;
-        let strtab = data.get(str_off..str_off + str_size)?;
+        let str_sh = strtab_idx
+            .checked_mul(shentsize)
+            .and_then(|o| shoff.checked_add(o))?;
+        let str_off = usize::try_from(read_u64(data, str_sh + 24).ok()?).ok()?;
+        let str_size = usize::try_from(read_u64(data, str_sh + 32).ok()?).ok()?;
+        let str_end = str_off.checked_add(str_size)?;
+        let strtab = data.get(str_off..str_end)?;
 
-        let count = sym_size / entsize;
+        let avail = (data.len() - sym_off).min(sym_size);
+        let count = avail / entsize;
         for s in 0..count {
-            let entry = sym_off + s * entsize;
+            let entry = s
+                .checked_mul(entsize)
+                .and_then(|o| sym_off.checked_add(o))?;
             let st_name = read_u32(data, entry).ok()? as usize;
             let st_value = read_u64(data, entry + 8).ok()?;
             if st_name < strtab.len() {
@@ -275,52 +344,76 @@ pub fn extract_symbols64(data: &[u8]) -> Vec<ElfSymbol> {
     }
     let mut out = Vec::new();
     for i in 0..shnum {
-        let sh = shoff + i * shentsize;
+        let Some(sh) = i.checked_mul(shentsize).and_then(|o| shoff.checked_add(o)) else {
+            break;
+        };
         let Ok(sh_type) = read_u32(data, sh + 4) else {
             continue;
         };
         if sh_type != SHT_SYMTAB {
             continue;
         }
-        let Ok(sym_off) = read_u64(data, sh + 24).map(|v| v as usize) else {
+        let Ok(sym_off) =
+            read_u64(data, sh + 24).and_then(|v| usize::try_from(v).map_err(|_| String::new()))
+        else {
             continue;
         };
-        let Ok(sym_size) = read_u64(data, sh + 32).map(|v| v as usize) else {
+        let Ok(sym_size) =
+            read_u64(data, sh + 32).and_then(|v| usize::try_from(v).map_err(|_| String::new()))
+        else {
             continue;
         };
         let Ok(strtab_idx) = read_u32(data, sh + 40).map(|v| v as usize) else {
             continue;
         };
-        let Ok(entsize) = read_u64(data, sh + 56).map(|v| (v as usize).max(24)) else {
+        let Ok(entsize) = read_u64(data, sh + 56)
+            .and_then(|v| usize::try_from(v).map_err(|_| String::new()))
+            .map(|v| v.max(24))
+        else {
             continue;
         };
-        if strtab_idx >= shnum {
+        if strtab_idx >= shnum || sym_off >= data.len() {
             continue;
         }
-        let str_sh = shoff + strtab_idx * shentsize;
-        let Ok(str_off) = read_u64(data, str_sh + 24).map(|v| v as usize) else {
+        let Some(str_sh) = strtab_idx
+            .checked_mul(shentsize)
+            .and_then(|o| shoff.checked_add(o))
+        else {
             continue;
         };
-        let Ok(str_size) = read_u64(data, str_sh + 32).map(|v| v as usize) else {
+        let Ok(str_off) =
+            read_u64(data, str_sh + 24).and_then(|v| usize::try_from(v).map_err(|_| String::new()))
+        else {
             continue;
         };
-        let Some(strtab) = data.get(str_off..str_off + str_size) else {
+        let Ok(str_size) =
+            read_u64(data, str_sh + 32).and_then(|v| usize::try_from(v).map_err(|_| String::new()))
+        else {
             continue;
         };
-        let count = sym_size / entsize;
+        let Some(strtab) = str_off
+            .checked_add(str_size)
+            .and_then(|end| data.get(str_off..end))
+        else {
+            continue;
+        };
+        let avail = (data.len() - sym_off).min(sym_size);
+        let count = avail / entsize;
         for s in 0..count {
-            let entry = sym_off + s * entsize;
+            let Some(entry) = s.checked_mul(entsize).and_then(|o| sym_off.checked_add(o)) else {
+                break;
+            };
             let Ok(st_name) = read_u32(data, entry).map(|v| v as usize) else {
-                continue;
+                break;
             };
             let Some(&st_info) = data.get(entry + 4) else {
-                continue;
+                break;
             };
             let Ok(st_value) = read_u64(data, entry + 8) else {
-                continue;
+                break;
             };
             let Ok(st_size) = read_u64(data, entry + 16) else {
-                continue;
+                break;
             };
             let stt = st_info & 0xF;
             if (stt == 2 || (stt == 0 && st_value != 0)) && st_name < strtab.len() {
@@ -356,7 +449,9 @@ fn find_symbol(
     }
 
     for i in 0..shnum {
-        let sh = shoff + i * shentsize;
+        let sh = i
+            .checked_mul(shentsize)
+            .and_then(|o| shoff.checked_add(o))?;
         let sh_type = read_u32(data, sh + 4).ok()?;
         if sh_type != SHT_SYMTAB {
             continue;
@@ -366,17 +461,23 @@ fn find_symbol(
         let strtab_idx = read_u32(data, sh + 24).ok()? as usize;
         let entsize = (read_u32(data, sh + 36).ok()? as usize).max(16);
 
-        if strtab_idx >= shnum {
+        if strtab_idx >= shnum || sym_off >= data.len() {
             continue;
         }
-        let str_sh = shoff + strtab_idx * shentsize;
+        let str_sh = strtab_idx
+            .checked_mul(shentsize)
+            .and_then(|o| shoff.checked_add(o))?;
         let str_off = read_u32(data, str_sh + 16).ok()? as usize;
         let str_size = read_u32(data, str_sh + 20).ok()? as usize;
-        let strtab = data.get(str_off..str_off + str_size)?;
+        let str_end = str_off.checked_add(str_size)?;
+        let strtab = data.get(str_off..str_end)?;
 
-        let count = sym_size / entsize;
+        let avail = (data.len() - sym_off).min(sym_size);
+        let count = avail / entsize;
         for s in 0..count {
-            let entry = sym_off + s * entsize;
+            let entry = s
+                .checked_mul(entsize)
+                .and_then(|o| sym_off.checked_add(o))?;
             let st_name = read_u32(data, entry).ok()? as usize;
             let st_value = read_u32(data, entry + 4).ok()?;
             if st_name < strtab.len() {
@@ -411,7 +512,9 @@ pub fn extract_symbols(data: &[u8]) -> Vec<ElfSymbol> {
 
     let mut out = Vec::new();
     for i in 0..shnum {
-        let sh = shoff + i * shentsize;
+        let Some(sh) = i.checked_mul(shentsize).and_then(|o| shoff.checked_add(o)) else {
+            break;
+        };
         let Ok(sh_type) = read_u32(data, sh + 4) else {
             continue;
         };
@@ -430,34 +533,45 @@ pub fn extract_symbols(data: &[u8]) -> Vec<ElfSymbol> {
         let Ok(entsize) = read_u32(data, sh + 36).map(|v| (v as usize).max(16)) else {
             continue;
         };
-        if strtab_idx >= shnum {
+        if strtab_idx >= shnum || sym_off >= data.len() {
             continue;
         }
-        let str_sh = shoff + strtab_idx * shentsize;
+        let Some(str_sh) = strtab_idx
+            .checked_mul(shentsize)
+            .and_then(|o| shoff.checked_add(o))
+        else {
+            continue;
+        };
         let Ok(str_off) = read_u32(data, str_sh + 16).map(|v| v as usize) else {
             continue;
         };
         let Ok(str_size) = read_u32(data, str_sh + 20).map(|v| v as usize) else {
             continue;
         };
-        let Some(strtab) = data.get(str_off..str_off + str_size) else {
+        let Some(strtab) = str_off
+            .checked_add(str_size)
+            .and_then(|end| data.get(str_off..end))
+        else {
             continue;
         };
 
-        let count = sym_size / entsize;
+        let avail = (data.len() - sym_off).min(sym_size);
+        let count = avail / entsize;
         for s in 0..count {
-            let entry = sym_off + s * entsize;
+            let Some(entry) = s.checked_mul(entsize).and_then(|o| sym_off.checked_add(o)) else {
+                break;
+            };
             let Ok(st_name) = read_u32(data, entry).map(|v| v as usize) else {
-                continue;
+                break;
             };
             let Ok(st_value) = read_u32(data, entry + 4) else {
-                continue;
+                break;
             };
             let Ok(st_size) = read_u32(data, entry + 8) else {
-                continue;
+                break;
             };
             let Some(&st_info) = data.get(entry + 12) else {
-                continue;
+                break;
             };
             let stt = st_info & 0xF;
             // Include STT_FUNC (2) and non-zero-address STT_NOTYPE (0) labels for bare-metal asm.

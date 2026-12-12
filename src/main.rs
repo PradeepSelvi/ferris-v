@@ -1502,8 +1502,7 @@ pub fn main() -> ExitCode {
                 let cap_us = us_left.clamp(50, 1000);
                 machine
                     .bus
-                    .uart
-                    .wait_rx_timeout(Duration::from_micros(cap_us));
+                    .wait_uart_rx_timeout(Duration::from_micros(cap_us));
                 let elapsed_us = before.elapsed().as_micros().max(1) as u64;
                 machine
                     .bus
@@ -2051,8 +2050,7 @@ fn run_rv64(
                 let cap_us = ticks_left.div_ceil(ticks_per_us).clamp(50, 1000);
                 machine
                     .bus
-                    .uart
-                    .wait_rx_timeout(Duration::from_micros(cap_us));
+                    .wait_uart_rx_timeout(Duration::from_micros(cap_us));
                 let elapsed_us = before.elapsed().as_micros().max(1) as u64;
                 machine
                     .bus

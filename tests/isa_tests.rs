@@ -6241,3 +6241,297 @@ fn built_in_demo_firmware_boots_and_renders() {
     assert_eq!(cpu.bus.read32(RAM_BASE + 0x0002_0004).unwrap(), 144);
     assert_ne!(cpu.bus.display.simplefb_read32(0), 0);
 }
+
+#[test]
+fn phase_n_virtio9p_sandbox_open_flags_and_dos_guards() {
+    use ferris_v::virtio_9p::Virtio9p;
+
+    let tmp = std::env::temp_dir().join(format!("ferris_v_9p_sec_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let share = tmp.join("share");
+    fs::create_dir_all(&share).unwrap();
+    fs::write(tmp.join("outside_secret.txt"), b"TOP_SECRET").unwrap();
+    fs::write(share.join("inside.txt"), b"hello_9p").unwrap();
+
+    let mut dev = Virtio9p::with_root(&share, "host").unwrap();
+    let mut ram = vec![0u8; 256 * 1024];
+
+    // Setup Virtqueue 0 at PA 0x8000_0000 / 0x8000_1000 / 0x8000_2000 (relative off in ram).
+    let desc_off = 0x1000usize;
+    let avail_off = 0x2000usize;
+    let used_off = 0x3000usize;
+    let req_off = 0x4000usize;
+    let resp_off = 0x8000usize;
+    dev.write32(0x030, 0, &mut ram);
+    dev.write32(0x038, 16, &mut ram);
+    dev.write32(0x080, (RAM_BASE as usize + desc_off) as u32, &mut ram);
+    dev.write32(0x090, (RAM_BASE as usize + avail_off) as u32, &mut ram);
+    dev.write32(0x0A0, (RAM_BASE as usize + used_off) as u32, &mut ram);
+    dev.write32(0x044, 1, &mut ram);
+
+    let mut avail_seq = 0u16;
+    let mut send_9p = |mtype: u8, tag: u16, body: &[u8]| -> (u8, Vec<u8>) {
+        let total = (7 + body.len()) as u32;
+        ram[req_off..req_off + 4].copy_from_slice(&total.to_le_bytes());
+        ram[req_off + 4] = mtype;
+        ram[req_off + 5..req_off + 7].copy_from_slice(&tag.to_le_bytes());
+        ram[req_off + 7..req_off + 7 + body.len()].copy_from_slice(body);
+        ram[resp_off..resp_off + 512].fill(0);
+
+        // Desc 0 (RO req), Desc 1 (RW resp)
+        let d0 = desc_off;
+        ram[d0..d0 + 8].copy_from_slice(&((RAM_BASE as usize + req_off) as u64).to_le_bytes());
+        ram[d0 + 8..d0 + 12].copy_from_slice(&total.to_le_bytes());
+        ram[d0 + 12..d0 + 14].copy_from_slice(&1u16.to_le_bytes()); // F_NEXT
+        ram[d0 + 14..d0 + 16].copy_from_slice(&1u16.to_le_bytes());
+        let d1 = desc_off + 16;
+        ram[d1..d1 + 8].copy_from_slice(&((RAM_BASE as usize + resp_off) as u64).to_le_bytes());
+        ram[d1 + 8..d1 + 12].copy_from_slice(&512u32.to_le_bytes());
+        ram[d1 + 12..d1 + 14].copy_from_slice(&2u16.to_le_bytes()); // F_WRITE
+
+        let slot = (avail_seq % 16) as usize;
+        ram[avail_off + 4 + slot * 2..avail_off + 6 + slot * 2]
+            .copy_from_slice(&0u16.to_le_bytes());
+        avail_seq = avail_seq.wrapping_add(1);
+        ram[avail_off + 2..avail_off + 4].copy_from_slice(&avail_seq.to_le_bytes());
+        dev.write32(0x050, 0, &mut ram);
+
+        let rlen = u32::from_le_bytes(ram[resp_off..resp_off + 4].try_into().unwrap()) as usize;
+        (
+            ram[resp_off + 4],
+            ram[resp_off + 7..resp_off + rlen].to_vec(),
+        )
+    };
+
+    let push_p9_str = |buf: &mut Vec<u8>, s: &str| {
+        buf.extend_from_slice(&(s.len() as u16).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    };
+
+    // 1. Version + Attach root fid=1
+    let mut b_ver = Vec::new();
+    b_ver.extend_from_slice(&65536u32.to_le_bytes());
+    push_p9_str(&mut b_ver, "9P2000.L");
+    assert_eq!(send_9p(100, 1, &b_ver).0, 101);
+
+    let mut b_att = Vec::new();
+    b_att.extend_from_slice(&1u32.to_le_bytes());
+    b_att.extend_from_slice(&u32::MAX.to_le_bytes());
+    push_p9_str(&mut b_att, "root");
+    push_p9_str(&mut b_att, "");
+    assert_eq!(send_9p(104, 2, &b_att).0, 105);
+
+    // 2. Reject escaping symlink targets (`../outside_secret.txt` and `/etc/passwd`)
+    for symtgt in ["../outside_secret.txt", "/etc/passwd"] {
+        let mut b_sym = Vec::new();
+        b_sym.extend_from_slice(&1u32.to_le_bytes());
+        push_p9_str(&mut b_sym, "escape_lnk");
+        push_p9_str(&mut b_sym, symtgt);
+        b_sym.extend_from_slice(&0u32.to_le_bytes());
+        let (rtype, err) = send_9p(16, 3, &b_sym);
+        assert_eq!(
+            rtype, 7,
+            "escaping symlink target {symtgt} must return Rlerror"
+        );
+        assert_eq!(u32::from_le_bytes(err[..4].try_into().unwrap()), 13); // EACCES
+    }
+
+    // 3. Walk to `inside.txt` as fid=2; enforce open-mode checks (`TREAD` requires lopen & non-WRONLY).
+    let mut b_walk = Vec::new();
+    b_walk.extend_from_slice(&1u32.to_le_bytes());
+    b_walk.extend_from_slice(&2u32.to_le_bytes());
+    b_walk.extend_from_slice(&1u16.to_le_bytes());
+    push_p9_str(&mut b_walk, "inside.txt");
+    assert_eq!(send_9p(110, 4, &b_walk).0, 111);
+
+    let mut b_read = Vec::new();
+    b_read.extend_from_slice(&2u32.to_le_bytes());
+    b_read.extend_from_slice(&0u64.to_le_bytes());
+    b_read.extend_from_slice(&16u32.to_le_bytes());
+    assert_eq!(send_9p(116, 5, &b_read).0, 7); // unopened fid -> EBADF
+
+    let mut b_open_wo = Vec::new();
+    b_open_wo.extend_from_slice(&2u32.to_le_bytes());
+    b_open_wo.extend_from_slice(&1u32.to_le_bytes()); // O_WRONLY
+    assert_eq!(send_9p(12, 6, &b_open_wo).0, 13);
+    assert_eq!(send_9p(116, 7, &b_read).0, 7); // O_WRONLY rejects TREAD
+
+    let mut b_open_ro = Vec::new();
+    b_open_ro.extend_from_slice(&2u32.to_le_bytes());
+    b_open_ro.extend_from_slice(&0u32.to_le_bytes()); // O_RDONLY
+    assert_eq!(send_9p(12, 8, &b_open_ro).0, 13);
+    let (rt, rd) = send_9p(116, 9, &b_read);
+    assert_eq!(rt, 117);
+    assert_eq!(&rd[4..], b"hello_9p");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn phase_n_elf_gpu_and_gdb_dos_guards() {
+    use ferris_v::elf;
+    use ferris_v::gpu::{DisplayState, VirtioGpu};
+
+    // 1. Crafted ELF64 with huge p_memsz & sym_size must fail cleanly without OOM or hang.
+    let mut elf64 = vec![0u8; 64 + 56 + 64 * 2];
+    elf64[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+    elf64[4] = 2; // ELFCLASS64
+    elf64[5] = 1; // ELFDATA2LSB
+    elf64[18..20].copy_from_slice(&0x00F3u16.to_le_bytes()); // EM_RISCV
+    elf64[32..40].copy_from_slice(&64u64.to_le_bytes()); // phoff
+    elf64[40..48].copy_from_slice(&(64u64 + 56).to_le_bytes()); // shoff
+    elf64[54..56].copy_from_slice(&56u16.to_le_bytes()); // phentsize
+    elf64[56..58].copy_from_slice(&1u16.to_le_bytes()); // phnum
+    elf64[58..60].copy_from_slice(&64u16.to_le_bytes()); // shentsize
+    elf64[60..62].copy_from_slice(&2u16.to_le_bytes()); // shnum
+                                                        // PT_LOAD with huge p_memsz
+    let ph = 64;
+    elf64[ph..ph + 4].copy_from_slice(&1u32.to_le_bytes());
+    elf64[ph + 24..ph + 32].copy_from_slice(&(RAM_BASE as u64).to_le_bytes());
+    elf64[ph + 40..ph + 48].copy_from_slice(&0xFFFF_FFFF_FFFFu64.to_le_bytes());
+    // SYMTAB section with sym_size = u64::MAX
+    let sh = 64 + 56;
+    elf64[sh + 4..sh + 8].copy_from_slice(&2u32.to_le_bytes()); // SHT_SYMTAB
+    elf64[sh + 24..sh + 32].copy_from_slice(&0u64.to_le_bytes());
+    elf64[sh + 32..sh + 40].copy_from_slice(&u64::MAX.to_le_bytes());
+    elf64[sh + 40..sh + 44].copy_from_slice(&1u32.to_le_bytes());
+    elf64[sh + 56..sh + 64].copy_from_slice(&24u64.to_le_bytes());
+    let sh_str = sh + 64;
+    elf64[sh_str + 24..sh_str + 32].copy_from_slice(&0u64.to_le_bytes());
+    elf64[sh_str + 32..sh_str + 40].copy_from_slice(&16u64.to_le_bytes());
+
+    let mut bus = Bus::with_ram_size(128 * 1024, Uart8250::new_headless(None, None));
+    assert!(elf::load_elf64(&mut bus, &elf64).is_err());
+    let _ = elf::extract_symbols64(&elf64);
+
+    // 2. VirtIO-GPU huge TRANSFER_TO_HOST_2D offset & ATTACH_BACKING nr_entries must not panic/hang.
+    let mut gpu = VirtioGpu::attached();
+    let mut disp = DisplayState::default();
+    let mut ram = vec![0u8; 128 * 1024];
+    let d_off = 0x1000usize;
+    let a_off = 0x2000usize;
+    let u_off = 0x3000usize;
+    let req_off = 0x4000usize;
+    let resp_off = 0x5000usize;
+    gpu.write32(0x030, 0, &mut ram, &mut disp);
+    gpu.write32(0x038, 16, &mut ram, &mut disp);
+    gpu.write32(
+        0x080,
+        (RAM_BASE as usize + d_off) as u32,
+        &mut ram,
+        &mut disp,
+    );
+    gpu.write32(
+        0x090,
+        (RAM_BASE as usize + a_off) as u32,
+        &mut ram,
+        &mut disp,
+    );
+    gpu.write32(
+        0x0A0,
+        (RAM_BASE as usize + u_off) as u32,
+        &mut ram,
+        &mut disp,
+    );
+    gpu.write32(0x044, 1, &mut ram, &mut disp);
+    // Transfer cmd with offset = u64::MAX - 8
+    ram[req_off..req_off + 4].copy_from_slice(&0x0105u32.to_le_bytes());
+    ram[req_off + 40..req_off + 48].copy_from_slice(&(u64::MAX - 8).to_le_bytes());
+    ram[req_off + 48..req_off + 52].copy_from_slice(&1u32.to_le_bytes());
+    ram[d_off..d_off + 8].copy_from_slice(&((RAM_BASE as usize + req_off) as u64).to_le_bytes());
+    ram[d_off + 8..d_off + 12].copy_from_slice(&56u32.to_le_bytes());
+    ram[d_off + 12..d_off + 14].copy_from_slice(&1u16.to_le_bytes());
+    ram[d_off + 14..d_off + 16].copy_from_slice(&1u16.to_le_bytes());
+    ram[d_off + 16..d_off + 24]
+        .copy_from_slice(&((RAM_BASE as usize + resp_off) as u64).to_le_bytes());
+    ram[d_off + 24..d_off + 28].copy_from_slice(&64u32.to_le_bytes());
+    ram[d_off + 28..d_off + 30].copy_from_slice(&2u16.to_le_bytes());
+    ram[a_off + 2..a_off + 4].copy_from_slice(&1u16.to_le_bytes());
+    gpu.write32(0x050, 0, &mut ram, &mut disp);
+
+    // 3. GDB oversized `m` length returns E01 cleanly instead of OOM.
+    let (mut cpu, _) = make_cpu(&[0x0000_006F]);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+        let (s, _) = listener.accept().unwrap();
+        gdb::serve_stream(&mut cpu, s).unwrap();
+    });
+    let mut cli = TcpStream::connect(addr).unwrap();
+    let pkt = |body: &str| -> String {
+        let c: u8 = body.bytes().fold(0, |a, b| a.wrapping_add(b));
+        format!("${body}#{c:02x}")
+    };
+    cli.write_all(pkt("m80000000,ffffffff").as_bytes()).unwrap();
+    cli.flush().unwrap();
+    let mut acc = Vec::new();
+    let mut buf = [0u8; 64];
+    while !String::from_utf8_lossy(&acc).contains("E01") {
+        let n = cli.read(&mut buf).unwrap();
+        assert!(n > 0, "unexpected EOF waiting for GDB E01");
+        acc.extend_from_slice(&buf[..n]);
+    }
+    let s = String::from_utf8_lossy(&acc);
+    assert!(s.contains("E01"), "unexpected gdb reply: {s}");
+    cli.write_all(pkt("k").as_bytes()).unwrap();
+    let _ = srv.join();
+}
+
+#[test]
+fn phase_n_uart_fifo_and_replay_tape_preserve_events() {
+    use ferris_v::replay::{NonDetEvent, ReplayMode, ReplayTape, TimeTravelEngine};
+
+    // 1. Multi-byte push_rx_byte must queue in FIFO without dropping intermediate bytes.
+    let mut uart = Uart8250::new_headless(None, None);
+    for &b in b"abc" {
+        uart.push_rx_byte(b);
+    }
+    assert!(uart.has_rx_buffered());
+    assert_eq!(uart.read8_no_poll(0x00), b'a');
+    assert_eq!(uart.read8_no_poll(0x00), b'b');
+    assert_eq!(uart.read8_no_poll(0x00), b'c');
+    assert!(!uart.has_rx_buffered());
+    assert_eq!(uart.read8_no_poll(0x00), 0);
+
+    // 2. TimeTravelEngine initialized on ReplayMode::Replay keeps ReplayMode::Replay active.
+    let prog = [
+        enc_i(1, 10, 0, 10, 0x13),
+        enc_i(1, 10, 0, 10, 0x13),
+        0x0000_006F,
+    ];
+    let (cpu, _) = make_cpu(&prog);
+    let harts = vec![cpu.hart];
+    let mut bus = cpu.bus;
+    bus.recorder = ReplayTape::replay(vec![NonDetEvent::UartRx { seq: 0, byte: b'Z' }]);
+    let mut tt = TimeTravelEngine::new(&harts, &mut bus, 8, 8);
+    assert_eq!(bus.recorder.mode, ReplayMode::Replay);
+    tt.sync_mode_for_forward(&harts, &mut bus);
+    assert_eq!(bus.recorder.mode, ReplayMode::Replay);
+    assert_eq!(bus.recorder.on_uart_poll(|| None), Some(b'Z'));
+}
+
+#[test]
+fn phase_n_aarch64_jit_sv32_straddle_and_align_guards() {
+    use ferris_v::block::DecodedBlock;
+    use ferris_v::cpu::DecodedOp;
+    use ferris_v::jit_aarch64::compile_block_aarch64;
+
+    let mut blk = DecodedBlock::empty();
+    blk.len = 2;
+    blk.insts[0].op = DecodedOp::Load {
+        f3: 2,
+        rd: 10,
+        rs1: 2,
+        offset: 0,
+    };
+    blk.insts[1].op = DecodedOp::Jal { rd: 1, offset: 8 };
+    let (code, _) = compile_block_aarch64(&blk).expect("A64 block compiled");
+    // Cross-page fetch refill must save/restore X2 (stp x0, x2, [sp, #-16]! / ldp x3, x2, [sp], #16).
+    let has_stp_x0_x2 = code
+        .chunks(4)
+        .any(|c| c.len() == 4 && u32::from_le_bytes([c[0], c[1], c[2], c[3]]) == 0xA9BF_0BE0);
+    let has_ldp_x3_x2 = code
+        .chunks(4)
+        .any(|c| c.len() == 4 && u32::from_le_bytes([c[0], c[1], c[2], c[3]]) == 0xA8C1_0BE3);
+    assert!(has_stp_x0_x2 && has_ldp_x3_x2);
+}

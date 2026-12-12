@@ -247,6 +247,10 @@ impl Default for VirtioGpu {
     }
 }
 
+const MAX_GPU_REQ_BYTES: usize = 16 * 1024 * 1024;
+const MAX_GPU_RESOURCES: usize = 128;
+const MAX_GPU_BACKING_BYTES: usize = 64 * 1024 * 1024;
+
 impl VirtioGpu {
     pub fn empty() -> Self {
         Self {
@@ -326,7 +330,17 @@ impl VirtioGpu {
             self.events_read &= !val;
             return;
         }
+        let was_reset = offset == 0x070 && val == 0;
         let Some(kicked) = self.mmio.write_common(offset, val) else {
+            if was_reset {
+                self.resources.clear();
+                self.scanout_res = 0;
+                self.scanout_rect = (0, 0, 0, 0);
+                self.cursor_x = 0;
+                self.cursor_y = 0;
+                self.cursor_res = 0;
+                self.events_read = 0;
+            }
             return;
         };
         if kicked == 0 || kicked == 1 {
@@ -357,6 +371,9 @@ fn concat_segs(ram: &[u8], segs: &[DescSeg], writable: bool) -> Vec<u8> {
     let mut out = Vec::new();
     for &(pa, len, is_w) in segs {
         if is_w == writable {
+            if out.len().saturating_add(len) > MAX_GPU_REQ_BYTES {
+                break;
+            }
             if let Some(s) = read_slice(ram, pa, len) {
                 out.extend_from_slice(s);
             }
@@ -380,12 +397,18 @@ fn write_resp_segs(ram: &mut [u8], segs: &[DescSeg], data: &[u8]) -> u32 {
 
 #[inline]
 fn le_u32(buf: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes(buf.get(off..off + 4).unwrap_or(&[0; 4]).try_into().unwrap())
+    off.checked_add(4)
+        .and_then(|end| buf.get(off..end))
+        .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+        .unwrap_or(0)
 }
 
 #[inline]
 fn le_u64(buf: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes(buf.get(off..off + 8).unwrap_or(&[0; 8]).try_into().unwrap())
+    off.checked_add(8)
+        .and_then(|end| buf.get(off..end))
+        .map(|s| u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
+        .unwrap_or(0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -416,6 +439,7 @@ fn handle_gpu_cmd(
             resp_len = 24 + 16 * 24;
             full_resp.resize(resp_len, 0);
             full_resp[0..4].copy_from_slice(&resp_type.to_le_bytes());
+            full_resp[4..24].copy_from_slice(&req[4..24]);
             // pmodes[0]: rect = (0, 0, width, height), enabled = 1
             full_resp[32..36].copy_from_slice(&display.width.to_le_bytes());
             full_resp[36..40].copy_from_slice(&display.height.to_le_bytes());
@@ -427,7 +451,13 @@ fn handle_gpu_cmd(
             let format = le_u32(&req, 28);
             let width = le_u32(&req, 32);
             let height = le_u32(&req, 36);
-            if resource_id == 0 || width == 0 || height == 0 || width > 4096 || height > 4096 {
+            if resource_id == 0
+                || width == 0
+                || height == 0
+                || width > 4096
+                || height > 4096
+                || (!resources.contains_key(&resource_id) && resources.len() >= MAX_GPU_RESOURCES)
+            {
                 resp_type = VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
             } else {
                 let bytes = (width as usize) * (height as usize) * 4;
@@ -452,15 +482,14 @@ fn handle_gpu_cmd(
         }
         VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING if req.len() >= 32 => {
             let resource_id = le_u32(&req, 24);
-            let nr_entries = le_u32(&req, 28) as usize;
+            let max_in_req = (req.len() - 32) / 16;
+            let nr_entries = (le_u32(&req, 28) as usize).min(max_in_req).min(1024);
             if let Some(res) = resources.get_mut(&resource_id) {
                 res.backing.clear();
                 for i in 0..nr_entries {
                     let eoff = 32 + i * 16;
-                    if eoff + 16 <= req.len() {
-                        res.backing
-                            .push((le_u64(&req, eoff), le_u32(&req, eoff + 8)));
-                    }
+                    res.backing
+                        .push((le_u64(&req, eoff), le_u32(&req, eoff + 8)));
                 }
             } else {
                 resp_type = VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
@@ -496,28 +525,50 @@ fn handle_gpu_cmd(
             let offset = le_u64(&req, 40);
             let resource_id = le_u32(&req, 48);
             if let Some(res) = resources.get_mut(&resource_id) {
-                // Flatten backing guest slices into resource buffer row by row.
-                let stride = (res.width as usize) * 4;
+                // Flatten backing guest slices into resource buffer row by row with overflow/OOM guards.
+                let stride = (res.width as usize).saturating_mul(4);
                 let mut flat_backing = Vec::new();
                 for &(pa, len) in &res.backing {
-                    if let Some(s) = read_slice(ram, pa as u32, len as usize) {
-                        flat_backing.extend_from_slice(s);
+                    if let Ok(pa32) = u32::try_from(pa) {
+                        if flat_backing.len().saturating_add(len as usize) > MAX_GPU_BACKING_BYTES {
+                            break;
+                        }
+                        if let Some(s) = read_slice(ram, pa32, len as usize) {
+                            flat_backing.extend_from_slice(s);
+                        }
                     }
                 }
-                for row in 0..rh {
-                    let dst_y = ry.saturating_add(row) as usize;
-                    if dst_y >= res.height as usize {
-                        break;
-                    }
+                if let Ok(base_off) = usize::try_from(offset) {
+                    let rx_off = (rx as usize).saturating_mul(4);
                     let cols = rw.min(res.width.saturating_sub(rx)) as usize;
-                    let src_start = (offset as usize) + (row as usize) * stride;
-                    let dst_start = dst_y * stride + (rx as usize) * 4;
-                    let nbytes = cols * 4;
-                    if src_start + nbytes <= flat_backing.len()
-                        && dst_start + nbytes <= res.pixels.len()
-                    {
-                        res.pixels[dst_start..dst_start + nbytes]
-                            .copy_from_slice(&flat_backing[src_start..src_start + nbytes]);
+                    let nbytes = cols.saturating_mul(4);
+                    for row in 0..rh {
+                        let dst_y = ry.saturating_add(row) as usize;
+                        if dst_y >= res.height as usize {
+                            break;
+                        }
+                        let Some(src_start) = (row as usize)
+                            .checked_mul(stride)
+                            .and_then(|r| base_off.checked_add(r))
+                        else {
+                            break;
+                        };
+                        let Some(src_end) = src_start.checked_add(nbytes) else {
+                            break;
+                        };
+                        let Some(dst_start) = dst_y
+                            .checked_mul(stride)
+                            .and_then(|r| r.checked_add(rx_off))
+                        else {
+                            break;
+                        };
+                        let Some(dst_end) = dst_start.checked_add(nbytes) else {
+                            break;
+                        };
+                        if src_end <= flat_backing.len() && dst_end <= res.pixels.len() {
+                            res.pixels[dst_start..dst_end]
+                                .copy_from_slice(&flat_backing[src_start..src_end]);
+                        }
                     }
                 }
             } else {
@@ -562,6 +613,7 @@ fn handle_gpu_cmd(
     }
 
     resp[0..4].copy_from_slice(&resp_type.to_le_bytes());
+    resp[4..24].copy_from_slice(&req[4..24]);
     write_resp_segs(ram, segs, &resp[..resp_len])
 }
 

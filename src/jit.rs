@@ -286,12 +286,19 @@ mod imp {
                 old_protect: *mut u32,
             ) -> i32;
             fn VirtualFree(addr: *mut u8, size: usize, free_type: u32) -> i32;
+            #[cfg(target_arch = "aarch64")]
+            fn GetCurrentProcess() -> isize;
+            #[cfg(target_arch = "aarch64")]
+            fn FlushInstructionCache(process: isize, base: *const u8, size: usize) -> i32;
         }
         const MEM_COMMIT_RESERVE: u32 = 0x3000;
         const MEM_RELEASE: u32 = 0x8000;
         const PAGE_READWRITE: u32 = 0x04;
         const PAGE_EXECUTE_READ: u32 = 0x20;
 
+        pub fn page_size() -> usize {
+            4096
+        }
         pub unsafe fn alloc_rw(size: usize) -> *mut u8 {
             VirtualAlloc(
                 std::ptr::null_mut(),
@@ -315,12 +322,18 @@ mod imp {
         }
         pub unsafe fn before_write() {}
         pub unsafe fn after_write() {}
-        pub unsafe fn flush_icache(_ptr: *mut u8, _len: usize) {}
+        pub unsafe fn flush_icache(ptr: *mut u8, len: usize) {
+            #[cfg(target_arch = "aarch64")]
+            let _ = FlushInstructionCache(GetCurrentProcess(), ptr, len);
+            #[cfg(not(target_arch = "aarch64"))]
+            let _ = (ptr, len);
+        }
     }
 
     #[cfg(unix)]
     mod os_mem {
         extern "C" {
+            fn getpagesize() -> i32;
             fn mmap(
                 addr: *mut u8,
                 len: usize,
@@ -349,6 +362,15 @@ mod imp {
         #[cfg(not(target_os = "macos"))]
         const MAP_PRIVATE_ANON: i32 = 0x22;
 
+        pub fn page_size() -> usize {
+            // SAFETY: POSIX `getpagesize()` has no preconditions and returns the OS page size.
+            let p = unsafe { getpagesize() };
+            if p >= 4096 {
+                (p as usize).next_power_of_two()
+            } else {
+                4096
+            }
+        }
         pub unsafe fn alloc_rw(size: usize) -> *mut u8 {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             let prot = PROT_READ | PROT_WRITE | PROT_EXEC;
@@ -412,6 +434,8 @@ mod imp {
         ptr: *mut u8,
         cap: usize,
         used: usize,
+        page_size: usize,
+        page_shift: u32,
         rx_page_bits: Vec<u64>,
     }
 
@@ -420,7 +444,9 @@ mod imp {
 
     impl ExecSlab {
         pub(crate) fn new(cap: usize) -> Option<Self> {
-            let cap = (cap + 4095) & !4095;
+            let page_size = os_mem::page_size();
+            let page_mask = page_size - 1;
+            let cap = (cap + page_mask) & !page_mask;
             // SAFETY: OS virtual memory allocation of `cap` bytes initialized RW (never W+X).
             let ptr = unsafe { os_mem::alloc_rw(cap) };
             if ptr.is_null() {
@@ -430,7 +456,9 @@ mod imp {
                     ptr,
                     cap,
                     used: 0,
-                    rx_page_bits: vec![0u64; cap.div_ceil(4096).div_ceil(64)],
+                    page_size,
+                    page_shift: page_size.trailing_zeros(),
+                    rx_page_bits: vec![0u64; cap.div_ceil(page_size).div_ceil(64)],
                 })
             }
         }
@@ -453,14 +481,23 @@ mod imp {
             if end > self.cap {
                 return None;
             }
-            let first_pg = aligned >> 12;
-            let last_pg = (end.saturating_sub(1)) >> 12;
-            // SAFETY: Flips ONLY touched 4 KiB page(s) strictly W^X: RX -> RW -> copy -> RX.
+            let first_pg = aligned >> self.page_shift;
+            let last_pg = (end.saturating_sub(1)) >> self.page_shift;
+            // SAFETY: Flips ONLY touched OS page(s) strictly W^X: RX -> RW -> copy -> RX -> flush_icache.
             unsafe {
                 os_mem::before_write();
                 for pg in first_pg..=last_pg {
                     if self.is_page_rx(pg) {
-                        if !os_mem::set_rw(self.ptr.add(pg << 12), 4096) {
+                        if !os_mem::set_rw(self.ptr.add(pg << self.page_shift), self.page_size) {
+                            for prev_pg in first_pg..pg {
+                                if os_mem::set_rx(
+                                    self.ptr.add(prev_pg << self.page_shift),
+                                    self.page_size,
+                                ) {
+                                    self.set_page_rx(prev_pg, true);
+                                }
+                            }
+                            os_mem::after_write();
                             return None;
                         }
                         self.set_page_rx(pg, false);
@@ -468,14 +505,19 @@ mod imp {
                 }
                 let dst = self.ptr.add(aligned);
                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
-                os_mem::flush_icache(dst, bytes.len());
+                let mut rx_ok = true;
                 for pg in first_pg..=last_pg {
-                    if !os_mem::set_rx(self.ptr.add(pg << 12), 4096) {
-                        return None;
+                    if os_mem::set_rx(self.ptr.add(pg << self.page_shift), self.page_size) {
+                        self.set_page_rx(pg, true);
+                    } else {
+                        rx_ok = false;
                     }
-                    self.set_page_rx(pg, true);
                 }
                 os_mem::after_write();
+                if !rx_ok {
+                    return None;
+                }
+                os_mem::flush_icache(dst, bytes.len());
                 self.used = end;
                 Some(dst as *const u8)
             }

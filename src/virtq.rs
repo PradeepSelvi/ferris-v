@@ -183,7 +183,9 @@ impl VirtioMmio {
         };
 
         let mut processed = false;
-        while self.last_avail_idx != avail_idx {
+        let mut budget = qsize as usize;
+        while self.last_avail_idx != avail_idx && budget > 0 {
+            budget -= 1;
             let ring_slot = (self.last_avail_idx % qsize) as u32;
             let Some(head) = read_u16(ram, avail_base.wrapping_add(4 + ring_slot * 2)) else {
                 break;
@@ -434,7 +436,9 @@ impl<const N: usize> VirtioMmioMulti<N> {
         };
 
         let mut processed = false;
-        while q.last_avail_idx != avail_idx {
+        let mut budget = qsize as usize;
+        while q.last_avail_idx != avail_idx && budget > 0 {
+            budget -= 1;
             let ring_slot = (q.last_avail_idx % qsize) as u32;
             let Some(head) = read_u16(ram, avail_base.wrapping_add(4 + ring_slot * 2)) else {
                 break;
@@ -502,7 +506,15 @@ impl<const N: usize> VirtioMmioMulti<N> {
             return false;
         };
         let Some(segs) = collect_chain(ram, desc_base, qsize, head) else {
-            return false;
+            let used_idx = read_u16(ram, used_base.wrapping_add(2)).unwrap_or(0);
+            let used_slot = (used_idx % qsize) as u32;
+            let elem_addr = used_base.wrapping_add(4 + used_slot * 8);
+            let _ = write_u32(ram, elem_addr, head as u32);
+            let _ = write_u32(ram, elem_addr.wrapping_add(4), 0);
+            let _ = write_u16(ram, used_base.wrapping_add(2), used_idx.wrapping_add(1));
+            q.last_avail_idx = q.last_avail_idx.wrapping_add(1);
+            self.interrupt_status |= 1;
+            return true;
         };
         let Some(written) = handler(ram, &segs) else {
             return false;
@@ -537,11 +549,14 @@ pub fn collect_chain(ram: &[u8], desc_base: u32, qsize: u16, head: u16) -> Optio
     let (h_addr, h_len, h_flags, h_next) = read_desc(ram, desc_base, qsize, head)?;
     let (table_base, table_len, mut addr, mut len, mut flags, mut next) =
         if (h_flags & VRING_DESC_F_INDIRECT) != 0 {
+            if (h_flags & VRING_DESC_F_NEXT) != 0 || (h_len % 16) != 0 {
+                return None;
+            }
             let count = (h_len / 16).min(QUEUE_MAX) as u16;
             if count == 0 {
                 return None;
             }
-            let sub = h_addr as u32;
+            let sub = u32::try_from(h_addr).ok()?;
             let (a, l, f, n) = read_desc(ram, sub, count, 0)?;
             (sub, count, a, l, f, n)
         } else {
@@ -551,7 +566,11 @@ pub fn collect_chain(ram: &[u8], desc_base: u32, qsize: u16, head: u16) -> Optio
     let mut segs = Vec::new();
     let mut guard = 0usize;
     loop {
-        segs.push((addr as u32, len as usize, (flags & VRING_DESC_F_WRITE) != 0));
+        if (flags & VRING_DESC_F_INDIRECT) != 0 {
+            return None;
+        }
+        let pa32 = u32::try_from(addr).ok()?;
+        segs.push((pa32, len as usize, (flags & VRING_DESC_F_WRITE) != 0));
         if (flags & VRING_DESC_F_NEXT) == 0 {
             break;
         }

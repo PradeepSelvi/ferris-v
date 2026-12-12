@@ -163,6 +163,9 @@ pub fn serve_machine_stream_time_travel(
     serve_harts_stream_opts(&mut machine.harts, &mut machine.bus, stream, true)
 }
 
+const MAX_GDB_PACKET: usize = 65536;
+const MAX_GDB_MEM_OP: usize = 16384;
+
 fn parse_gdb_tid(s: &str) -> Option<isize> {
     if let Some(neg) = s.strip_prefix('-') {
         let v = isize::from_str_radix(neg, 16).ok()?;
@@ -173,13 +176,17 @@ fn parse_gdb_tid(s: &str) -> Option<isize> {
 }
 
 fn parse_vcont_tid(packet: &str, harts_len: usize) -> Option<usize> {
-    let (_, tid_hex) = packet.split_once(':')?;
-    let tid = parse_gdb_tid(tid_hex)?;
-    if tid >= 1 && (tid as usize) <= harts_len {
-        Some((tid - 1) as usize)
-    } else {
-        None
+    let body = packet.strip_prefix("vCont;")?;
+    for act in body.split(';') {
+        if let Some((_, tid_hex)) = act.split_once(':') {
+            if let Some(tid) = parse_gdb_tid(tid_hex) {
+                if tid >= 1 && (tid as usize) <= harts_len {
+                    return Some((tid - 1) as usize);
+                }
+            }
+        }
     }
+    None
 }
 
 fn serve_harts_stream_opts(
@@ -335,6 +342,10 @@ fn serve_harts_stream_opts(
                     u32::from_str_radix(addr_hex, 16),
                     usize::from_str_radix(len_hex, 16),
                 ) {
+                    if len > MAX_GDB_MEM_OP {
+                        send_packet(&mut stream, "E01")?;
+                        continue;
+                    }
                     let hart = &harts[g_hart];
                     let mut out = String::with_capacity(len * 2);
                     let mut fault = false;
@@ -803,6 +814,9 @@ fn handle_binary_write(hart: &Hart, bus: &mut Bus, rest: &[u8]) -> &'static str 
     ) else {
         return "E01";
     };
+    if len > MAX_GDB_MEM_OP {
+        return "E01";
+    }
 
     // Decode RSP binary escape sequences (`0x7d` followed by `byte ^ 0x20`).
     let raw = &rest[colon_pos + 1..];
@@ -1132,47 +1146,53 @@ fn parse_le_u32(hex: &str) -> Option<u32> {
 fn read_packet(stream: &mut TcpStream) -> io::Result<Option<Vec<u8>>> {
     let mut byte = [0u8; 1];
     loop {
-        match stream.read(&mut byte) {
-            Ok(0) => return Ok(None),
-            Ok(_) => {
-                if byte[0] == b'$' {
-                    break;
+        loop {
+            match stream.read(&mut byte) {
+                Ok(0) => return Ok(None),
+                Ok(_) => {
+                    if byte[0] == b'$' {
+                        break;
+                    }
+                    if byte[0] == 0x03 {
+                        return Ok(Some(b"?".to_vec()));
+                    }
                 }
-                if byte[0] == 0x03 {
-                    return Ok(Some(b"?".to_vec()));
-                }
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
         }
-    }
 
-    let mut payload = Vec::new();
-    let mut sum: u8 = 0;
-    loop {
-        if stream.read(&mut byte)? == 0 {
-            return Ok(None);
+        let mut payload = Vec::new();
+        let mut sum: u8 = 0;
+        let mut overflow = false;
+        loop {
+            if stream.read(&mut byte)? == 0 {
+                return Ok(None);
+            }
+            if byte[0] == b'#' {
+                break;
+            }
+            sum = sum.wrapping_add(byte[0]);
+            if payload.len() < MAX_GDB_PACKET {
+                payload.push(byte[0]);
+            } else {
+                overflow = true;
+            }
         }
-        if byte[0] == b'#' {
-            break;
+
+        let mut csum_buf = [0u8; 2];
+        stream.read_exact(&mut csum_buf)?;
+        let expected = std::str::from_utf8(&csum_buf)
+            .ok()
+            .and_then(|s| u8::from_str_radix(s, 16).ok());
+
+        if !overflow && expected == Some(sum) {
+            stream.write_all(b"+")?;
+            stream.flush()?;
+            return Ok(Some(payload));
+        } else {
+            stream.write_all(b"-")?;
+            stream.flush()?;
         }
-        sum = sum.wrapping_add(byte[0]);
-        payload.push(byte[0]);
-    }
-
-    let mut csum_buf = [0u8; 2];
-    stream.read_exact(&mut csum_buf)?;
-    let expected = std::str::from_utf8(&csum_buf)
-        .ok()
-        .and_then(|s| u8::from_str_radix(s, 16).ok());
-
-    if expected == Some(sum) {
-        stream.write_all(b"+")?;
-        stream.flush()?;
-        Ok(Some(payload))
-    } else {
-        stream.write_all(b"-")?;
-        stream.flush()?;
-        read_packet(stream)
     }
 }
 
@@ -1284,6 +1304,7 @@ fn serve_machine64_stream_opts(
     mut stream: TcpStream,
     time_travel: bool,
 ) -> io::Result<()> {
+    stream.set_nodelay(true)?;
     let harts = &mut machine.harts;
     let bus = &mut machine.bus;
     let mut breakpoints: HashSet<(u64, Option<u16>)> = HashSet::new();
@@ -1420,6 +1441,10 @@ fn serve_machine64_stream_opts(
                     u64::from_str_radix(addr_hex, 16),
                     usize::from_str_radix(len_hex, 16),
                 ) {
+                    if len > MAX_GDB_MEM_OP {
+                        send_packet(&mut stream, "E01")?;
+                        continue;
+                    }
                     let hart = &harts[g_hart];
                     let mut out = String::with_capacity(len * 2);
                     let mut fault = false;
@@ -1717,6 +1742,9 @@ fn handle_binary_write64(hart: &Hart64, bus: &mut Bus, rest: &[u8]) -> &'static 
     ) else {
         return "E01";
     };
+    if len > MAX_GDB_MEM_OP {
+        return "E01";
+    }
     let raw = &rest[colon_pos + 1..];
     let mut data = Vec::with_capacity(len);
     let mut i = 0;

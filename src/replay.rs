@@ -424,6 +424,11 @@ impl TimeTravelEngine {
         max_checkpoints: usize,
     ) -> Self {
         let start_instret = harts.first().map_or(0, |h| h.instret);
+        let recorded_max_instret = if bus.recorder.mode == ReplayMode::Replay {
+            u64::MAX
+        } else {
+            start_instret
+        };
         if bus.recorder.mode == ReplayMode::Off {
             bus.recorder.mode = ReplayMode::Record;
         }
@@ -437,7 +442,7 @@ impl TimeTravelEngine {
             max_checkpoints: max_ckpts,
             checkpoint_interval: checkpoint_interval.max(1),
             last_ckpt_instret: start_instret,
-            recorded_max_instret: start_instret,
+            recorded_max_instret,
             prune_old_events: false,
         }
     }
@@ -571,6 +576,11 @@ impl TimeTravelEngine64 {
         max_checkpoints: usize,
     ) -> Self {
         let start_instret = harts.first().map_or(0, |h| h.csr.minstret);
+        let recorded_max_instret = if bus.recorder.mode == ReplayMode::Replay {
+            u64::MAX
+        } else {
+            start_instret
+        };
         if bus.recorder.mode == ReplayMode::Off {
             bus.recorder.mode = ReplayMode::Record;
         }
@@ -584,7 +594,7 @@ impl TimeTravelEngine64 {
             max_checkpoints: max_ckpts,
             checkpoint_interval: checkpoint_interval.max(1),
             last_ckpt_instret: start_instret,
-            recorded_max_instret: start_instret,
+            recorded_max_instret,
             prune_old_events: false,
         }
     }

@@ -43,8 +43,12 @@ const EEXIST: u32 = 17;
 const ENOTDIR: u32 = 20;
 const EISDIR: u32 = 21;
 const EINVAL: u32 = 22;
+const ENFILE: u32 = 23;
 const ENOTEMPTY: u32 = 39;
 const EOPNOTSUPP: u32 = 95;
+
+const MAX_9P_FIDS: usize = 4096;
+const MAX_9P_REQ_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug)]
 struct FidState {
@@ -188,6 +192,9 @@ impl Virtio9p {
                 let mut req = Vec::new();
                 for &(pa, len, is_write) in segs {
                     if !is_write {
+                        if req.len().saturating_add(len) > MAX_9P_REQ_BYTES {
+                            return 0;
+                        }
                         if let Some(s) = read_slice(r, pa, len) {
                             req.extend_from_slice(s);
                         }
@@ -237,18 +244,18 @@ fn handle_9p_request(
         P9_TATTACH => handle_attach(root, fids, &mut r),
         P9_TWALK => handle_walk(root, fids, &mut r),
         P9_TGETATTR => handle_getattr(fids, &mut r),
-        P9_TSETATTR => handle_setattr(fids, &mut r),
-        P9_TLOPEN => handle_lopen(fids, &mut r),
+        P9_TSETATTR => handle_setattr(root, fids, &mut r),
+        P9_TLOPEN => handle_lopen(root, fids, &mut r),
         P9_TLCREATE => handle_lcreate(root, fids, &mut r),
         P9_TSYMLINK => handle_symlink(root, fids, &mut r),
         P9_TREADLINK => handle_readlink(fids, &mut r),
-        P9_TREAD => handle_read(fids, &mut r),
-        P9_TWRITE => handle_write(fids, &mut r),
-        P9_TREADDIR => handle_readdir(fids, &mut r),
+        P9_TREAD => handle_read(root, fids, *msize, &mut r),
+        P9_TWRITE => handle_write(root, fids, &mut r),
+        P9_TREADDIR => handle_readdir(root, fids, &mut r),
         P9_TLINK => handle_link(root, fids, &mut r),
         P9_TMKDIR => handle_mkdir(root, fids, &mut r),
-        P9_TUNLINKAT => handle_unlinkat(fids, &mut r),
-        P9_TRENAMEAT => handle_renameat(fids, &mut r),
+        P9_TUNLINKAT => handle_unlinkat(root, fids, &mut r),
+        P9_TRENAMEAT => handle_renameat(root, fids, &mut r),
         P9_TSTATFS => handle_statfs(fids, &mut r),
         P9_TFLUSH => Ok((msg_type + 1, Vec::new())),
         P9_TCLUNK => handle_clunk(fids, &mut r),
@@ -294,6 +301,9 @@ fn handle_attach(
     let _uname = r.str().ok_or(EINVAL)?;
     let _aname = r.str().ok_or(EINVAL)?;
     let qid = path_qid(root)?;
+    if !fids.contains_key(&fid) && fids.len() >= MAX_9P_FIDS {
+        return Err(ENFILE);
+    }
     fids.insert(
         fid,
         FidState {
@@ -315,7 +325,7 @@ fn handle_walk(
     let start_path = fids.get(&fid).ok_or(EBADF)?.path.clone();
 
     let mut cur = start_path;
-    let mut wqids = Vec::with_capacity(nwname as usize);
+    let mut wqids = Vec::with_capacity((nwname as usize).min(256));
     for _ in 0..nwname {
         let comp = r.str().ok_or(EINVAL)?;
         match safe_join_component(root, &cur, comp) {
@@ -341,6 +351,9 @@ fn handle_walk(
     }
 
     if wqids.len() == nwname as usize {
+        if !fids.contains_key(&newfid) && fids.len() >= MAX_9P_FIDS {
+            return Err(ENFILE);
+        }
         fids.insert(
             newfid,
             FidState {
@@ -407,7 +420,11 @@ fn handle_getattr(fids: &HashMap<u32, FidState>, r: &mut Reader<'_>) -> Result<(
     Ok((P9_TGETATTR + 1, out))
 }
 
-fn handle_setattr(fids: &HashMap<u32, FidState>, r: &mut Reader<'_>) -> Result<(u8, Vec<u8>), u32> {
+fn handle_setattr(
+    root: &Path,
+    fids: &HashMap<u32, FidState>,
+    r: &mut Reader<'_>,
+) -> Result<(u8, Vec<u8>), u32> {
     let fid = r.u32().ok_or(EINVAL)?;
     let valid = r.u32().ok_or(EINVAL)?;
     let _mode = r.u32().ok_or(EINVAL)?;
@@ -416,6 +433,7 @@ fn handle_setattr(fids: &HashMap<u32, FidState>, r: &mut Reader<'_>) -> Result<(
     let size = r.u64().ok_or(EINVAL)?;
     let path = &fids.get(&fid).ok_or(EBADF)?.path;
     if (valid & (1 << 3)) != 0 {
+        ensure_confined_existing(root, path)?;
         let f = OpenOptions::new()
             .write(true)
             .open(path)
@@ -426,13 +444,14 @@ fn handle_setattr(fids: &HashMap<u32, FidState>, r: &mut Reader<'_>) -> Result<(
 }
 
 fn handle_lopen(
+    root: &Path,
     fids: &mut HashMap<u32, FidState>,
     r: &mut Reader<'_>,
 ) -> Result<(u8, Vec<u8>), u32> {
     let fid = r.u32().ok_or(EINVAL)?;
     let flags = r.u32().ok_or(EINVAL)?;
     let state = fids.get_mut(&fid).ok_or(EBADF)?;
-    let meta = fs::metadata(&state.path).map_err(io_to_errno)?;
+    let meta = ensure_confined_existing(root, &state.path)?;
     if !meta.is_dir() && (flags & 0o1000) != 0 {
         let f = OpenOptions::new()
             .write(true)
@@ -461,6 +480,9 @@ fn handle_lcreate(
     let _gid = r.u32().ok_or(EINVAL)?;
     let parent = fids.get(&dfid).ok_or(EBADF)?.path.clone();
     let target = safe_join_component(root, &parent, name)?;
+    if !is_valid_child_name(name) {
+        return Err(EINVAL);
+    }
     if target.exists() && (flags & 0o200) != 0 {
         return Err(EEXIST);
     }
@@ -485,12 +507,23 @@ fn handle_lcreate(
     Ok((P9_TLCREATE + 1, out))
 }
 
-fn handle_read(fids: &HashMap<u32, FidState>, r: &mut Reader<'_>) -> Result<(u8, Vec<u8>), u32> {
+fn handle_read(
+    root: &Path,
+    fids: &HashMap<u32, FidState>,
+    msize: u32,
+    r: &mut Reader<'_>,
+) -> Result<(u8, Vec<u8>), u32> {
     let fid = r.u32().ok_or(EINVAL)?;
     let offset = r.u64().ok_or(EINVAL)?;
-    let count = r.u32().ok_or(EINVAL)?.min(65536) as usize;
+    let max_read = msize.saturating_sub(24).min(65536);
+    let count = r.u32().ok_or(EINVAL)?.min(max_read) as usize;
     let state = fids.get(&fid).ok_or(EBADF)?;
-    if state.path.is_dir() {
+    let open_flags = state.open_flags.ok_or(EBADF)?;
+    if (open_flags & 3) == 1 {
+        return Err(EBADF);
+    }
+    let meta = ensure_confined_existing(root, &state.path)?;
+    if meta.is_dir() {
         return Err(EISDIR);
     }
     let mut f = File::open(&state.path).map_err(io_to_errno)?;
@@ -503,13 +536,22 @@ fn handle_read(fids: &HashMap<u32, FidState>, r: &mut Reader<'_>) -> Result<(u8,
     Ok((P9_TREAD + 1, out))
 }
 
-fn handle_write(fids: &HashMap<u32, FidState>, r: &mut Reader<'_>) -> Result<(u8, Vec<u8>), u32> {
+fn handle_write(
+    root: &Path,
+    fids: &HashMap<u32, FidState>,
+    r: &mut Reader<'_>,
+) -> Result<(u8, Vec<u8>), u32> {
     let fid = r.u32().ok_or(EINVAL)?;
     let offset = r.u64().ok_or(EINVAL)?;
     let count = r.u32().ok_or(EINVAL)? as usize;
     let data = r.bytes(count).ok_or(EINVAL)?;
     let state = fids.get(&fid).ok_or(EBADF)?;
-    if state.path.is_dir() {
+    let open_flags = state.open_flags.ok_or(EBADF)?;
+    if (open_flags & 3) == 0 {
+        return Err(EBADF);
+    }
+    let meta = ensure_confined_existing(root, &state.path)?;
+    if meta.is_dir() {
         return Err(EISDIR);
     }
     let mut f = OpenOptions::new()
@@ -521,14 +563,16 @@ fn handle_write(fids: &HashMap<u32, FidState>, r: &mut Reader<'_>) -> Result<(u8
     Ok((P9_TWRITE + 1, (data.len() as u32).to_le_bytes().to_vec()))
 }
 
-fn handle_readdir(fids: &HashMap<u32, FidState>, r: &mut Reader<'_>) -> Result<(u8, Vec<u8>), u32> {
+fn handle_readdir(
+    root: &Path,
+    fids: &HashMap<u32, FidState>,
+    r: &mut Reader<'_>,
+) -> Result<(u8, Vec<u8>), u32> {
     let fid = r.u32().ok_or(EINVAL)?;
     let offset = r.u64().ok_or(EINVAL)?;
     let max_count = r.u32().ok_or(EINVAL)?.min(65536) as usize;
     let dir_path = &fids.get(&fid).ok_or(EBADF)?.path;
-    if !dir_path.is_dir() {
-        return Err(ENOTDIR);
-    }
+    ensure_confined_dir(root, dir_path)?;
 
     let mut entries: Vec<(String, [u8; 13], u8)> = Vec::new();
     let self_qid = path_qid(dir_path)?;
@@ -542,9 +586,17 @@ fn handle_readdir(fids: &HashMap<u32, FidState>, r: &mut Reader<'_>) -> Result<(
     }
     host_entries.sort_by(|a, b| a.0.cmp(&b.0));
     for (name, p) in host_entries {
-        let meta = fs::symlink_metadata(&p).map_err(io_to_errno)?;
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
         let q = meta_qid(&p, &meta);
-        let dtype = if meta.is_dir() { 4 } else { 8 };
+        let dtype = if meta.file_type().is_symlink() {
+            10
+        } else if meta.is_dir() {
+            4
+        } else {
+            8
+        };
         entries.push((name, q, dtype));
     }
 
@@ -555,6 +607,9 @@ fn handle_readdir(fids: &HashMap<u32, FidState>, r: &mut Reader<'_>) -> Result<(
         }
         let rec_len = 13 + 8 + 1 + 2 + name.len();
         if body.len() + rec_len > max_count {
+            if body.is_empty() {
+                continue;
+            }
             break;
         }
         body.extend_from_slice(&qid);
@@ -593,8 +648,12 @@ fn handle_symlink(
     let _gid = r.u32().ok_or(EINVAL)?;
     let parent = &fids.get(&dfid).ok_or(EBADF)?.path;
     let target = safe_join_component(root, parent, name)?;
-    if !is_valid_child_name(name) || symtgt.is_empty() || symtgt.contains('\0') {
-        return Err(EINVAL);
+    if !is_valid_child_name(name)
+        || symtgt.is_empty()
+        || symtgt.contains('\0')
+        || !is_confined_symlink_target(root, parent, symtgt)
+    {
+        return Err(EACCES);
     }
     #[cfg(unix)]
     std::os::unix::fs::symlink(symtgt, &target).map_err(io_to_errno)?;
@@ -634,6 +693,7 @@ fn handle_link(
     let name = r.str().ok_or(EINVAL)?;
     let parent = &fids.get(&dfid).ok_or(EBADF)?.path;
     let src = &fids.get(&fid).ok_or(EBADF)?.path;
+    ensure_confined_existing(root, src)?;
     let dst = safe_join_component(root, parent, name)?;
     if !is_valid_child_name(name) {
         return Err(EINVAL);
@@ -643,6 +703,7 @@ fn handle_link(
 }
 
 fn handle_unlinkat(
+    root: &Path,
     fids: &HashMap<u32, FidState>,
     r: &mut Reader<'_>,
 ) -> Result<(u8, Vec<u8>), u32> {
@@ -650,10 +711,10 @@ fn handle_unlinkat(
     let name = r.str().ok_or(EINVAL)?;
     let flags = r.u32().ok_or(EINVAL)?;
     let parent = &fids.get(&dfid).ok_or(EBADF)?.path;
-    let target = parent.join(name);
     if !is_valid_child_name(name) {
         return Err(EINVAL);
     }
+    let target = safe_join_component(root, parent, name)?;
     if (flags & 0x200) != 0 {
         fs::remove_dir(&target).map_err(io_to_errno)?;
     } else {
@@ -663,6 +724,7 @@ fn handle_unlinkat(
 }
 
 fn handle_renameat(
+    root: &Path,
     fids: &HashMap<u32, FidState>,
     r: &mut Reader<'_>,
 ) -> Result<(u8, Vec<u8>), u32> {
@@ -675,7 +737,9 @@ fn handle_renameat(
     }
     let old_dir = &fids.get(&old_dfid).ok_or(EBADF)?.path;
     let new_dir = &fids.get(&new_dfid).ok_or(EBADF)?.path;
-    fs::rename(old_dir.join(old_name), new_dir.join(new_name)).map_err(io_to_errno)?;
+    let old_target = safe_join_component(root, old_dir, old_name)?;
+    let new_target = safe_join_component(root, new_dir, new_name)?;
+    fs::rename(old_target, new_target).map_err(io_to_errno)?;
     Ok((P9_TRENAMEAT + 1, Vec::new()))
 }
 
@@ -716,12 +780,82 @@ fn handle_remove(
     if state.path == root {
         return Err(EACCES);
     }
-    if state.path.is_dir() {
+    if let Some(parent) = state.path.parent() {
+        ensure_confined_dir(root, parent)?;
+    } else {
+        return Err(EACCES);
+    }
+    let meta = fs::symlink_metadata(&state.path).map_err(io_to_errno)?;
+    if meta.is_dir() {
         fs::remove_dir(&state.path).map_err(io_to_errno)?;
     } else {
         fs::remove_file(&state.path).map_err(io_to_errno)?;
     }
     Ok((P9_TREMOVE + 1, Vec::new()))
+}
+
+fn ensure_confined_dir(root: &Path, dir: &Path) -> Result<PathBuf, u32> {
+    let meta = fs::symlink_metadata(dir).map_err(io_to_errno)?;
+    if meta.file_type().is_symlink() {
+        return Err(EACCES);
+    }
+    if !meta.is_dir() {
+        return Err(ENOTDIR);
+    }
+    let canon = fs::canonicalize(dir).map_err(io_to_errno)?;
+    if !canon.starts_with(root) {
+        return Err(EACCES);
+    }
+    Ok(canon)
+}
+
+fn ensure_confined_existing(root: &Path, path: &Path) -> Result<fs::Metadata, u32> {
+    let meta = fs::symlink_metadata(path).map_err(io_to_errno)?;
+    if let Some(parent) = path.parent() {
+        if path != root {
+            ensure_confined_dir(root, parent)?;
+        }
+    }
+    if meta.file_type().is_symlink() {
+        let canon = fs::canonicalize(path).map_err(io_to_errno)?;
+        if !canon.starts_with(root) {
+            return Err(EACCES);
+        }
+        return fs::metadata(canon).map_err(io_to_errno);
+    }
+    Ok(meta)
+}
+
+fn is_confined_symlink_target(root: &Path, parent: &Path, symtgt: &str) -> bool {
+    use std::path::Component;
+    if Path::new(symtgt).is_absolute()
+        || symtgt.starts_with('/')
+        || symtgt.starts_with('\\')
+        || symtgt.as_bytes().get(1) == Some(&b':')
+    {
+        return false;
+    }
+    let Ok(canon_parent) = fs::canonicalize(parent) else {
+        return false;
+    };
+    let Ok(rel_parent) = canon_parent.strip_prefix(root) else {
+        return false;
+    };
+    let mut depth = rel_parent.components().count() as isize;
+    for comp in Path::new(symtgt).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(_) => depth += 1,
+            Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    true
 }
 
 fn is_valid_child_name(name: &str) -> bool {
@@ -734,19 +868,21 @@ fn is_valid_child_name(name: &str) -> bool {
 }
 
 fn safe_join_component(root: &Path, base: &Path, comp: &str) -> Result<PathBuf, u32> {
+    let canon_base = ensure_confined_dir(root, base)?;
     if comp == "." || comp.is_empty() {
-        return Ok(base.to_path_buf());
+        return Ok(canon_base);
     }
     if comp == ".." {
-        if base == root {
+        if canon_base == root {
             return Ok(root.to_path_buf());
         }
-        return Ok(base.parent().unwrap_or(root).to_path_buf());
+        let parent = canon_base.parent().unwrap_or(root);
+        return ensure_confined_dir(root, parent);
     }
     if !is_valid_child_name(comp) {
         return Err(EINVAL);
     }
-    Ok(base.join(comp))
+    Ok(canon_base.join(comp))
 }
 
 fn path_qid(path: &Path) -> Result<[u8; 13], u32> {

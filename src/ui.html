@@ -907,7 +907,7 @@ function renderState(raw) {
 
   if (raw.events) {
     const evHtml = s.events.slice().reverse().map(
-      ev => `<div class="ev-item">${ev.replace(/</g, "&lt;")}</div>`
+      ev => `<div class="ev-item">${escHtml(ev)}</div>`
     ).join("");
     patchHtml("events", "events-list", evHtml);
   }
@@ -917,14 +917,15 @@ function renderState(raw) {
   if (raw.crashes) renderCrashes(s.crashes);
 
   if (raw.disasm) {
-    const disHtml = s.disasm.map(d =>
-      `<div class="dis-row${d.is_pc ? " pc" : ""}">`
-      + `<span class="bp-dot${d.bp ? " on" : ""}" onclick="sendCmd({cmd:'bp_toggle',addr:'${d.va}'})" title="Toggle breakpoint"></span>`
-      + `<span class="dis-va" onclick="sendCmd({cmd:'bp_toggle',addr:'${d.va}'})">${d.va}</span>`
-      + `<span class="dis-raw">${d.raw}</span>`
-      + `<span class="dis-asm">${d.sym ? `<span class="dis-sym">${d.sym.replace(/</g, "&lt;")}</span>` : ""}${d.text.replace(/</g, "&lt;")}</span>`
-      + `<button class="mini runto-btn" onclick="sendCmd({cmd:'run_to',addr:'${d.va}'})" title="Run until ${d.va}">▶ To</button></div>`
-    ).join("");
+    const disHtml = s.disasm.map(d => {
+      const dva = escHtml(d.va);
+      return `<div class="dis-row${d.is_pc ? " pc" : ""}">`
+        + `<span class="bp-dot${d.bp ? " on" : ""}" onclick="sendCmd({cmd:'bp_toggle',addr:'${dva}'})" title="Toggle breakpoint"></span>`
+        + `<span class="dis-va" onclick="sendCmd({cmd:'bp_toggle',addr:'${dva}'})">${dva}</span>`
+        + `<span class="dis-raw">${escHtml(d.raw)}</span>`
+        + `<span class="dis-asm">${d.sym ? `<span class="dis-sym">${escHtml(d.sym)}</span>` : ""}${escHtml(d.text)}</span>`
+        + `<button class="mini runto-btn" onclick="sendCmd({cmd:'run_to',addr:'${dva}'})" title="Run until ${dva}">▶ To</button></div>`;
+    }).join("");
     patchHtml("disasm", "disasm-body", disHtml);
   }
 
@@ -948,11 +949,20 @@ function renderState(raw) {
         }
         memHtml += `<div class="hex-row"><span class="hex-addr">${a}</span>`
           + `<span class="hex-bytes">${bStr.padEnd(49, " ")}</span>`
-          + `<span class="hex-ascii">|${aStr.replace(/</g, "&lt;")}|</span></div>`;
+          + `<span class="hex-ascii">|${escHtml(aStr)}|</span></div>`;
       }
     }
     patchHtml("mem", "mem-body", memHtml);
   }
+}
+
+function escHtml(s) {
+  return String(s == null ? "" : s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 const FLAME_PALETTE = ["#f97316","#fb923c","#fbbf24","#facc15","#f59e0b","#ef4444","#fb7185"];
@@ -973,16 +983,18 @@ function renderProf(prof) {
     const fHtml = prof.flame.map((n, idx) => {
       const col = FLAME_PALETTE[(n.d + idx) % FLAME_PALETTE.length];
       const top = 4 + n.d * 20;
-      const nm = n.name.replace(/</g, "&lt;");
-      return `<div class="flame-bar" style="left:${n.x.toFixed(2)}%;width:${Math.max(1.2, n.w).toFixed(2)}%;top:${top}px;background:${col}" title="${nm} (${n.addr}) · ${n.s} samples (${n.w.toFixed(1)}%)" onclick="jumpDisasmAddr('${n.addr}')">${nm}</div>`;
+      const nm = escHtml(n.name);
+      const na = escHtml(n.addr);
+      return `<div class="flame-bar" style="left:${n.x.toFixed(2)}%;width:${Math.max(1.2, n.w).toFixed(2)}%;top:${top}px;background:${col}" title="${nm} (${na}) · ${n.s} samples (${n.w.toFixed(1)}%)" onclick="jumpDisasmAddr('${na}')">${nm}</div>`;
     }).join("");
     patchHtml("flame", "flame-box", fHtml);
   }
-  const hHtml = (prof.hotspots || []).map(h =>
-    `<div class="kv-row" style="cursor:pointer" onclick="jumpDisasmAddr('${h.addr}')">`
-    + `<span class="kv-k">${h.name.replace(/</g, "&lt;")} <small>(${h.addr})</small></span>`
-    + `<span class="kv-v">${h.pct.toFixed(1)}% (${h.samples})</span></div>`
-  ).join("");
+  const hHtml = (prof.hotspots || []).map(h => {
+    const ha = escHtml(h.addr);
+    return `<div class="kv-row" style="cursor:pointer" onclick="jumpDisasmAddr('${ha}')">`
+      + `<span class="kv-k">${escHtml(h.name)} <small>(${ha})</small></span>`
+      + `<span class="kv-v">${h.pct.toFixed(1)}% (${h.samples})</span></div>`;
+  }).join("");
   patchHtml("hotspots", "hotspot-list", hHtml || `<div class="kbd-hint">(no hotspot samples)</div>`);
 }
 
@@ -1017,10 +1029,10 @@ function renderCrashes(crashes) {
   }
   const cHtml = crashes.map(c => {
     const m = c.meta || {};
-    const dEsc = c.dir.replace(/'/g, "");
+    const dEsc = escHtml(c.dir);
     return `<div class="crash-card">`
-      + `<div style="display:flex;justify-content:space-between;align-items:center"><b>#${m.id || "?"} ${String(m.reason || c.dir).replace(/</g, "&lt;")}</b><span>${m.pc || ""}</span></div>`
-      + `<div class="kbd-hint" style="margin:3px 0">iter=${m.iter || 0} · tval=${m.tval || "0x0"} · in=${(m.input_hex || "").slice(0, 32)}</div>`
+      + `<div style="display:flex;justify-content:space-between;align-items:center"><b>#${escHtml(m.id || "?")} ${escHtml(m.reason || c.dir)}</b><span>${escHtml(m.pc || "")}</span></div>`
+      + `<div class="kbd-hint" style="margin:3px 0">iter=${escHtml(m.iter || 0)} · tval=${escHtml(m.tval || "0x0")} · in=${escHtml(String(m.input_hex || "").slice(0, 32))}</div>`
       + `<div style="display:flex;gap:5px;margin-top:4px">`
       + `<button class="mini cow" onclick="sendCmd({cmd:'load_crash',dir:'${dEsc}',mode:'state'})">🔍 Inspect .snap</button>`
       + (c.has_replay ? `<button class="mini warn" onclick="sendCmd({cmd:'load_crash',dir:'${dEsc}',mode:'replay'})">⏮ Replay .rec</button>` : "")
