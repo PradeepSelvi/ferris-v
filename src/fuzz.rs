@@ -318,23 +318,31 @@ struct FuzzExecSpec {
 impl FuzzExecSpec {
     fn inject_input(&self, machine: &mut Machine, input: &[u8]) {
         if let Some(target_addr) = self.cfg.ram_addr {
-            let hart = &machine.harts[0];
-            let mmu_active = (hart.csr.satp >> 31) != 0;
-            for (off, &byte) in input.iter().enumerate() {
+            let mmu_active = (machine.harts[0].csr.satp >> 31) != 0;
+            let priv_mode = machine.harts[0].priv_mode;
+            let satp = machine.harts[0].csr.satp;
+            let mut off = 0usize;
+            while off < input.len() {
                 let va = target_addr.wrapping_add(off as u32);
+                let page_rem = 4096 - ((va & 0xFFF) as usize);
+                let chunk = page_rem.min(input.len() - off);
                 let pa = if mmu_active {
-                    hart.mmu
-                        .peek_translate(va, hart.priv_mode, hart.csr.satp, &machine.bus.ram)
+                    machine.harts[0]
+                        .mmu
+                        .peek_translate(va, priv_mode, satp, &machine.bus.ram)
                         .unwrap_or(va)
                 } else {
                     va
                 };
                 if let Some(ram_off) = pa.checked_sub(RAM_BASE).map(|v| v as usize) {
                     if ram_off < machine.bus.ram.len() {
-                        machine.bus.ram[ram_off] = byte;
-                        machine.bus.mark_dirty_off(ram_off, 1);
+                        let take = chunk.min(machine.bus.ram.len() - ram_off);
+                        machine.bus.ram[ram_off..ram_off + take]
+                            .copy_from_slice(&input[off..off + take]);
+                        machine.bus.mark_dirty_off(ram_off, take);
                     }
                 }
+                off += chunk;
             }
             if let Some(r_addr) = self.cfg.addr_reg {
                 machine.harts[0].set_reg(r_addr as u32, target_addr);
@@ -818,15 +826,13 @@ impl FuzzerEngine {
         }
     }
 
-    fn save_crash_bundle_with(
-        exec: &FuzzExecSpec,
-        baseline: &CowSnapshot,
+    fn register_crash_record(
         seen_crashes: &mut HashSet<(u8, u32, u32)>,
         stats: &mut FuzzStats,
-        machine: &mut Machine,
+        instret: u64,
         input: &[u8],
         info: CrashRecord<'_>,
-    ) {
+    ) -> Option<CrashBundleMeta> {
         let CrashRecord {
             kind_tag,
             reason,
@@ -837,11 +843,10 @@ impl FuzzerEngine {
         } = info;
         stats.total_crashes += 1;
         if !seen_crashes.insert((kind_tag, cause, pc)) {
-            return;
+            return None;
         }
         let id = seen_crashes.len();
         stats.unique_crashes = id;
-
         let dir_name = format!("crash_{id:04}_{reason}_pc_{pc:08x}")
             .chars()
             .map(|c| {
@@ -852,8 +857,6 @@ impl FuzzerEngine {
                 }
             })
             .collect::<String>();
-
-        let instret = machine.harts[0].instret;
         let input_hex: String = input.iter().take(64).map(|b| format!("{b:02x}")).collect();
         stats.crashes.push(FuzzCrashSummary {
             id,
@@ -866,11 +869,26 @@ impl FuzzerEngine {
             instret,
             input_hex: input_hex.clone(),
         });
+        Some(CrashBundleMeta {
+            id,
+            dir_name,
+            instret,
+            input_hex,
+        })
+    }
 
+    fn write_crash_bundle_files(
+        exec: &FuzzExecSpec,
+        baseline: &CowSnapshot,
+        machine: &mut Machine,
+        input: &[u8],
+        info: CrashRecord<'_>,
+        meta_info: &CrashBundleMeta,
+    ) {
         let Some(ref out_dir) = exec.cfg.out_dir else {
             return;
         };
-        let crash_dir = out_dir.join("crashes").join(&dir_name);
+        let crash_dir = out_dir.join("crashes").join(&meta_info.dir_name);
         if fs::create_dir_all(&crash_dir).is_err() {
             return;
         }
@@ -895,11 +913,36 @@ impl FuzzerEngine {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let meta = format!(
-            "{{\"id\":{id},\"reason\":\"{reason}\",\"cause\":{cause},\"pc\":\"{pc:#010x}\",\"tval\":\"{tval:#010x}\",\"iter\":{iter},\"instret\":{instret},\"base_instret\":{},\"ts\":{ts},\"input_len\":{},\"input_hex\":\"{input_hex}\"}}\n",
+            "{{\"id\":{},\"reason\":\"{}\",\"cause\":{},\"pc\":\"{:#010x}\",\"tval\":\"{:#010x}\",\"iter\":{},\"instret\":{},\"base_instret\":{},\"ts\":{ts},\"input_len\":{},\"input_hex\":\"{}\"}}\n",
+            meta_info.id,
+            info.reason,
+            info.cause,
+            info.pc,
+            info.tval,
+            info.iter,
+            meta_info.instret,
             exec.base_instret,
             input.len(),
+            meta_info.input_hex,
         );
         let _ = fs::write(crash_dir.join("meta.json"), meta);
+    }
+
+    fn save_crash_bundle_with(
+        exec: &FuzzExecSpec,
+        baseline: &CowSnapshot,
+        seen_crashes: &mut HashSet<(u8, u32, u32)>,
+        stats: &mut FuzzStats,
+        machine: &mut Machine,
+        input: &[u8],
+        info: CrashRecord<'_>,
+    ) {
+        let instret = machine.harts[0].instret;
+        if let Some(meta_info) =
+            Self::register_crash_record(seen_crashes, stats, instret, input, info)
+        {
+            Self::write_crash_bundle_files(exec, baseline, machine, input, info, &meta_info);
+        }
     }
 
     fn save_crash_bundle(&mut self, machine: &mut Machine, input: &[u8], info: CrashRecord<'_>) {
@@ -1143,7 +1186,6 @@ impl FuzzerEngine {
             seen_crashes: HashSet<(u8, u32, u32)>,
             stats: FuzzStats,
             cmplog_queue: VecDeque<(Vec<u8>, bool)>,
-            exec: FuzzExecSpec,
         }
 
         let shared = Mutex::new(SharedParallelState {
@@ -1153,10 +1195,10 @@ impl FuzzerEngine {
             seen_crashes: std::mem::take(&mut self.seen_crashes),
             stats: std::mem::take(&mut self.stats),
             cmplog_queue: std::mem::take(&mut self.cmplog_queue),
-            exec: self.exec.clone(),
         });
 
         let exec_spec = &self.exec;
+        let baseline_ref = &self.baseline;
         let base_bytes_ref = &base_bytes;
         let cache_flags_ref = &hart_cache_flags;
         let shared_ref = &shared;
@@ -1186,7 +1228,8 @@ impl FuzzerEngine {
                         h.halted = false;
                         h.wfi = false;
                     }
-                    let local_baseline = CowSnapshot::capture_machine(&mut local_machine);
+                    let local_baseline = baseline_ref
+                        .capture_with_shared_base(&local_machine.harts, &mut local_machine.bus);
                     let mut local_rng = Rng64::new(
                         exec_spec
                             .cfg
@@ -1314,17 +1357,13 @@ impl FuzzerEngine {
                                 if is_cmplog && (global_new || is_crash) {
                                     st.stats.cmplog_hits += 1;
                                 }
+                                let mut corpus_idx = None;
                                 if global_new {
                                     let idx = st.corpus.len();
                                     st.corpus.push(cand_slice.to_vec());
                                     st.stats.corpus_len = st.corpus.len();
                                     st.stats.unique_edges = st.unique_edges;
-                                    if let Some(ref out_dir) = exec_spec.cfg.out_dir {
-                                        let _ = fs::write(
-                                            out_dir.join("corpus").join(format!("id_{idx:06}.bin")),
-                                            cand_slice,
-                                        );
-                                    }
+                                    corpus_idx = Some(idx);
                                     st.stats.cmplog_entries += traced_entries.len();
                                     for derived in
                                         derive_cmplog_candidates(cand_slice, &traced_entries, 48)
@@ -1335,7 +1374,8 @@ impl FuzzerEngine {
                                         st.cmplog_queue.push_back((derived, true));
                                     }
                                 }
-                                match &outcome {
+                                let instret_now = local_machine.harts[0].instret;
+                                let pending_crash = match &outcome {
                                     FuzzOutcome::Crash {
                                         reason,
                                         cause,
@@ -1346,25 +1386,23 @@ impl FuzzerEngine {
                                         let SharedParallelState {
                                             seen_crashes,
                                             stats,
-                                            exec,
                                             ..
                                         } = &mut *st;
-                                        Self::save_crash_bundle_with(
-                                            exec,
-                                            &local_baseline,
+                                        Self::register_crash_record(
                                             seen_crashes,
                                             stats,
-                                            &mut local_machine,
+                                            instret_now,
                                             cand_slice,
                                             CrashRecord {
                                                 kind_tag: 1,
-                                                reason,
+                                                reason: reason.as_str(),
                                                 cause: *cause,
                                                 pc: *pc,
                                                 tval: *tval,
                                                 iter: iter_no,
                                             },
-                                        );
+                                        )
+                                        .map(|m| (m, 1u8, reason.clone(), *cause, *pc, *tval))
                                     }
                                     FuzzOutcome::Timeout { .. }
                                         if exec_spec.cfg.timeout_as_crash =>
@@ -1373,15 +1411,12 @@ impl FuzzerEngine {
                                         let SharedParallelState {
                                             seen_crashes,
                                             stats,
-                                            exec,
                                             ..
                                         } = &mut *st;
-                                        Self::save_crash_bundle_with(
-                                            exec,
-                                            &local_baseline,
+                                        Self::register_crash_record(
                                             seen_crashes,
                                             stats,
-                                            &mut local_machine,
+                                            instret_now,
                                             cand_slice,
                                             CrashRecord {
                                                 kind_tag: 2,
@@ -1391,15 +1426,45 @@ impl FuzzerEngine {
                                                 tval: 0,
                                                 iter: iter_no,
                                             },
-                                        );
+                                        )
+                                        .map(|m| (m, 2u8, "timeout".to_string(), 0, pc, 0))
                                     }
-                                    _ => {}
-                                }
-                                if exec_spec
+                                    _ => None,
+                                };
+                                let hit_limit = exec_spec
                                     .cfg
                                     .iterations
-                                    .is_some_and(|l| st.stats.iterations >= l)
+                                    .is_some_and(|l| st.stats.iterations >= l);
+                                drop(st);
+
+                                if let Some(idx) = corpus_idx {
+                                    if let Some(ref out_dir) = exec_spec.cfg.out_dir {
+                                        let _ = fs::write(
+                                            out_dir.join("corpus").join(format!("id_{idx:06}.bin")),
+                                            cand_slice,
+                                        );
+                                    }
+                                }
+                                if let Some((meta_info, kind_tag, reason, cause, pc, tval)) =
+                                    pending_crash
                                 {
+                                    Self::write_crash_bundle_files(
+                                        exec_spec,
+                                        &local_baseline,
+                                        &mut local_machine,
+                                        cand_slice,
+                                        CrashRecord {
+                                            kind_tag,
+                                            reason: &reason,
+                                            cause,
+                                            pc,
+                                            tval,
+                                            iter: iter_no,
+                                        },
+                                        &meta_info,
+                                    );
+                                }
+                                if hit_limit {
                                     break;
                                 }
                             }
@@ -1480,17 +1545,20 @@ struct FuzzExecSpec64 {
 impl FuzzExecSpec64 {
     fn inject_input(&self, machine: &mut Machine64, input: &[u8]) {
         if let Some(target_addr) = self.cfg.ram_addr_u64() {
-            let hart = &machine.harts[0];
-            let mmu_active = (hart.csr.satp >> 60) != 0;
-            for (off, &byte) in input.iter().enumerate() {
+            let mmu_active = (machine.harts[0].csr.satp >> 60) != 0;
+            let priv_mode = machine.harts[0].priv_mode;
+            let satp = machine.harts[0].csr.satp;
+            let mut off = 0usize;
+            while off < input.len() {
                 let va = target_addr.wrapping_add(off as u64);
+                let page_rem = 4096 - ((va & 0xFFF) as usize);
+                let chunk = page_rem.min(input.len() - off);
                 let pa = if mmu_active {
-                    let Some(pa) = hart.mmu.peek_translate(
-                        va,
-                        hart.priv_mode,
-                        hart.csr.satp,
-                        &machine.bus.ram,
-                    ) else {
+                    let Some(pa) =
+                        machine.harts[0]
+                            .mmu
+                            .peek_translate(va, priv_mode, satp, &machine.bus.ram)
+                    else {
                         break;
                     };
                     pa
@@ -1499,10 +1567,13 @@ impl FuzzExecSpec64 {
                 };
                 if let Some(ram_off) = pa.checked_sub(RAM_BASE as u64).map(|v| v as usize) {
                     if ram_off < machine.bus.ram.len() {
-                        machine.bus.ram[ram_off] = byte;
-                        machine.bus.mark_dirty_off(ram_off, 1);
+                        let take = chunk.min(machine.bus.ram.len() - ram_off);
+                        machine.bus.ram[ram_off..ram_off + take]
+                            .copy_from_slice(&input[off..off + take]);
+                        machine.bus.mark_dirty_off(ram_off, take);
                     }
                 }
+                off += chunk;
             }
             if let Some(r_addr) = self.cfg.addr_reg {
                 machine.harts[0].set_reg(r_addr as usize, target_addr);
@@ -1808,15 +1879,13 @@ impl FuzzerEngine64 {
         }
     }
 
-    fn save_crash_bundle_with(
-        exec: &FuzzExecSpec64,
-        baseline: &CowSnapshot64,
+    fn register_crash_record(
         seen_crashes: &mut HashSet<(u8, u32, u32)>,
         stats: &mut FuzzStats,
-        machine: &mut Machine64,
+        instret: u64,
         input: &[u8],
         info: CrashRecord<'_>,
-    ) {
+    ) -> Option<CrashBundleMeta> {
         let CrashRecord {
             kind_tag,
             reason,
@@ -1827,11 +1896,10 @@ impl FuzzerEngine64 {
         } = info;
         stats.total_crashes += 1;
         if !seen_crashes.insert((kind_tag, cause, pc)) {
-            return;
+            return None;
         }
         let id = seen_crashes.len();
         stats.unique_crashes = id;
-
         let dir_name = format!("crash_{id:04}_{reason}_pc_{pc:08x}")
             .chars()
             .map(|c| {
@@ -1842,8 +1910,6 @@ impl FuzzerEngine64 {
                 }
             })
             .collect::<String>();
-
-        let instret = machine.harts[0].csr.minstret;
         let input_hex: String = input.iter().take(64).map(|b| format!("{b:02x}")).collect();
         stats.crashes.push(FuzzCrashSummary {
             id,
@@ -1856,11 +1922,26 @@ impl FuzzerEngine64 {
             instret,
             input_hex: input_hex.clone(),
         });
+        Some(CrashBundleMeta {
+            id,
+            dir_name,
+            instret,
+            input_hex,
+        })
+    }
 
+    fn write_crash_bundle_files(
+        exec: &FuzzExecSpec64,
+        baseline: &CowSnapshot64,
+        machine: &mut Machine64,
+        input: &[u8],
+        info: CrashRecord<'_>,
+        meta_info: &CrashBundleMeta,
+    ) {
         let Some(ref out_dir) = exec.cfg.out_dir else {
             return;
         };
-        let crash_dir = out_dir.join("crashes").join(&dir_name);
+        let crash_dir = out_dir.join("crashes").join(&meta_info.dir_name);
         if fs::create_dir_all(&crash_dir).is_err() {
             return;
         }
@@ -1884,11 +1965,36 @@ impl FuzzerEngine64 {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let meta = format!(
-            "{{\"id\":{id},\"arch\":\"rv64\",\"reason\":\"{reason}\",\"cause\":{cause},\"pc\":\"{pc:#010x}\",\"tval\":\"{tval:#010x}\",\"iter\":{iter},\"instret\":{instret},\"base_instret\":{},\"ts\":{ts},\"input_len\":{},\"input_hex\":\"{input_hex}\"}}\n",
+            "{{\"id\":{},\"arch\":\"rv64\",\"reason\":\"{}\",\"cause\":{},\"pc\":\"{:#010x}\",\"tval\":\"{:#010x}\",\"iter\":{},\"instret\":{},\"base_instret\":{},\"ts\":{ts},\"input_len\":{},\"input_hex\":\"{}\"}}\n",
+            meta_info.id,
+            info.reason,
+            info.cause,
+            info.pc,
+            info.tval,
+            info.iter,
+            meta_info.instret,
             exec.base_instret,
             input.len(),
+            meta_info.input_hex,
         );
         let _ = fs::write(crash_dir.join("meta.json"), meta);
+    }
+
+    fn save_crash_bundle_with(
+        exec: &FuzzExecSpec64,
+        baseline: &CowSnapshot64,
+        seen_crashes: &mut HashSet<(u8, u32, u32)>,
+        stats: &mut FuzzStats,
+        machine: &mut Machine64,
+        input: &[u8],
+        info: CrashRecord<'_>,
+    ) {
+        let instret = machine.harts[0].csr.minstret;
+        if let Some(meta_info) =
+            Self::register_crash_record(seen_crashes, stats, instret, input, info)
+        {
+            Self::write_crash_bundle_files(exec, baseline, machine, input, info, &meta_info);
+        }
     }
 
     fn handle_outcome(
@@ -2111,7 +2217,6 @@ impl FuzzerEngine64 {
             seen_crashes: HashSet<(u8, u32, u32)>,
             stats: FuzzStats,
             cmplog_queue: VecDeque<(Vec<u8>, bool)>,
-            exec: FuzzExecSpec64,
         }
 
         let shared = Mutex::new(SharedParallel64 {
@@ -2121,10 +2226,10 @@ impl FuzzerEngine64 {
             seen_crashes: std::mem::take(&mut self.seen_crashes),
             stats: std::mem::take(&mut self.stats),
             cmplog_queue: std::mem::take(&mut self.cmplog_queue),
-            exec: self.exec.clone(),
         });
 
         let exec_spec = &self.exec;
+        let baseline_ref = &self.baseline;
         let base_bytes_ref = &base_bytes;
         let cache_flags_ref = &hart_cache_flags;
         let shared_ref = &shared;
@@ -2151,7 +2256,8 @@ impl FuzzerEngine64 {
                         h.halted = false;
                         h.wfi = false;
                     }
-                    let local_baseline = CowSnapshot64::capture_machine(&mut local_machine);
+                    let local_baseline = baseline_ref
+                        .capture_with_shared_base(&local_machine.harts, &mut local_machine.bus);
                     let mut local_rng = Rng64::new(
                         exec_spec
                             .cfg
@@ -2278,17 +2384,13 @@ impl FuzzerEngine64 {
                                 if is_cmplog && (global_new || is_crash) {
                                     st.stats.cmplog_hits += 1;
                                 }
+                                let mut corpus_idx = None;
                                 if global_new {
                                     let idx = st.corpus.len();
                                     st.corpus.push(cand_slice.to_vec());
                                     st.stats.corpus_len = st.corpus.len();
                                     st.stats.unique_edges = st.unique_edges;
-                                    if let Some(ref out_dir) = exec_spec.cfg.out_dir {
-                                        let _ = fs::write(
-                                            out_dir.join("corpus").join(format!("id_{idx:06}.bin")),
-                                            cand_slice,
-                                        );
-                                    }
+                                    corpus_idx = Some(idx);
                                     st.stats.cmplog_entries += traced_entries.len();
                                     for derived in
                                         derive_cmplog_candidates(cand_slice, &traced_entries, 48)
@@ -2299,7 +2401,8 @@ impl FuzzerEngine64 {
                                         st.cmplog_queue.push_back((derived, true));
                                     }
                                 }
-                                match &outcome {
+                                let instret_now = local_machine.harts[0].csr.minstret;
+                                let pending_crash = match &outcome {
                                     FuzzOutcome::Crash {
                                         reason,
                                         cause,
@@ -2310,25 +2413,23 @@ impl FuzzerEngine64 {
                                         let SharedParallel64 {
                                             seen_crashes,
                                             stats,
-                                            exec,
                                             ..
                                         } = &mut *st;
-                                        Self::save_crash_bundle_with(
-                                            exec,
-                                            &local_baseline,
+                                        Self::register_crash_record(
                                             seen_crashes,
                                             stats,
-                                            &mut local_machine,
+                                            instret_now,
                                             cand_slice,
                                             CrashRecord {
                                                 kind_tag: 1,
-                                                reason,
+                                                reason: reason.as_str(),
                                                 cause: *cause,
                                                 pc: *pc,
                                                 tval: *tval,
                                                 iter: iter_no,
                                             },
-                                        );
+                                        )
+                                        .map(|m| (m, 1u8, reason.clone(), *cause, *pc, *tval))
                                     }
                                     FuzzOutcome::Timeout { .. }
                                         if exec_spec.cfg.timeout_as_crash =>
@@ -2337,15 +2438,12 @@ impl FuzzerEngine64 {
                                         let SharedParallel64 {
                                             seen_crashes,
                                             stats,
-                                            exec,
                                             ..
                                         } = &mut *st;
-                                        Self::save_crash_bundle_with(
-                                            exec,
-                                            &local_baseline,
+                                        Self::register_crash_record(
                                             seen_crashes,
                                             stats,
-                                            &mut local_machine,
+                                            instret_now,
                                             cand_slice,
                                             CrashRecord {
                                                 kind_tag: 2,
@@ -2355,15 +2453,45 @@ impl FuzzerEngine64 {
                                                 tval: 0,
                                                 iter: iter_no,
                                             },
-                                        );
+                                        )
+                                        .map(|m| (m, 2u8, "timeout".to_string(), 0, pc, 0))
                                     }
-                                    _ => {}
-                                }
-                                if exec_spec
+                                    _ => None,
+                                };
+                                let hit_limit = exec_spec
                                     .cfg
                                     .iterations
-                                    .is_some_and(|l| st.stats.iterations >= l)
+                                    .is_some_and(|l| st.stats.iterations >= l);
+                                drop(st);
+
+                                if let Some(idx) = corpus_idx {
+                                    if let Some(ref out_dir) = exec_spec.cfg.out_dir {
+                                        let _ = fs::write(
+                                            out_dir.join("corpus").join(format!("id_{idx:06}.bin")),
+                                            cand_slice,
+                                        );
+                                    }
+                                }
+                                if let Some((meta_info, kind_tag, reason, cause, pc, tval)) =
+                                    pending_crash
                                 {
+                                    Self::write_crash_bundle_files(
+                                        exec_spec,
+                                        &local_baseline,
+                                        &mut local_machine,
+                                        cand_slice,
+                                        CrashRecord {
+                                            kind_tag,
+                                            reason: &reason,
+                                            cause,
+                                            pc,
+                                            tval,
+                                            iter: iter_no,
+                                        },
+                                        &meta_info,
+                                    );
+                                }
+                                if hit_limit {
                                     break;
                                 }
                             }
@@ -2427,6 +2555,14 @@ pub fn list_crash_bundles(fuzz_dir: &Path) -> Vec<(String, String)> {
     out
 }
 
+struct CrashBundleMeta {
+    id: usize,
+    dir_name: String,
+    instret: u64,
+    input_hex: String,
+}
+
+#[derive(Clone, Copy)]
 struct CrashRecord<'a> {
     kind_tag: u8,
     reason: &'a str,

@@ -238,12 +238,18 @@ impl Bus {
         let first = off >> 12;
         let last = (off + size - 1) >> 12;
         if let Some(slot) = self.dirty_bitmap.get_mut(first >> 6) {
-            *slot |= 1u64 << (first & 63);
+            let mask = 1u64 << (first & 63);
+            if (*slot & mask) == 0 {
+                *slot |= mask;
+            }
         }
         if last != first {
             for p in (first + 1)..=last {
                 if let Some(slot) = self.dirty_bitmap.get_mut(p >> 6) {
-                    *slot |= 1u64 << (p & 63);
+                    let mask = 1u64 << (p & 63);
+                    if (*slot & mask) == 0 {
+                        *slot |= mask;
+                    }
                 }
             }
         }

@@ -4,6 +4,7 @@
 //! modified pages in `Bus::dirty_bitmap` and restoring only dirty pages.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use crate::bus::{Bus, MachineKind, RAM_BASE};
 use crate::clint::{Clint, MAX_HARTS};
@@ -222,8 +223,9 @@ fn restore_dirty_pages(base_ram: &[u8], bus: &mut Bus) -> usize {
 ///
 /// Captures full RAM once and enables 4 KiB dirty-page tracking on `Bus`.
 /// Subsequent calls to `restore*` only overwrite pages dirtied since capture or previous reset.
+#[derive(Clone)]
 pub struct CowSnapshot {
-    base_ram: Vec<u8>,
+    base_ram: Arc<[u8]>,
     harts: Vec<HartSnap>,
     devices: DeviceSnap,
 }
@@ -243,7 +245,17 @@ impl CowSnapshot {
     pub fn capture_harts(harts: &[Hart], bus: &mut Bus) -> Self {
         bus.enable_dirty_tracking();
         Self {
-            base_ram: bus.ram.clone(),
+            base_ram: Arc::from(bus.ram.as_slice()),
+            harts: harts.iter().map(HartSnap::capture).collect(),
+            devices: DeviceSnap::capture(bus),
+        }
+    }
+
+    /// Creates a worker-local snapshot sharing this snapshot's immutable `Arc<[u8]>` baseline RAM.
+    pub fn capture_with_shared_base(&self, harts: &[Hart], bus: &mut Bus) -> Self {
+        bus.enable_dirty_tracking();
+        Self {
+            base_ram: Arc::clone(&self.base_ram),
             harts: harts.iter().map(HartSnap::capture).collect(),
             devices: DeviceSnap::capture(bus),
         }
@@ -343,8 +355,9 @@ impl HartSnap64 {
 }
 
 /// High-frequency Copy-on-Write baseline snapshot for microsecond RV64 VM resets.
+#[derive(Clone)]
 pub struct CowSnapshot64 {
-    base_ram: Vec<u8>,
+    base_ram: Arc<[u8]>,
     harts: Vec<HartSnap64>,
     devices: DeviceSnap,
 }
@@ -359,7 +372,17 @@ impl CowSnapshot64 {
     pub fn capture_harts(harts: &[Hart64], bus: &mut Bus) -> Self {
         bus.enable_dirty_tracking();
         Self {
-            base_ram: bus.ram.clone(),
+            base_ram: Arc::from(bus.ram.as_slice()),
+            harts: harts.iter().map(HartSnap64::capture).collect(),
+            devices: DeviceSnap::capture(bus),
+        }
+    }
+
+    /// Creates a worker-local RV64 snapshot sharing this snapshot's immutable `Arc<[u8]>` baseline RAM.
+    pub fn capture_with_shared_base(&self, harts: &[Hart64], bus: &mut Bus) -> Self {
+        bus.enable_dirty_tracking();
+        Self {
+            base_ram: Arc::clone(&self.base_ram),
             harts: harts.iter().map(HartSnap64::capture).collect(),
             devices: DeviceSnap::capture(bus),
         }

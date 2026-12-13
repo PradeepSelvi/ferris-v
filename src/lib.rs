@@ -1,4 +1,4 @@
-//! Zero-dependency RV32IMAC (M/S/U + Sv32 MMU + PMP + Sdtrig + Sstc) RISC-V system emulator.
+//! Zero-dependency RV32IMAFDC & RV64IMAFDC (B/Zicond, Sv32/Sv39/Sv48 MMU, PMP, Sdtrig, Sstc, W^X JIT, CoW Time-Travel & Fuzzer) RISC-V system emulator.
 //!
 //! # Library Example
 //!
