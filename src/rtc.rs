@@ -164,11 +164,22 @@ impl GoldfishRtc {
         self.write8_at(offset, val, now);
     }
 
+    fn peek_reg32_at(&self, aligned: u32, host_ns: u64) -> u32 {
+        match aligned {
+            0x00 => host_ns.wrapping_add_signed(self.offset_ns) as u32,
+            0x04 => self.pending_high,
+            0x08 => self.alarm_ns as u32,
+            0x0C => (self.alarm_ns >> 32) as u32,
+            0x10 => self.irq_enabled as u32,
+            _ => 0,
+        }
+    }
+
     pub fn write8_at(&mut self, offset: u32, val: u8, host_ns: u64) {
         let aligned = offset & !3;
         let shift = (offset & 3) * 8;
         let updated =
-            (self.read32_at(aligned, host_ns) & !(0xFFu32 << shift)) | ((val as u32) << shift);
+            (self.peek_reg32_at(aligned, host_ns) & !(0xFFu32 << shift)) | ((val as u32) << shift);
         self.write32_at(aligned, updated, host_ns);
     }
 
@@ -184,8 +195,8 @@ impl GoldfishRtc {
     pub fn write16_at(&mut self, offset: u32, val: u16, host_ns: u64) {
         let aligned = offset & !3;
         let shift = (offset & 2) * 8;
-        let updated =
-            (self.read32_at(aligned, host_ns) & !(0xFFFFu32 << shift)) | ((val as u32) << shift);
+        let updated = (self.peek_reg32_at(aligned, host_ns) & !(0xFFFFu32 << shift))
+            | ((val as u32) << shift);
         self.write32_at(aligned, updated, host_ns);
     }
 }

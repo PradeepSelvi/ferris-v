@@ -207,7 +207,11 @@ impl Plic {
                 if ctx < MAX_PLIC_CONTEXTS {
                     if reg == 0 {
                         self.threshold[ctx] = val & 0x7;
-                    } else if reg == 4 && val > 0 && val < 32 {
+                    } else if reg == 4
+                        && val > 0
+                        && val < 32
+                        && (self.enable[ctx] & (1u32 << val)) != 0
+                    {
                         self.claimed &= !(1u32 << val);
                     }
                 }

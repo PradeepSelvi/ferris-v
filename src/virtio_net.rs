@@ -90,6 +90,20 @@ impl VirtioNet {
         }
     }
 
+    pub fn write8_with_tape(
+        &mut self,
+        offset: u32,
+        val: u8,
+        ram: &mut [u8],
+        tape: &mut crate::replay::ReplayTape,
+    ) -> bool {
+        if (offset & 0x3) == 0 {
+            self.write32_with_tape(offset, val as u32, ram, tape)
+        } else {
+            false
+        }
+    }
+
     pub fn write16(&mut self, offset: u32, val: u16, ram: &mut [u8]) -> bool {
         if (offset & 0x3) == 0 {
             self.write32(offset, val as u32, ram)
@@ -98,9 +112,44 @@ impl VirtioNet {
         }
     }
 
+    pub fn write16_with_tape(
+        &mut self,
+        offset: u32,
+        val: u16,
+        ram: &mut [u8],
+        tape: &mut crate::replay::ReplayTape,
+    ) -> bool {
+        if (offset & 0x3) == 0 {
+            self.write32_with_tape(offset, val as u32, ram, tape)
+        } else {
+            false
+        }
+    }
+
     /// Handles MMIO register writes and processes TX/RX queues when notified.
     /// Returns `true` if DMA modified guest RAM.
     pub fn write32(&mut self, offset: u32, val: u32, ram: &mut [u8]) -> bool {
+        self.write32_inner(offset, val, ram, None)
+    }
+
+    /// Handles MMIO register writes with optional `ReplayTape` deterministic RX capture/replay.
+    pub fn write32_with_tape(
+        &mut self,
+        offset: u32,
+        val: u32,
+        ram: &mut [u8],
+        tape: &mut crate::replay::ReplayTape,
+    ) -> bool {
+        self.write32_inner(offset, val, ram, Some(tape))
+    }
+
+    fn write32_inner(
+        &mut self,
+        offset: u32,
+        val: u32,
+        ram: &mut [u8],
+        tape: Option<&mut crate::replay::ReplayTape>,
+    ) -> bool {
         if !self.mmio.attached {
             return false;
         }
@@ -115,9 +164,14 @@ impl VirtioNet {
                 handle_tx_chain(ram, segs, backend);
                 0
             });
-            dma_wrote |= self.poll_rx(ram);
-        } else if kicked_queue == 0 {
-            dma_wrote |= self.poll_rx(ram);
+        }
+        if kicked_queue == 0 || kicked_queue == 1 {
+            match tape {
+                Some(t) if t.mode != crate::replay::ReplayMode::Off => {
+                    dma_wrote |= self.poll_with_tape(ram, t);
+                }
+                _ => dma_wrote |= self.poll_rx(ram),
+            }
         }
         dma_wrote
     }
@@ -179,7 +233,7 @@ impl VirtioNet {
         self.mmio.process_one(0, ram, |ram, segs| {
             let cap: usize = segs.iter().filter(|s| s.2).map(|s| s.1).sum();
             if cap < needed {
-                return Some(0);
+                return None;
             }
             let mut payload = Vec::with_capacity(needed);
             payload.extend_from_slice(&hdr);
@@ -191,7 +245,7 @@ impl VirtioNet {
                 }
                 let take = len.min(payload.len() - off);
                 if !write_slice(ram, pa, &payload[off..off + take]) {
-                    return Some(off as u32);
+                    return None;
                 }
                 off += take;
             }

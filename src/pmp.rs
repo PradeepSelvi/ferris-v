@@ -236,9 +236,6 @@ impl Pmp {
             }
             PMP_A_NAPOT => {
                 let a = self.addr64[idx];
-                if a == u32::MAX as u64 && self.addr[idx] as u64 == a {
-                    return (0, u64::MAX);
-                }
                 if a >= ((1u64 << 54) - 1) {
                     return (0, u64::MAX);
                 }

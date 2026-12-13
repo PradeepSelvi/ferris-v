@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -32,6 +32,8 @@ const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const TCP_RTX_INTERVAL: Duration = Duration::from_millis(250);
 const TCP_MAX_RETRIES: u8 = 4;
+const MAX_PENDING_TCP_TX: usize = 256 * 1024;
+const TCP_FIN_LINGER: Duration = Duration::from_secs(5);
 
 /// Host-to-guest TCP port forward rule (`hostfwd=tcp:[addr:]host_port-[guest_addr:]guest_port`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,6 +72,9 @@ enum TcpState {
     Established {
         stream: TcpStream,
         unacked_tx: VecDeque<(u32, Vec<u8>, Instant, u8)>,
+        pending_tx: VecDeque<u8>,
+        fin_from_guest: bool,
+        fin_from_host: bool,
     },
 }
 
@@ -80,9 +85,41 @@ struct TcpSession {
     remote_port: u16,
     guest_seq: u32,
     host_seq: u32,
+    host_ack: u32,
+    rx_window: u32,
     state: TcpState,
     ooo_buf: Vec<(u32, Vec<u8>)>,
     last_active: Instant,
+}
+
+fn flush_pending_tx(
+    stream: &mut TcpStream,
+    pending_tx: &mut VecDeque<u8>,
+    fin_from_guest: bool,
+) -> io::Result<()> {
+    while !pending_tx.is_empty() {
+        let (a, b) = pending_tx.as_slices();
+        let slice = if !a.is_empty() { a } else { b };
+        match stream.write(slice) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    ErrorKind::WriteZero,
+                    "host TCP stream closed on write",
+                ));
+            }
+            Ok(n) => {
+                pending_tx.drain(..n);
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => {
+                break;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if pending_tx.is_empty() && fin_from_guest {
+        let _ = stream.shutdown(Shutdown::Write);
+    }
+    Ok(())
 }
 
 /// User-space virtual Ethernet router (`Loopback` or `User` SLIRP with `std::net` sockets).
@@ -512,6 +549,7 @@ impl SlirpBackend {
             return;
         }
         let flags = tcp[13];
+        let win = u16::from_be_bytes([tcp[14], tcp[15]]) as u32;
         let data = &tcp[doff..];
 
         let existing = self.tcp_sessions.iter().position(|s| {
@@ -537,9 +575,14 @@ impl SlirpBackend {
                 let s = &mut self.tcp_sessions[pos];
                 s.guest_seq = seq.wrapping_add(1);
                 s.host_seq = ack;
+                s.host_ack = ack;
+                s.rx_window = win;
                 s.state = TcpState::Established {
                     stream,
                     unacked_tx: VecDeque::new(),
+                    pending_tx: VecDeque::new(),
+                    fin_from_guest: false,
+                    fin_from_host: false,
                 };
                 s.last_active = Instant::now();
                 let gseq = s.guest_seq;
@@ -555,15 +598,23 @@ impl SlirpBackend {
                 return;
             }
 
-            if (flags & TCP_ACK) != 0 {
-                if let TcpState::Established { unacked_tx, .. } = &mut self.tcp_sessions[pos].state
-                {
-                    while let Some((seg_seq, seg_data, _, _)) = unacked_tx.front() {
-                        let end = seg_seq.wrapping_add(seg_data.len() as u32);
-                        if (ack.wrapping_sub(end) as i32) >= 0 {
-                            unacked_tx.pop_front();
-                        } else {
-                            break;
+            {
+                let s = &mut self.tcp_sessions[pos];
+                s.rx_window = win;
+                if (flags & TCP_ACK) != 0 {
+                    if (ack.wrapping_sub(s.host_ack) as i32) > 0
+                        && (s.host_seq.wrapping_sub(ack) as i32) >= 0
+                    {
+                        s.host_ack = ack;
+                    }
+                    if let TcpState::Established { unacked_tx, .. } = &mut s.state {
+                        while let Some((seg_seq, seg_data, _, _)) = unacked_tx.front() {
+                            let end = seg_seq.wrapping_add(seg_data.len() as u32);
+                            if (ack.wrapping_sub(end) as i32) >= 0 {
+                                unacked_tx.pop_front();
+                            } else {
+                                break;
+                            }
                         }
                     }
                 }
@@ -572,65 +623,67 @@ impl SlirpBackend {
             if !data.is_empty() {
                 let s = &mut self.tcp_sessions[pos];
                 let expected = s.guest_seq;
-                let TcpState::Established { stream, .. } = &mut s.state else {
+                let TcpState::Established {
+                    stream,
+                    pending_tx,
+                    fin_from_guest,
+                    ..
+                } = &mut s.state
+                else {
                     return;
                 };
                 if seq == expected {
-                    match stream.write_all(data) {
-                        Ok(()) => {
-                            s.guest_seq = expected.wrapping_add(data.len() as u32);
-                            s.last_active = Instant::now();
-                            // Flush any contiguous buffered out-of-order segments.
-                            loop {
-                                let cur = s.guest_seq;
-                                let Some(ooo_pos) =
-                                    s.ooo_buf.iter().position(|(sseq, _)| *sseq == cur)
-                                else {
-                                    break;
-                                };
-                                let (_, seg_data) = s.ooo_buf.swap_remove(ooo_pos);
-                                if stream.write_all(&seg_data).is_err() {
-                                    let gseq = s.guest_seq;
-                                    let hseq = s.host_seq;
-                                    self.tcp_sessions.swap_remove(pos);
-                                    self.push_tcp_segment(
-                                        (dst_ip, dst_port),
-                                        (src_ip, src_port),
-                                        hseq,
-                                        gseq,
-                                        TCP_RST | TCP_ACK,
-                                        &[],
-                                    );
-                                    return;
-                                }
-                                s.guest_seq = cur.wrapping_add(seg_data.len() as u32);
-                            }
-                            let gseq = s.guest_seq;
-                            let hseq = s.host_seq;
-                            self.push_tcp_segment(
-                                (dst_ip, dst_port),
-                                (src_ip, src_port),
-                                hseq,
-                                gseq,
-                                TCP_ACK,
-                                &[],
-                            );
-                        }
-                        Err(_) => {
-                            let gseq = s.guest_seq;
-                            let hseq = s.host_seq;
-                            self.tcp_sessions.swap_remove(pos);
-                            self.push_tcp_segment(
-                                (dst_ip, dst_port),
-                                (src_ip, src_port),
-                                hseq,
-                                gseq,
-                                TCP_RST | TCP_ACK,
-                                &[],
-                            );
-                            return;
-                        }
+                    if pending_tx.len() + data.len() > MAX_PENDING_TCP_TX {
+                        let gseq = s.guest_seq;
+                        let hseq = s.host_seq;
+                        self.push_tcp_segment(
+                            (dst_ip, dst_port),
+                            (src_ip, src_port),
+                            hseq,
+                            gseq,
+                            TCP_ACK,
+                            &[],
+                        );
+                        return;
                     }
+                    pending_tx.extend(data);
+                    s.guest_seq = expected.wrapping_add(data.len() as u32);
+                    s.last_active = Instant::now();
+                    // Flush any contiguous buffered out-of-order segments.
+                    loop {
+                        let cur = s.guest_seq;
+                        let Some(ooo_pos) = s.ooo_buf.iter().position(|(sseq, _)| *sseq == cur)
+                        else {
+                            break;
+                        };
+                        let (_, seg_data) = s.ooo_buf.swap_remove(ooo_pos);
+                        pending_tx.extend(&seg_data);
+                        s.guest_seq = cur.wrapping_add(seg_data.len() as u32);
+                    }
+                    if flush_pending_tx(stream, pending_tx, *fin_from_guest).is_err() {
+                        let gseq = s.guest_seq;
+                        let hseq = s.host_seq;
+                        self.tcp_sessions.swap_remove(pos);
+                        self.push_tcp_segment(
+                            (dst_ip, dst_port),
+                            (src_ip, src_port),
+                            hseq,
+                            gseq,
+                            TCP_RST | TCP_ACK,
+                            &[],
+                        );
+                        return;
+                    }
+                    let gseq = s.guest_seq;
+                    let hseq = s.host_seq;
+                    self.push_tcp_segment(
+                        (dst_ip, dst_port),
+                        (src_ip, src_port),
+                        hseq,
+                        gseq,
+                        TCP_ACK,
+                        &[],
+                    );
                 } else {
                     if (seq.wrapping_sub(expected) as i32) > 0
                         && s.ooo_buf.len() < 16
@@ -653,25 +706,70 @@ impl SlirpBackend {
             }
 
             if (flags & TCP_FIN) != 0 {
-                if let Some(pos_now) = self.tcp_sessions.iter().position(|s| {
-                    s.guest_ip == src_ip
-                        && s.guest_port == src_port
-                        && s.remote_ip == dst_ip
-                        && s.remote_port == dst_port
-                }) {
-                    let s = &mut self.tcp_sessions[pos_now];
-                    s.guest_seq = s.guest_seq.wrapping_add(1);
-                    let gseq = s.guest_seq;
-                    let hseq = s.host_seq;
-                    self.tcp_sessions.swap_remove(pos_now);
-                    self.push_tcp_segment(
-                        (dst_ip, dst_port),
-                        (src_ip, src_port),
-                        hseq,
-                        gseq,
-                        TCP_FIN | TCP_ACK,
-                        &[],
-                    );
+                let fin_seq = seq.wrapping_add(data.len() as u32);
+                let s = &mut self.tcp_sessions[pos];
+                if fin_seq == s.guest_seq {
+                    match &mut s.state {
+                        TcpState::Established {
+                            stream,
+                            pending_tx,
+                            fin_from_guest,
+                            ..
+                        } => {
+                            if !*fin_from_guest {
+                                *fin_from_guest = true;
+                                s.guest_seq = s.guest_seq.wrapping_add(1);
+                                s.last_active = Instant::now();
+                                if pending_tx.is_empty() {
+                                    let _ = stream.shutdown(Shutdown::Write);
+                                }
+                            }
+                            let gseq = s.guest_seq;
+                            let hseq = s.host_seq;
+                            self.push_tcp_segment(
+                                (dst_ip, dst_port),
+                                (src_ip, src_port),
+                                hseq,
+                                gseq,
+                                TCP_ACK,
+                                &[],
+                            );
+                        }
+                        _ => {
+                            s.guest_seq = s.guest_seq.wrapping_add(1);
+                            let gseq = s.guest_seq;
+                            let hseq = s.host_seq;
+                            self.tcp_sessions.swap_remove(pos);
+                            self.push_tcp_segment(
+                                (dst_ip, dst_port),
+                                (src_ip, src_port),
+                                hseq,
+                                gseq,
+                                TCP_FIN | TCP_ACK,
+                                &[],
+                            );
+                            return;
+                        }
+                    }
+                }
+            }
+
+            if let TcpState::Established {
+                unacked_tx,
+                pending_tx,
+                fin_from_guest,
+                fin_from_host,
+                ..
+            } = &self.tcp_sessions[pos].state
+            {
+                let s = &self.tcp_sessions[pos];
+                if *fin_from_guest
+                    && *fin_from_host
+                    && pending_tx.is_empty()
+                    && unacked_tx.is_empty()
+                    && s.host_ack == s.host_seq
+                {
+                    self.tcp_sessions.swap_remove(pos);
                 }
             }
             return;
@@ -719,6 +817,8 @@ impl SlirpBackend {
             remote_port: dst_port,
             guest_seq,
             host_seq,
+            host_ack: host_seq,
+            rx_window: win,
             state: TcpState::Connecting {
                 rx,
                 host_isn: host_seq,
@@ -752,6 +852,8 @@ impl SlirpBackend {
                 remote_port: rport,
                 guest_seq: 0,
                 host_seq: isn.wrapping_add(1),
+                host_ack: isn,
+                rx_window: 65535,
                 state: TcpState::SynSent(Some(stream)),
                 ooo_buf: Vec::new(),
                 last_active: Instant::now(),
@@ -829,33 +931,53 @@ impl SlirpBackend {
                         reset_close = true;
                     }
                 }
-                TcpState::Established { stream, unacked_tx } => {
-                    if let Some((seg_seq, payload, last_sent, retries)) = unacked_tx.front_mut() {
-                        if last_sent.elapsed() >= TCP_RTX_INTERVAL {
-                            if *retries >= TCP_MAX_RETRIES {
-                                reset_close = true;
-                            } else {
-                                *retries += 1;
-                                *last_sent = Instant::now();
-                                to_send.push((
-                                    s.remote_ip,
-                                    s.remote_port,
-                                    s.guest_ip,
-                                    s.guest_port,
-                                    *seg_seq,
-                                    s.guest_seq,
-                                    TCP_PSH | TCP_ACK,
-                                    payload.clone(),
-                                ));
+                TcpState::Established {
+                    stream,
+                    unacked_tx,
+                    pending_tx,
+                    fin_from_guest,
+                    fin_from_host,
+                } => {
+                    if flush_pending_tx(stream, pending_tx, *fin_from_guest).is_err() {
+                        reset_close = true;
+                    }
+                    if !reset_close {
+                        if let Some((seg_seq, payload, last_sent, retries)) = unacked_tx.front_mut()
+                        {
+                            if last_sent.elapsed() >= TCP_RTX_INTERVAL {
+                                if *retries >= TCP_MAX_RETRIES {
+                                    reset_close = true;
+                                } else {
+                                    *retries += 1;
+                                    *last_sent = Instant::now();
+                                    to_send.push((
+                                        s.remote_ip,
+                                        s.remote_port,
+                                        s.guest_ip,
+                                        s.guest_port,
+                                        *seg_seq,
+                                        s.guest_seq,
+                                        TCP_PSH | TCP_ACK,
+                                        payload.clone(),
+                                    ));
+                                }
                             }
                         }
                     }
-                    if !reset_close {
+                    if !reset_close && !*fin_from_host {
                         loop {
-                            match stream.read(&mut buf) {
+                            let in_flight = s.host_seq.wrapping_sub(s.host_ack);
+                            let avail_win = s.rx_window.saturating_sub(in_flight) as usize;
+                            if avail_win == 0 {
+                                break;
+                            }
+                            let to_read = buf.len().min(avail_win);
+                            match stream.read(&mut buf[..to_read]) {
                                 Ok(0) => {
+                                    *fin_from_host = true;
                                     let seq = s.host_seq;
                                     s.host_seq = seq.wrapping_add(1);
+                                    s.last_active = Instant::now();
                                     to_send.push((
                                         s.remote_ip,
                                         s.remote_port,
@@ -866,7 +988,6 @@ impl SlirpBackend {
                                         TCP_FIN | TCP_ACK,
                                         Vec::new(),
                                     ));
-                                    closed.push(idx);
                                     break;
                                 }
                                 Ok(n) => {
@@ -893,13 +1014,27 @@ impl SlirpBackend {
                                         data,
                                     ));
                                 }
-                                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                                Err(e)
+                                    if e.kind() == ErrorKind::WouldBlock
+                                        || e.kind() == ErrorKind::Interrupted =>
+                                {
+                                    break
+                                }
                                 Err(_) => {
                                     reset_close = true;
                                     break;
                                 }
                             }
                         }
+                    }
+                    if !reset_close
+                        && *fin_from_guest
+                        && *fin_from_host
+                        && pending_tx.is_empty()
+                        && unacked_tx.is_empty()
+                        && (s.host_ack == s.host_seq || s.last_active.elapsed() > TCP_FIN_LINGER)
+                    {
+                        closed.push(idx);
                     }
                 }
             }
@@ -908,6 +1043,9 @@ impl SlirpBackend {
                 s.state = TcpState::Established {
                     stream,
                     unacked_tx: VecDeque::new(),
+                    pending_tx: VecDeque::new(),
+                    fin_from_guest: false,
+                    fin_from_host: false,
                 };
             } else if reset_close {
                 to_send.push((

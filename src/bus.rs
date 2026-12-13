@@ -203,6 +203,16 @@ impl Bus {
         }
     }
 
+    /// Resizes guest RAM and keeps per-page metadata bitmaps/generations consistent.
+    pub fn resize_ram_metadata(&mut self, ram_len: usize) {
+        self.ram.resize(ram_len, 0);
+        self.block_page_gen.resize(ram_len.div_ceil(4096), 0);
+        self.code_page_bitmap
+            .resize(ram_len.div_ceil(4096).div_ceil(64), 0);
+        self.dirty_bitmap
+            .resize(ram_len.div_ceil(4096).div_ceil(64), 0);
+    }
+
     /// Enables page-granular dirty-page tracking for microsecond CoW snapshots and time-travel.
     pub fn enable_dirty_tracking(&mut self) {
         let needed = self.ram.len().div_ceil(4096).div_ceil(64);
@@ -273,7 +283,7 @@ impl Bus {
                 if mark_dirty {
                     self.mark_dirty_pa(pa, len);
                 }
-                self.invalidate_icache_addr(pa, len.min(u32::MAX as usize) as u32);
+                self.invalidate_icache_addr_u64(pa as u64, len);
             }
         }
         #[cfg(not(feature = "jit"))]
@@ -450,8 +460,14 @@ impl Bus {
     /// Marks the 4 KiB physical RAM page containing `pa` as holding cached instructions.
     #[inline(always)]
     pub fn mark_code_page(&mut self, pa: u32) {
-        if let Some(off) = pa.checked_sub(RAM_BASE) {
-            let page = (off as usize) >> 12;
+        self.mark_code_page_u64(pa as u64);
+    }
+
+    /// Marks the 4 KiB physical RAM page containing 64-bit `pa` as holding cached instructions.
+    #[inline(always)]
+    pub fn mark_code_page_u64(&mut self, pa: u64) {
+        if let Some(off) = pa.checked_sub(RAM_BASE as u64) {
+            let page = (off >> 12) as usize;
             if let Some(slot) = self.code_page_bitmap.get_mut(page >> 6) {
                 *slot |= 1u64 << (page & 63);
             }
@@ -494,43 +510,63 @@ impl Bus {
     /// and bumps the 4 KiB page generation counter for `block_cache` coherence.
     #[inline(always)]
     fn invalidate_icache_addr(&mut self, addr: u32, size: u32) {
-        let Some(off) = addr.checked_sub(RAM_BASE) else {
+        self.invalidate_icache_addr_u64(addr as u64, size as usize);
+    }
+
+    #[inline(always)]
+    fn invalidate_icache_addr_u64(&mut self, addr: u64, size: usize) {
+        let Some(off_u64) = addr.checked_sub(RAM_BASE as u64) else {
             return;
         };
-        let off = off as usize;
+        if off_u64 >= self.ram.len() as u64 || size == 0 {
+            return;
+        }
+        let off = off_u64 as usize;
+        let bounded = size.min(self.ram.len() - off);
         let first = off >> 12;
-        let last = off.saturating_add((size as usize).saturating_sub(1)) >> 12;
+        let last = (off + bounded - 1) >> 12;
         let prev = if (off & 0xFFF) < 2 && first > 0 {
             first - 1
         } else {
             first
         };
-        if !(self.is_code_page(first)
-            || (last != first && self.is_code_page(last))
-            || (prev != first && self.is_code_page(prev)))
-        {
+        let mut any_code = self.is_code_page(prev);
+        if !any_code {
+            for p in first..=last {
+                if self.is_code_page(p) {
+                    any_code = true;
+                    break;
+                }
+            }
+        }
+        if !any_code {
             return;
         }
-        self.invalidate_code_addr_slow(addr, size, first, last);
+        self.invalidate_code_addr_slow_u64(addr, bounded, prev, last);
     }
 
     #[cold]
     #[inline(never)]
-    fn invalidate_code_addr_slow(&mut self, addr: u32, size: u32, first: usize, last: usize) {
-        self.icache_tags[((addr.wrapping_sub(2) >> 1) as usize) & ICACHE_MASK] = u32::MAX;
-        self.icache_tags[((addr >> 1) as usize) & ICACHE_MASK] = u32::MAX;
-        if size > 1 {
-            if size >= 3 {
-                self.icache_tags[((addr.wrapping_add(2) >> 1) as usize) & ICACHE_MASK] = u32::MAX;
+    fn invalidate_code_addr_slow_u64(
+        &mut self,
+        addr: u64,
+        bounded: usize,
+        prev: usize,
+        last: usize,
+    ) {
+        if bounded >= ICACHE_SIZE * 2 {
+            self.icache_tags.fill(u32::MAX);
+        } else {
+            let start_hw = addr.wrapping_sub(2) >> 1;
+            let end_hw = (addr + (bounded as u64) - 1) >> 1;
+            let mut hw = start_hw;
+            while hw <= end_hw {
+                self.icache_tags[(hw as usize) & ICACHE_MASK] = u32::MAX;
+                hw += 1;
             }
-            self.icache_tags[((addr.wrapping_add(size - 1) >> 1) as usize) & ICACHE_MASK] =
-                u32::MAX;
         }
-        if let Some(g) = self.block_page_gen.get_mut(first) {
-            *g = g.wrapping_add(1);
-        }
-        if last != first {
-            if let Some(g) = self.block_page_gen.get_mut(last) {
+        for p in prev..=last {
+            if let Some(g) = self.block_page_gen.get_mut(p) {
                 *g = g.wrapping_add(1);
             }
         }
@@ -644,11 +680,7 @@ impl Bus {
                 let ns = self.rtc_host_ns_if_needed(off);
                 Ok(self.rtc.read8_at(off, ns))
             }
-            PLIC_BASE..=PLIC_END => {
-                let off = addr - PLIC_BASE;
-                let word = self.plic.read32(off & !3);
-                Ok(((word >> ((off & 3) * 8)) & 0xFF) as u8)
-            }
+            PLIC_BASE..=PLIC_END => Ok(self.plic.read8(addr - PLIC_BASE)),
             UART_BASE..=UART_END => {
                 let val = self.uart_read8_recorded(addr - UART_BASE);
                 self.sync_irqs(false);
@@ -696,11 +728,7 @@ impl Bus {
                 let ns = self.rtc_host_ns_if_needed(off);
                 Ok(self.rtc.read16_at(off, ns))
             }
-            PLIC_BASE..=PLIC_END => {
-                let off = addr - PLIC_BASE;
-                let word = self.plic.read32(off & !3);
-                Ok(((word >> ((off & 2) * 8)) & 0xFFFF) as u16)
-            }
+            PLIC_BASE..=PLIC_END => Ok(self.plic.read16(addr - PLIC_BASE)),
             UART_BASE..=UART_END => {
                 let val = self.uart_read8_recorded(addr - UART_BASE) as u16;
                 self.sync_irqs(false);
@@ -831,20 +859,23 @@ impl Bus {
                 Ok(())
             }
             VIRTIO_NET_BASE..=VIRTIO_NET_END => {
-                let dma = self
-                    .virtio_net
-                    .write8(addr - VIRTIO_NET_BASE, val, &mut self.ram);
+                let dma = self.virtio_net.write8_with_tape(
+                    addr - VIRTIO_NET_BASE,
+                    val,
+                    &mut self.ram,
+                    &mut self.recorder,
+                );
                 self.finish_virtio_write(dma);
                 Ok(())
             }
             VIRTIO_GPU_BASE..=VIRTIO_GPU_END => {
-                self.virtio_gpu.write8(
+                let dma = self.virtio_gpu.write8(
                     addr - VIRTIO_GPU_BASE,
                     val,
                     &mut self.ram,
                     &mut self.display,
                 );
-                self.finish_virtio_write(false);
+                self.finish_virtio_write(dma);
                 Ok(())
             }
             VIRTIO_INPUT_BASE..=VIRTIO_INPUT_END => {
@@ -923,20 +954,23 @@ impl Bus {
                 Ok(())
             }
             VIRTIO_NET_BASE..=VIRTIO_NET_END => {
-                let dma = self
-                    .virtio_net
-                    .write16(addr - VIRTIO_NET_BASE, val, &mut self.ram);
+                let dma = self.virtio_net.write16_with_tape(
+                    addr - VIRTIO_NET_BASE,
+                    val,
+                    &mut self.ram,
+                    &mut self.recorder,
+                );
                 self.finish_virtio_write(dma);
                 Ok(())
             }
             VIRTIO_GPU_BASE..=VIRTIO_GPU_END => {
-                self.virtio_gpu.write16(
+                let dma = self.virtio_gpu.write16(
                     addr - VIRTIO_GPU_BASE,
                     val,
                     &mut self.ram,
                     &mut self.display,
                 );
-                self.finish_virtio_write(false);
+                self.finish_virtio_write(dma);
                 Ok(())
             }
             VIRTIO_INPUT_BASE..=VIRTIO_INPUT_END => {
@@ -1028,20 +1062,23 @@ impl Bus {
                 Ok(())
             }
             VIRTIO_NET_BASE..=VIRTIO_NET_END => {
-                let dma = self
-                    .virtio_net
-                    .write32(addr - VIRTIO_NET_BASE, val, &mut self.ram);
+                let dma = self.virtio_net.write32_with_tape(
+                    addr - VIRTIO_NET_BASE,
+                    val,
+                    &mut self.ram,
+                    &mut self.recorder,
+                );
                 self.finish_virtio_write(dma);
                 Ok(())
             }
             VIRTIO_GPU_BASE..=VIRTIO_GPU_END => {
-                self.virtio_gpu.write32(
+                let dma = self.virtio_gpu.write32(
                     addr - VIRTIO_GPU_BASE,
                     val,
                     &mut self.ram,
                     &mut self.display,
                 );
-                self.finish_virtio_write(false);
+                self.finish_virtio_write(dma);
                 Ok(())
             }
             VIRTIO_INPUT_BASE..=VIRTIO_INPUT_END => {
@@ -1066,6 +1103,8 @@ impl Bus {
             self.dma_touched = true;
             self.smp_reservations = [None; MAX_HARTS];
             self.smp_res_mask = 0;
+            self.smp_reservations64 = [None; MAX_HARTS];
+            self.smp_res64_mask = 0;
         }
         self.sync_irqs(false);
     }
@@ -1262,8 +1301,8 @@ impl Bus {
         if let Some(off) = self.ram_offset_u64(addr, 1) {
             self.ram[off] = val;
             self.mark_dirty_off(off, 1);
+            self.invalidate_icache_addr_u64(addr, 1);
             if addr <= u32::MAX as u64 {
-                self.invalidate_icache_addr(addr as u32, 1);
                 self.invalidate_competing_reservations(addr as u32);
             }
             self.invalidate_competing_reservations64(addr);
@@ -1284,8 +1323,8 @@ impl Bus {
         if let Some(off) = self.ram_offset_u64(addr, 2) {
             self.ram[off..off + 2].copy_from_slice(&val.to_le_bytes());
             self.mark_dirty_off(off, 2);
+            self.invalidate_icache_addr_u64(addr, 2);
             if addr <= u32::MAX as u64 {
-                self.invalidate_icache_addr(addr as u32, 2);
                 self.invalidate_competing_reservations(addr as u32);
             }
             self.invalidate_competing_reservations64(addr);
@@ -1306,8 +1345,8 @@ impl Bus {
         if let Some(off) = self.ram_offset_u64(addr, 4) {
             self.ram[off..off + 4].copy_from_slice(&val.to_le_bytes());
             self.mark_dirty_off(off, 4);
+            self.invalidate_icache_addr_u64(addr, 4);
             if addr <= u32::MAX as u64 {
-                self.invalidate_icache_addr(addr as u32, 4);
                 self.invalidate_competing_reservations(addr as u32);
                 if self.tohost_addr == Some(addr as u32) && val != 0 {
                     self.tohost_value = Some(val);
@@ -1334,8 +1373,8 @@ impl Bus {
         if let Some(off) = self.ram_offset_u64(addr, 8) {
             self.ram[off..off + 8].copy_from_slice(&val.to_le_bytes());
             self.mark_dirty_off(off, 8);
+            self.invalidate_icache_addr_u64(addr, 8);
             if addr <= u32::MAX as u64 {
-                self.invalidate_icache_addr(addr as u32, 8);
                 self.invalidate_competing_reservations(addr as u32);
                 self.invalidate_competing_reservations((addr as u32).wrapping_add(4));
             }

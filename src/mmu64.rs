@@ -38,6 +38,7 @@ pub struct JitTlb64Slot {
 #[derive(Clone, Copy)]
 struct Tlb64Entry {
     vpn: u64,
+    vpn_mask: u64,
     asid: u16,
     mode: u8,
     ppn_base: u64,
@@ -48,6 +49,7 @@ struct Tlb64Entry {
 #[derive(Clone, Copy)]
 struct FastTlb64 {
     vpn: u64,
+    vpn_mask: u64,
     satp: u64,
     mstatus_flags: u64,
     ppn_base: u64,
@@ -60,6 +62,7 @@ impl FastTlb64 {
     const fn empty() -> Self {
         Self {
             vpn: 0,
+            vpn_mask: !0,
             satp: 0,
             mstatus_flags: 0,
             ppn_base: 0,
@@ -99,6 +102,7 @@ impl Mmu64 {
             tlb: vec![
                 Tlb64Entry {
                     vpn: 0,
+                    vpn_mask: !0,
                     asid: 0,
                     mode: 0,
                     ppn_base: 0,
@@ -126,7 +130,7 @@ impl Mmu64 {
     #[inline]
     pub fn bump_jit_epoch(&mut self) {
         self.jit_epoch = self.jit_epoch.wrapping_add(1);
-        if self.jit_epoch == 0 {
+        if self.jit_epoch == 0 || self.jit_epoch >= 128 {
             self.jit_epoch = 1;
             self.jit_fetch_tlb.fill(JitTlb64Slot::default());
             self.jit_load_tlb.fill(JitTlb64Slot::default());
@@ -166,15 +170,15 @@ impl Mmu64 {
     fn jit_tag_prefix(&self, access: AccessType, eff_priv: u8, mstatus: u64, satp: u64) -> u64 {
         let mode_bit = u64::from((satp >> SATP64_MODE_SHIFT) == SATP64_MODE_SV48);
         let asid = (satp >> SATP64_ASID_SHIFT) & 0xFFFF;
-        let perm_bit = match access {
-            AccessType::Load => u64::from((mstatus & (MSTATUS_SUM | MSTATUS_MXR)) != 0),
+        let perm_bits = match access {
+            AccessType::Load => (mstatus >> 18) & 0x3, // SUM (bit 0) | MXR (bit 1)
             AccessType::Store => u64::from((mstatus & MSTATUS_SUM) != 0),
             AccessType::Fetch => 0,
         };
         (asid << 36)
-            | ((self.jit_epoch as u64) << 52)
-            | (((eff_priv & 0x3) as u64) << 60)
-            | (perm_bit << 62)
+            | (((self.jit_epoch as u64) & 0x7F) << 52)
+            | (((eff_priv & 0x3) as u64) << 59)
+            | (perm_bits << 61)
             | (mode_bit << 63)
     }
 
@@ -204,7 +208,7 @@ impl Mmu64 {
             }
             let vpn_hit = match vaddr {
                 None => true,
-                Some(va) => slot.vpn == (va >> 12),
+                Some(va) => (slot.vpn & slot.vpn_mask) == ((va >> 12) & slot.vpn_mask),
             };
             let asid_hit = match asid {
                 None => true,
@@ -221,7 +225,7 @@ impl Mmu64 {
             (Some(va), None) => {
                 let vpn = va >> 12;
                 for entry in &mut self.tlb {
-                    if entry.valid && entry.vpn == vpn {
+                    if entry.valid && (entry.vpn & entry.vpn_mask) == (vpn & entry.vpn_mask) {
                         entry.valid = false;
                     }
                 }
@@ -237,7 +241,7 @@ impl Mmu64 {
                 let vpn = va >> 12;
                 for entry in &mut self.tlb {
                     if entry.valid
-                        && entry.vpn == vpn
+                        && (entry.vpn & entry.vpn_mask) == (vpn & entry.vpn_mask)
                         && entry.asid == a
                         && ((entry.pte_flags as u64) & PTE_G) == 0
                     {
@@ -364,6 +368,7 @@ impl Mmu64 {
             };
             *slot = FastTlb64 {
                 vpn,
+                vpn_mask: entry.vpn_mask,
                 satp,
                 mstatus_flags,
                 ppn_base: pa_page,
@@ -403,6 +408,7 @@ impl Mmu64 {
         };
         *slot = FastTlb64 {
             vpn,
+            vpn_mask: self.tlb[slot_idx].vpn_mask,
             satp,
             mstatus_flags,
             ppn_base: pa_page,
@@ -535,10 +541,16 @@ impl Mmu64 {
             (ppn_full & !mask) | (vpn & mask)
         };
         let ppn_base = page_ppn << 12;
+        let vpn_mask = if low_bits == 0 {
+            !0u64
+        } else {
+            !((1u64 << low_bits) - 1)
+        };
 
         let slot_idx = ((vpn ^ (asid as u64)) as usize) & TLB_MASK;
         self.tlb[slot_idx] = Tlb64Entry {
             vpn,
+            vpn_mask,
             asid,
             mode: mode as u8,
             ppn_base,

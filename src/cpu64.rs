@@ -711,10 +711,12 @@ impl Hart64 {
         self.csr.mip = (self.csr.mip & ((1 << 1) | (1 << 5) | (1 << 9)))
             | (hw_mip & !((1 << 1) | (1 << 5) | (1 << 9)))
             | (hw_mip & ((1 << 3) | (1 << 7) | (1 << 11)));
-        if (hw_mip & (MIP_STIP as u64)) != 0 {
-            self.csr.mip |= MIP_STIP as u64;
-        } else {
-            self.csr.mip &= !(MIP_STIP as u64);
+        if (self.csr.menvcfg & MENVCFG_STCE) != 0 {
+            if (hw_mip & (MIP_STIP as u64)) != 0 {
+                self.csr.mip |= MIP_STIP as u64;
+            } else {
+                self.csr.mip &= !(MIP_STIP as u64);
+            }
         }
         if (hw_mip & (MIP_SSIP as u64)) != 0 {
             self.csr.mip |= MIP_SSIP as u64;
@@ -818,6 +820,7 @@ impl Hart64 {
             };
         }
         self.wfi = false;
+        self.reservation = None;
     }
 
     pub fn step_with(&mut self, bus: &mut Bus, advance_time: bool) {
@@ -828,7 +831,9 @@ impl Hart64 {
         bus.active_hart = self.hart_id;
 
         if advance_time {
-            self.csr.mcycle = self.csr.mcycle.wrapping_add(1);
+            if (self.csr.mcountinhibit & 0x1) == 0 {
+                self.csr.mcycle = self.csr.mcycle.wrapping_add(1);
+            }
             bus.clint.tick(1);
             self.csr.clint_mtime = bus.clint.mtime;
         } else {
@@ -837,6 +842,7 @@ impl Hart64 {
 
         if let Some(irq) = self.check_pending_interrupt(bus) {
             self.take_trap(irq, self.pc);
+            bus.clear_hart_reservation64(self.hart_id);
             return;
         }
         if self.wfi {
@@ -919,20 +925,29 @@ impl Hart64 {
             eprintln!("[rv64] {cur_pc:#018x}: {txt}");
         }
 
-        if (self.csr.mcountinhibit & 0x4) == 0 {
-            self.csr.minstret = self.csr.minstret.wrapping_add(1);
-        }
-
-        match self.execute_op(bus, op, ir, len as u64) {
+        let retired = match self.execute_op(bus, op, ir, len as u64) {
             Ok(next_pc) => {
                 if let Some(prof) = &mut self.profiler {
                     prof.record(cur_pc as u32, prof_flow64(op, next_pc));
                 }
                 self.pc = next_pc;
+                true
             }
             Err(trap) => {
                 self.take_trap(trap, cur_pc);
+                bus.clear_hart_reservation64(self.hart_id);
+                false
             }
+        };
+        if bus.dma_touched {
+            self.reservation = None;
+            bus.dma_touched = false;
+        }
+        if retired && (self.csr.mcountinhibit & 0x4) == 0 {
+            self.csr.minstret = self.csr.minstret.wrapping_add(1);
+        }
+        if bus.syscon_action.is_some() {
+            self.halted = true;
         }
     }
 
@@ -1000,7 +1015,12 @@ impl Hart64 {
         let mut page_gen = bus.block_page_gen[page_idx];
         let global_gen = bus.block_global_gen;
 
-        while executed < budget && !self.halted && !self.wfi && bus.tohost_value64.is_none() {
+        while executed < budget
+            && !self.halted
+            && !self.wfi
+            && bus.tohost_value64.is_none()
+            && bus.syscon_action.is_none()
+        {
             let pc = self.pc;
             if (pc & !0xFFF) != page_va {
                 page_va = pc & !0xFFF;
@@ -1154,17 +1174,16 @@ impl Hart64 {
                                     }
                                     Err(trap) => {
                                         self.take_trap(trap, cur_pc);
-                                        executed += 1;
-                                        break;
+                                        bus.clear_hart_reservation64(self.hart_id);
                                     }
                                 }
                             }
                             Err(trap) => {
                                 self.take_trap(trap, cur_pc);
-                                executed += 1;
-                                break;
+                                bus.clear_hart_reservation64(self.hart_id);
                             }
                         }
+                        break;
                     }
                     if self.halted
                         || self.wfi
@@ -1179,6 +1198,7 @@ impl Hart64 {
             }
             let count = (self.block_cache[slot].len as usize).min(budget - executed);
             let has_store = self.block_cache[slot].has_store;
+            let mut trapped = false;
             for i in 0..count {
                 let ci = self.block_cache[slot].insts[i];
                 let cur_pc = self.pc;
@@ -1192,10 +1212,16 @@ impl Hart64 {
                     }
                     Err(trap) => {
                         self.take_trap(trap, cur_pc);
+                        bus.clear_hart_reservation64(self.hart_id);
+                        trapped = true;
                         break;
                     }
                 }
-                if self.halted || self.wfi || bus.tohost_value64.is_some() {
+                if self.halted
+                    || self.wfi
+                    || bus.tohost_value64.is_some()
+                    || bus.syscon_action.is_some()
+                {
                     break;
                 }
                 if has_store
@@ -1205,19 +1231,30 @@ impl Hart64 {
                     break;
                 }
             }
-            if has_store
-                && (bus.block_global_gen != global_gen || bus.block_page_gen[page_idx] != page_gen)
+            if trapped
+                || (has_store
+                    && (bus.block_global_gen != global_gen
+                        || bus.block_page_gen[page_idx] != page_gen))
             {
                 break;
             }
         }
 
+        if bus.dma_touched {
+            self.reservation = None;
+            bus.dma_touched = false;
+        }
+        if bus.syscon_action.is_some() {
+            self.halted = true;
+        }
         if executed > 0 {
             let ex = executed as u64;
             self.poll_tick = self.poll_tick.wrapping_add(executed as u8);
             self.csr.minstret = self.csr.minstret.wrapping_add(ex);
             if advance_time {
-                self.csr.mcycle = self.csr.mcycle.wrapping_add(ex);
+                if (self.csr.mcountinhibit & 0x1) == 0 {
+                    self.csr.mcycle = self.csr.mcycle.wrapping_add(ex);
+                }
                 bus.clint.tick(ex);
                 if executed >= 256 {
                     bus.sync_irqs(true);
@@ -1243,11 +1280,11 @@ impl Hart64 {
         let Some(ram_start) = bus.ram_offset_u64(start_pa, 2) else {
             return false;
         };
-        let max_page_rem = 4096 - page_off_start;
+        let max_page_rem = (4096 - page_off_start).min(bus.ram.len() - ram_start);
         if max_page_rem < 2 {
             return false;
         }
-        bus.mark_code_page(start_pa as u32);
+        bus.mark_code_page_u64(start_pa);
         let blk = &mut self.block_cache[slot];
         blk.len = 0;
         blk.has_store = false;
@@ -1474,13 +1511,13 @@ impl Hart64 {
                     1 if self.enable_b && f12 == 0x602 => a.count_ones() as u64,
                     1 if self.enable_b && f12 == 0x604 => (a as i8) as i64 as u64,
                     1 if self.enable_b && f12 == 0x605 => (a as i16) as i64 as u64,
-                    1 if self.enable_b && (f6 & !0x1) == 0x0A => a | (1u64 << shamt), // bseti (0x14/0x15)
-                    1 if self.enable_b && (f6 & !0x1) == 0x12 => a & !(1u64 << shamt), // bclri (0x24/0x25)
-                    1 if self.enable_b && (f6 & !0x1) == 0x1A => a ^ (1u64 << shamt), // binvi (0x34/0x35)
+                    1 if self.enable_b && f6 == 0x0A => a | (1u64 << shamt), // bseti
+                    1 if self.enable_b && f6 == 0x12 => a & !(1u64 << shamt), // bclri
+                    1 if self.enable_b && f6 == 0x1A => a ^ (1u64 << shamt), // binvi
                     5 if f6 == 0x00 => a >> shamt,
                     5 if f6 == 0x10 => ((a as i64) >> shamt) as u64,
                     5 if self.enable_b && f6 == 0x18 => a.rotate_right(shamt), // rori
-                    5 if self.enable_b && (f6 & !0x1) == 0x12 => (a >> shamt) & 1, // bexti
+                    5 if self.enable_b && f6 == 0x12 => (a >> shamt) & 1,      // bexti
                     5 if self.enable_b && f12 == 0x287 => orc_b64(a),
                     5 if self.enable_b && f12 == 0x6B8 => a.swap_bytes(),
                     _ => return Err(Trap64::IllegalInstruction(ir as u64)),
@@ -1498,18 +1535,19 @@ impl Hart64 {
                 shamt,
             } => {
                 let a = self.reg(rs1 as usize) as u32;
+                let f7 = f12 >> 5;
                 let res = match f3 {
                     0 => sext32(a.wrapping_add(imm as u32)),
-                    1 if f6 == 0x00 => sext32(a << shamt),
+                    1 if f7 == 0x00 => sext32(a << shamt),
                     1 if self.enable_b && f6 == 0x02 => {
                         (a as u64) << (f12 & 0x3F) // slli.uw
                     }
                     1 if self.enable_b && f12 == 0x600 => a.leading_zeros() as u64, // clzw
                     1 if self.enable_b && f12 == 0x601 => a.trailing_zeros() as u64, // ctzw
                     1 if self.enable_b && f12 == 0x602 => a.count_ones() as u64,    // cpopw
-                    5 if f6 == 0x00 => sext32(a >> shamt),
-                    5 if f6 == 0x10 => sext32(((a as i32) >> shamt) as u32),
-                    5 if self.enable_b && f6 == 0x18 => sext32(a.rotate_right(shamt)), // roriw
+                    5 if f7 == 0x00 => sext32(a >> shamt),
+                    5 if f7 == 0x20 => sext32(((a as i32) >> shamt) as u32),
+                    5 if self.enable_b && f7 == 0x30 => sext32(a.rotate_right(shamt)), // roriw
                     _ => return Err(Trap64::IllegalInstruction(ir as u64)),
                 };
                 self.set_reg(rd as usize, res);
@@ -1766,6 +1804,15 @@ impl Hart64 {
         let align = if f3 == 2 { 3 } else { 7 };
         let is_lr = f5 == 0x02 && rs2 == 0;
         let is_sc = f5 == 0x03;
+        let valid_amo = is_lr
+            || is_sc
+            || matches!(
+                f5,
+                0x00 | 0x01 | 0x04 | 0x08 | 0x0C | 0x10 | 0x14 | 0x18 | 0x1C
+            );
+        if !valid_amo {
+            return Err(Trap64::IllegalInstruction(ir as u64));
+        }
 
         if f3 == 2 {
             if (va & align) != 0 {
@@ -1802,7 +1849,9 @@ impl Hart64 {
                 }
                 return Ok(());
             }
-            let old = bus.read32_u64(pa)?;
+            let old = bus
+                .read32_u64(pa)
+                .map_err(|_| Trap64::StoreAccessFault(va))?;
             let rhs = self.reg(rs2 as usize) as u32;
             let new_val = match f5 {
                 0x01 => rhs,
@@ -1866,7 +1915,7 @@ impl Hart64 {
                 }
                 return Ok(());
             }
-            let old = bus.read64(pa)?;
+            let old = bus.read64(pa).map_err(|_| Trap64::StoreAccessFault(va))?;
             let rhs = self.reg(rs2 as usize);
             let new_val = match f5 {
                 0x01 => rhs,
@@ -2020,7 +2069,11 @@ impl Hart64 {
             self.csr
                 .write(csr, new_val)
                 .map_err(|_| Trap64::IllegalInstruction(ir as u64))?;
-            if csr == csr_addr::SATP && self.csr.satp != prev_satp {
+            if (csr == csr_addr::SATP && self.csr.satp != prev_satp)
+                || csr == csr_addr::PMPCFG0
+                || csr == 0x3A2
+                || (csr_addr::PMPADDR0..=csr_addr::PMPADDR15).contains(&csr)
+            {
                 self.mmu.flush_all();
             }
         }
@@ -2182,7 +2235,7 @@ impl Hart64 {
                     self.csr.add_fflags(f);
                 }
                 0x1C if rs2 == 0 => match f3 {
-                    0 => self.set_reg(rd as usize, sext32(a)), // fmv.x.w sign-extends
+                    0 => self.set_reg(rd as usize, sext32(self.fpreg(rs1 as usize) as u32)),
                     1 => self.set_reg(rd as usize, fpu::f32_class(a) as u64),
                     _ => return Err(Trap64::IllegalInstruction(ir as u64)),
                 },

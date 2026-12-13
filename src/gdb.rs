@@ -730,9 +730,6 @@ fn step_once_harts(harts: &mut [Hart], bus: &mut Bus, target: usize) -> String {
     if hart.csr.mcause == 3 && hart.csr.mtvec == 0 && hart.pc == 0 {
         hart.pc = hart.csr.mepc;
         hart.csr.mcause = 0;
-        if (hart.csr.mcountinhibit & 0x4) == 0 {
-            hart.instret = hart.instret.saturating_sub(1);
-        }
     }
     if hart.halted || bus.tohost_value.is_some() {
         "W00".to_string()
@@ -945,9 +942,6 @@ fn reverse_continue_harts(
                 if hart.csr.mcause == 3 && hart.csr.mtvec == 0 && hart.pc == 0 {
                     hart.pc = hart.csr.mepc;
                     hart.csr.mcause = 0;
-                    if (hart.csr.mcountinhibit & 0x4) == 0 {
-                        hart.instret = hart.instret.saturating_sub(1);
-                    }
                     step_hits.push((h, ReverseHitKind::Ebreak));
                 } else if let Some((kind, addr)) = hart.hit_watchpoint.take() {
                     step_hits.push((h, ReverseHitKind::Watchpoint(kind, addr as u64)));
@@ -1051,9 +1045,6 @@ fn continue_harts(
                     if hart.csr.mcause == 3 && hart.csr.mtvec == 0 && hart.pc == 0 {
                         hart.pc = hart.csr.mepc;
                         hart.csr.mcause = 0;
-                        if (hart.csr.mcountinhibit & 0x4) == 0 {
-                            hart.instret = hart.instret.saturating_sub(1);
-                        }
                         hit_hart = h;
                         hit_ebreak = true;
                         break 'outer;
@@ -1838,9 +1829,6 @@ fn step_once_harts64(harts: &mut [Hart64], bus: &mut Bus, target: usize) -> Stri
     if hart.csr.mcause == 3 && hart.csr.mtvec == 0 && hart.pc == 0 {
         hart.pc = hart.csr.mepc;
         hart.csr.mcause = 0;
-        if (hart.csr.mcountinhibit & 0x4) == 0 {
-            hart.csr.minstret = hart.csr.minstret.saturating_sub(1);
-        }
     }
     if hart.halted || bus.tohost_value64.is_some() {
         "W00".to_string()
@@ -1916,9 +1904,6 @@ fn reverse_continue_harts64(
                 if hart.csr.mcause == 3 && hart.csr.mtvec == 0 && hart.pc == 0 {
                     hart.pc = hart.csr.mepc;
                     hart.csr.mcause = 0;
-                    if (hart.csr.mcountinhibit & 0x4) == 0 {
-                        hart.csr.minstret = hart.csr.minstret.saturating_sub(1);
-                    }
                     step_hits.push((h, ReverseHitKind::Ebreak));
                 } else if let Some((kind, addr)) = hart.hit_watchpoint.take() {
                     step_hits.push((h, ReverseHitKind::Watchpoint(kind, addr)));
@@ -2022,9 +2007,6 @@ fn continue_harts64(
                     if hart.csr.mcause == 3 && hart.csr.mtvec == 0 && hart.pc == 0 {
                         hart.pc = hart.csr.mepc;
                         hart.csr.mcause = 0;
-                        if (hart.csr.mcountinhibit & 0x4) == 0 {
-                            hart.csr.minstret = hart.csr.minstret.saturating_sub(1);
-                        }
                         hit_hart = h;
                         hit_ebreak = true;
                         break 'outer;

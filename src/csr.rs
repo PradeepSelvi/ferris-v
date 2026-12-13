@@ -272,6 +272,18 @@ impl CsrFile {
             .any(|&t| (t & 0x58) != 0 && (t & 0x07) != 0);
     }
 
+    #[inline(always)]
+    fn sd_bit(&self) -> u32 {
+        let fs_dirty = (self.mstatus & MSTATUS_FS_MASK) == MSTATUS_FS_DIRTY;
+        let xs_dirty = ((self.mstatus >> 15) & 0x3) == 0x3;
+        let vs_dirty = ((self.mstatus >> 9) & 0x3) == 0x3;
+        if fs_dirty || xs_dirty || vs_dirty {
+            1u32 << 31
+        } else {
+            0
+        }
+    }
+
     /// Reads a CSR by 12-bit address, returning `None` if unimplemented.
     pub fn read(&self, csr: u32, mtime: u64, instret: u64) -> Option<u32> {
         match csr {
@@ -279,7 +291,7 @@ impl CsrFile {
             addr::FRM => Some((self.fcsr >> 5) & 0x7),
             addr::FCSR => Some(self.fcsr & 0xFF),
 
-            addr::SSTATUS => Some(self.mstatus & SSTATUS_MASK),
+            addr::SSTATUS => Some((self.mstatus & SSTATUS_MASK) | self.sd_bit()),
             addr::SIE => Some(self.mie & self.mideleg),
             addr::STVEC => Some(self.stvec),
             addr::SCOUNTEREN => Some(self.scounteren),
@@ -292,7 +304,7 @@ impl CsrFile {
             addr::STIMECMPH => Some((self.stimecmp >> 32) as u32),
             addr::SATP => Some(self.satp),
 
-            addr::MSTATUS => Some(self.mstatus),
+            addr::MSTATUS => Some(self.mstatus | self.sd_bit()),
             addr::MISA => Some(self.misa),
             addr::MEDELEG => Some(self.medeleg),
             addr::MIDELEG => Some(self.mideleg),
@@ -383,14 +395,17 @@ impl CsrFile {
         match csr {
             addr::FFLAGS => {
                 self.fcsr = (self.fcsr & !0x1F) | (val & 0x1F);
+                self.mstatus |= MSTATUS_FS_DIRTY;
                 Ok(())
             }
             addr::FRM => {
                 self.fcsr = (self.fcsr & !0xE0) | ((val & 0x7) << 5);
+                self.mstatus |= MSTATUS_FS_DIRTY;
                 Ok(())
             }
             addr::FCSR => {
                 self.fcsr = val & 0xFF;
+                self.mstatus |= MSTATUS_FS_DIRTY;
                 Ok(())
             }
             addr::SSTATUS => {
