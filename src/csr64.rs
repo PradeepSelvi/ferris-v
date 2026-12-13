@@ -374,11 +374,18 @@ impl Csr64File {
             csr_addr::STVEC => self.stvec = val & !0x2,
             csr_addr::SCOUNTEREN => self.scounteren = val & 0xFFFF_FFFF,
             csr_addr::SSCRATCH => self.sscratch = val,
-            csr_addr::SEPC => self.sepc = val & !0x1,
+            csr_addr::SEPC => {
+                let ialign_mask = if (self.misa & MISA_BIT_C) != 0 {
+                    !0x1u64
+                } else {
+                    !0x3u64
+                };
+                self.sepc = val & ialign_mask;
+            }
             csr_addr::SCAUSE => self.scause = val,
             csr_addr::STVAL => self.stval = val,
             csr_addr::SIP => {
-                let mask = ((1u64 << 1) | (1u64 << 5) | (1u64 << 9)) & self.mideleg;
+                let mask = (1u64 << 1) & self.mideleg;
                 self.mip = (self.mip & !mask) | (val & mask);
             }
             csr_addr::STIMECMP => self.stimecmp = val,
@@ -400,7 +407,7 @@ impl Csr64File {
                 self.mstatus = m;
             }
             csr_addr::MISA => {}
-            csr_addr::MEDELEG => self.medeleg = val & 0xBFFF,
+            csr_addr::MEDELEG => self.medeleg = val & 0xB3FF,
             csr_addr::MIDELEG => self.mideleg = val & 0x0222,
             csr_addr::MIE => self.mie = val & 0x0AAA,
             csr_addr::MTVEC => self.mtvec = val & !0x2,
@@ -408,11 +415,21 @@ impl Csr64File {
             csr_addr::MENVCFG => self.menvcfg = val & MENVCFG_STCE,
             csr_addr::MCOUNTINHIBIT => self.mcountinhibit = val & 0x5,
             csr_addr::MSCRATCH => self.mscratch = val,
-            csr_addr::MEPC => self.mepc = val & !0x1,
+            csr_addr::MEPC => {
+                let ialign_mask = if (self.misa & MISA_BIT_C) != 0 {
+                    !0x1u64
+                } else {
+                    !0x3u64
+                };
+                self.mepc = val & ialign_mask;
+            }
             csr_addr::MCAUSE => self.mcause = val,
             csr_addr::MTVAL => self.mtval = val,
             csr_addr::MIP => {
-                let mask = (1u64 << 1) | (1u64 << 5) | (1u64 << 9);
+                let mut mask = (1u64 << 1) | (1u64 << 9);
+                if (self.menvcfg & MENVCFG_STCE) == 0 {
+                    mask |= 1u64 << 5;
+                }
                 self.mip = (self.mip & !mask) | (val & mask);
             }
             csr_addr::PMPCFG0 => self.pmp.write_cfg64(0, val),

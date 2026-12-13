@@ -197,11 +197,14 @@ mod imp {
             return u64::MAX;
         }
         let ad_pa = (*h.mmu).last_ad_write_pa;
-        if ad_pa != 0 && h.dirty_tracking != 0 && !h.dirty_bitmap.is_null() {
-            if let Some(off) = ad_pa.checked_sub(RAM_BASE as u64) {
-                if (off as usize) < h.ram_len {
-                    let page = (off >> 12) as usize;
-                    *h.dirty_bitmap.add(page >> 6) |= 1u64 << (page & 63);
+        if ad_pa != 0 {
+            (*h.mmu).last_ad_write_pa = 0;
+            if h.dirty_tracking != 0 && !h.dirty_bitmap.is_null() {
+                if let Some(off) = ad_pa.checked_sub(RAM_BASE as u64) {
+                    if (off as usize) < h.ram_len {
+                        let page = (off >> 12) as usize;
+                        *h.dirty_bitmap.add(page >> 6) |= 1u64 << (page & 63);
+                    }
                 }
             }
         }
@@ -699,6 +702,15 @@ mod imp {
                 self.patch_rel32(ok_align, ok_pos);
             }
 
+            if size > 1 && is_store {
+                // Bail on store page-straddling so SMC & dirty_bitmap cover both pages cleanly.
+                self.code.extend_from_slice(&[0x89, 0xC8, 0x25]);
+                self.push_u32(0xFFF);
+                self.push(0x3D);
+                self.push_u32(4096 - size);
+                self.bail_jcc(CC_A, idx, rel_pc);
+            }
+
             let mmu_off = if is_store {
                 CTX_MMU_STORE
             } else {
@@ -708,7 +720,7 @@ mod imp {
             let bare_jump = self.jcc_rel32(CC_E);
 
             // Sv39 / Sv48 TLB Fast Path
-            if size > 1 {
+            if size > 1 && !is_store {
                 self.code.extend_from_slice(&[0x89, 0xC8, 0x25]);
                 self.push_u32(0xFFF);
                 self.push(0x3D);
@@ -1504,15 +1516,15 @@ mod imp {
                 }
                 DecodedOp64::Jal { rd, offset } => {
                     cb.mov_reg64_ctx(RDI, CTX_PC);
-                    if rd != 0 {
-                        cb.code.extend_from_slice(&[0x48, 0x89, 0xFA]);
-                        cb.add_reg64_imm64(RDX, rel_pc.wrapping_add(inst_len));
-                        cb.store_reg64(rd, RDX);
-                    }
                     cb.add_reg64_imm64(RDI, rel_pc.wrapping_add(offset));
                     cb.code
                         .extend_from_slice(&[0x40, 0xF6, 0xC7, align_err_mask]);
                     cb.bail_jcc(CC_NE, idx_u32, rel_pc);
+                    if rd != 0 {
+                        cb.mov_reg64_ctx(RDX, CTX_PC);
+                        cb.add_reg64_imm64(RDX, rel_pc.wrapping_add(inst_len));
+                        cb.store_reg64(rd, RDX);
+                    }
                     cb.emit_cov_edge(rel_pc);
                     cb.mov_ctx_reg64(CTX_PC, RDI);
                     cb.add_ctx_u32(CTX_EXECUTED, idx_u32 + 1);

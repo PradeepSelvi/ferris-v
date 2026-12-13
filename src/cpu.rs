@@ -819,7 +819,6 @@ impl Hart {
                         page_va = jctx.page_va;
                         page_pa = jctx.page_pa;
                         page_idx = (page_pa.wrapping_sub(RAM_BASE) >> 12) as usize;
-                        page_gen = jctx.expected_page_gen;
                         executed += jctx.executed as usize;
                         bus.jit_cache.jit_execs += jctx.executed as u64;
                         if exit_idx != u32::MAX {
@@ -860,8 +859,12 @@ impl Hart {
                                     }
                                 }
                             };
-                            let bail_is_store =
-                                matches!(op, DecodedOp::Store { .. } | DecodedOp::StoreFp { .. });
+                            let _bail_is_store = matches!(
+                                op,
+                                DecodedOp::Store { .. }
+                                    | DecodedOp::StoreFp { .. }
+                                    | DecodedOp::Amo { .. }
+                            );
                             match self.execute_op(bus, op, ir, inst_len as u32) {
                                 Ok(next_pc) => {
                                     self.pc = next_pc;
@@ -870,7 +873,6 @@ impl Hart {
                                 Err(trap) => {
                                     self.take_trap(trap, self.pc);
                                     bus.clear_hart_reservation(self.hart_id);
-                                    executed += 1;
                                     return commit_block_batch(
                                         self,
                                         bus,
@@ -880,25 +882,16 @@ impl Hart {
                                     );
                                 }
                             }
-                            if (bail_is_store
-                                && (bus.block_page_gen[page_idx] != page_gen
-                                    || bus.block_global_gen != global_gen
-                                    || bus.syscon_action.is_some()
-                                    || bus.tohost_value.is_some()))
-                                || self.halted
-                                || self.wfi
-                            {
-                                if let Some(action) = bus.syscon_action {
-                                    self.handle_syscon_action(action);
-                                }
-                                return commit_block_batch(
-                                    self,
-                                    bus,
-                                    executed,
-                                    inhibit_instret,
-                                    tick_clint,
-                                );
+                            if let Some(action) = bus.syscon_action {
+                                self.handle_syscon_action(action);
                             }
+                            return commit_block_batch(
+                                self,
+                                bus,
+                                executed,
+                                inhibit_instret,
+                                tick_clint,
+                            );
                         }
                         break 'same_page_chain;
                     }
@@ -928,7 +921,6 @@ impl Hart {
                             }
                             self.take_trap(trap, self.pc);
                             bus.clear_hart_reservation(self.hart_id);
-                            executed += 1;
                             trap_or_halt = true;
                             break;
                         }
@@ -1030,6 +1022,9 @@ impl Hart {
             if let Some(irq) = self.check_pending_interrupt(bus) {
                 self.take_trap(irq, self.pc);
                 bus.clear_hart_reservation(self.hart_id);
+                if tick_clint {
+                    bus.clint.tick(1);
+                }
                 return;
             }
         }
@@ -1119,12 +1114,13 @@ impl Hart {
         }
 
         let cur_pc = self.pc;
-        match self.execute_op(bus, op, ir, inst_len as u32) {
+        let retired = match self.execute_op(bus, op, ir, inst_len as u32) {
             Ok(next_pc) => {
                 if let Some(prof) = &mut self.profiler {
                     prof.record(cur_pc, prof_flow_for_op(op, next_pc));
                 }
                 self.pc = next_pc;
+                true
             }
             Err(trap) => {
                 if let Some(prof) = &mut self.profiler {
@@ -1132,15 +1128,16 @@ impl Hart {
                 }
                 self.take_trap(trap, self.pc);
                 bus.clear_hart_reservation(self.hart_id);
+                false
             }
-        }
+        };
 
         if bus.dma_touched {
             self.reservation = None;
             bus.dma_touched = false;
         }
 
-        if (self.csr.mcountinhibit & 0x4) == 0 {
+        if retired && (self.csr.mcountinhibit & 0x4) == 0 {
             self.instret = self.instret.wrapping_add(1);
         }
         if tick_clint {
@@ -2125,7 +2122,11 @@ impl Hart {
                         _ => return Err(Trap::IllegalInstruction(ir)),
                     };
                     self.set_reg(rd, res);
-                    self.csr.fcsr |= flags & 0x1F;
+                    let f = flags & 0x1F;
+                    if f != 0 {
+                        self.csr.fcsr |= f;
+                        self.csr.mstatus |= MSTATUS_FS_DIRTY;
+                    }
                 }
                 0x18 if rs2 <= 1 => {
                     let rm = self.resolve_rm(f3, ir)?;
@@ -2135,7 +2136,11 @@ impl Hart {
                         fpu::f32_to_u32(rm, a)
                     };
                     self.set_reg(rd, res);
-                    self.csr.fcsr |= flags & 0x1F;
+                    let f = flags & 0x1F;
+                    if f != 0 {
+                        self.csr.fcsr |= f;
+                        self.csr.mstatus |= MSTATUS_FS_DIRTY;
+                    }
                 }
                 0x1A if rs2 <= 1 => {
                     let rm = self.resolve_rm(f3, ir)?;
@@ -2222,7 +2227,11 @@ impl Hart {
                         _ => return Err(Trap::IllegalInstruction(ir)),
                     };
                     self.set_reg(rd, res);
-                    self.csr.fcsr |= flags & 0x1F;
+                    let f = flags & 0x1F;
+                    if f != 0 {
+                        self.csr.fcsr |= f;
+                        self.csr.mstatus |= MSTATUS_FS_DIRTY;
+                    }
                 }
                 0x18 if rs2 <= 1 => {
                     let rm = self.resolve_rm(f3, ir)?;
@@ -2232,7 +2241,11 @@ impl Hart {
                         fpu::f64_to_u32(rm, a)
                     };
                     self.set_reg(rd, res);
-                    self.csr.fcsr |= flags & 0x1F;
+                    let f = flags & 0x1F;
+                    if f != 0 {
+                        self.csr.fcsr |= f;
+                        self.csr.mstatus |= MSTATUS_FS_DIRTY;
+                    }
                 }
                 0x1A if rs2 <= 1 => {
                     let rm = self.resolve_rm(f3, ir)?;

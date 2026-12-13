@@ -28,6 +28,7 @@ pub enum AccessType {
 #[derive(Clone, Copy)]
 struct TlbEntry {
     vpn: u32,
+    vpn_mask: u32,
     asid: u16,
     ppn_base: u32,
     pte_flags: u8,
@@ -37,6 +38,7 @@ struct TlbEntry {
 #[derive(Clone, Copy)]
 struct FastTlbEntry {
     vpn: u32,
+    vpn_mask: u32,
     satp: u32,
     mstatus_flags: u32,
     ppn_base: u32,
@@ -49,6 +51,7 @@ impl FastTlbEntry {
     const fn empty() -> Self {
         Self {
             vpn: 0,
+            vpn_mask: !0,
             satp: 0,
             mstatus_flags: 0,
             ppn_base: 0,
@@ -103,6 +106,7 @@ impl Mmu {
             tlb: vec![
                 TlbEntry {
                     vpn: 0,
+                    vpn_mask: !0,
                     asid: 0,
                     ppn_base: 0,
                     pte_flags: 0,
@@ -241,7 +245,7 @@ impl Mmu {
             }
             let vpn_hit = match vaddr {
                 None => true,
-                Some(va) => slot.vpn == (va >> 12),
+                Some(va) => (slot.vpn & slot.vpn_mask) == ((va >> 12) & slot.vpn_mask),
             };
             let asid_hit = match asid {
                 None => true,
@@ -256,7 +260,7 @@ impl Mmu {
             (Some(va), None) => {
                 let vpn = va >> 12;
                 for entry in &mut self.tlb {
-                    if entry.valid && entry.vpn == vpn {
+                    if entry.valid && (entry.vpn & entry.vpn_mask) == (vpn & entry.vpn_mask) {
                         entry.valid = false;
                     }
                 }
@@ -272,7 +276,7 @@ impl Mmu {
                 let vpn = va >> 12;
                 for entry in &mut self.tlb {
                     if entry.valid
-                        && entry.vpn == vpn
+                        && (entry.vpn & entry.vpn_mask) == (vpn & entry.vpn_mask)
                         && entry.asid == a
                         && (entry.pte_flags as u32 & PTE_G) == 0
                     {
@@ -405,6 +409,7 @@ impl Mmu {
             let pmp_page_ok = pmp.is_some_and(|p| p.check(cached.ppn_base, 4096, access, eff_priv));
             let entry = FastTlbEntry {
                 vpn,
+                vpn_mask: cached.vpn_mask,
                 satp,
                 mstatus_flags,
                 ppn_base: cached.ppn_base,
@@ -441,6 +446,12 @@ impl Mmu {
             return Err(page_fault());
         }
 
+        // Physical address bits [33:32] must be zero in a 32-bit physical address space
+        // before performing hardware A/D updates on RAM.
+        if (pte >> 30) != 0 {
+            return Err(access_fault());
+        }
+
         // Hardware A/D update (Sv32).
         let need_a = (pte & PTE_A) == 0;
         let need_d = access == AccessType::Store && (pte & PTE_D) == 0;
@@ -460,15 +471,12 @@ impl Mmu {
             self.last_ad_write_pa = pte_pa;
         }
 
-        // Physical address bits [33:32] must be zero in a 32-bit physical address space.
-        if (pte >> 30) != 0 {
-            return Err(access_fault());
-        }
-
         let ppn_base = leaf_ppn_base(va, pte, is_superpage);
+        let vpn_mask = if is_superpage { !0x3FFu32 } else { !0u32 };
 
         self.tlb[idx] = TlbEntry {
             vpn,
+            vpn_mask,
             asid,
             ppn_base,
             pte_flags: (pte & 0xFF) as u8,
@@ -477,6 +485,7 @@ impl Mmu {
         let pmp_page_ok = pmp.is_some_and(|p| p.check(ppn_base, 4096, access, eff_priv));
         let fast = FastTlbEntry {
             vpn,
+            vpn_mask,
             satp,
             mstatus_flags,
             ppn_base,

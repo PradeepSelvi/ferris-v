@@ -153,11 +153,14 @@ mod imp {
             return u64::MAX;
         }
         let ad_pa = (*h.mmu).last_ad_write_pa;
-        if ad_pa != 0 && h.dirty_tracking != 0 && !h.dirty_bitmap.is_null() {
-            if let Some(off) = ad_pa.checked_sub(RAM_BASE) {
-                if (off as usize) < h.ram_len {
-                    let page = (off >> 12) as usize;
-                    *h.dirty_bitmap.add(page >> 6) |= 1u64 << (page & 63);
+        if ad_pa != 0 {
+            (*h.mmu).last_ad_write_pa = 0;
+            if h.dirty_tracking != 0 && !h.dirty_bitmap.is_null() {
+                if let Some(off) = ad_pa.checked_sub(RAM_BASE) {
+                    if (off as usize) < h.ram_len {
+                        let page = (off >> 12) as usize;
+                        *h.dirty_bitmap.add(page >> 6) |= 1u64 << (page & 63);
+                    }
                 }
             }
         }
@@ -929,6 +932,15 @@ mod imp {
                 self.patch_rel32(ok_align, target_ok);
             }
 
+            if size > 1 && is_store {
+                // Bail on store page-straddling so SMC & dirty_bitmap cover both pages cleanly.
+                self.code.extend_from_slice(&[0x89, 0xC8, 0x25]);
+                self.push_u32(0xFFF);
+                self.push(0x3D);
+                self.push_u32(4096 - size);
+                self.bail_jcc(CC_A, idx, rel_pc);
+            }
+
             let mmu_off = if is_store {
                 CTX_MMU_STORE
             } else {
@@ -938,7 +950,7 @@ mod imp {
             let bare_jump = self.jcc_rel32(CC_E);
 
             // --- Sv32 Active TLB Fast-Path ---
-            if size > 1 {
+            if size > 1 && !is_store {
                 // mov eax, ecx; and eax, 0xFFF; cmp eax, 4096 - size; ja bail
                 self.code.extend_from_slice(&[0x89, 0xC8, 0x25]);
                 self.push_u32(0xFFF);

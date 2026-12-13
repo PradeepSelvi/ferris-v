@@ -175,7 +175,7 @@ fn round_and_pack(fmt: Fmt, rm: u8, sign: bool, mut exp: i32, mut sig: u128) -> 
         let unbounded_inexact = (sig & 0x7) != 0;
         let unbounded_inc = round_increment(rm, sign, (sig >> 3) & 1, sig & 0x7);
         let unbounded_sig = (sig >> 3) + (unbounded_inc as u128);
-        let is_tiny = exp < 0 || unbounded_sig < (1u128 << fmt.mant_bits);
+        let is_tiny = exp < 0 || unbounded_sig < (1u128 << (fmt.mant_bits + 1));
 
         let sub_shift = (1 - exp) as u32;
         sig = shift_right_sticky(sig, sub_shift);
@@ -653,18 +653,16 @@ fn float_to_int(fmt: Fmt, rm: u8, a_bits: u64, signed: bool) -> (u32, u32) {
                 (0, 1) // 0 < |val| < 1
             } else {
                 let sh = shift as u32;
-                let g3 = shift_right_sticky(sig, sh.saturating_sub(3)) & 0x7;
+                let g3 = if sh < 3 {
+                    (sig & ((1u128 << sh) - 1)) << (3 - sh)
+                } else {
+                    shift_right_sticky(sig, sh - 3) & 0x7
+                };
                 (sig >> sh, g3)
             };
 
             let inc = if frac_rem != 0 {
-                let r = if shift >= 3 {
-                    frac_rem
-                } else {
-                    // Exact 1 or 2-bit fraction scaled into 3-bit guard position
-                    (sig & ((1u128 << (shift as u32)) - 1)) << (3 - (shift as u32))
-                };
-                round_increment(rm, sign, mag & 1, r)
+                round_increment(rm, sign, mag & 1, frac_rem)
             } else {
                 false
             };
@@ -899,17 +897,16 @@ fn float_to_int64(fmt: Fmt, rm: u8, a_bits: u64, signed: bool) -> (u64, u32) {
                 (0, 1)
             } else {
                 let sh = shift as u32;
-                let g3 = shift_right_sticky(sig, sh.saturating_sub(3)) & 0x7;
+                let g3 = if sh < 3 {
+                    (sig & ((1u128 << sh) - 1)) << (3 - sh)
+                } else {
+                    shift_right_sticky(sig, sh - 3) & 0x7
+                };
                 (sig >> sh, g3)
             };
 
             let inc = if frac_rem != 0 {
-                let r = if shift >= 3 {
-                    frac_rem
-                } else {
-                    (sig & ((1u128 << (shift as u32)) - 1)) << (3 - (shift as u32))
-                };
-                round_increment(rm, sign, mag & 1, r)
+                round_increment(rm, sign, mag & 1, frac_rem)
             } else {
                 false
             };

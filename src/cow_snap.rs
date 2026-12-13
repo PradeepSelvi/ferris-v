@@ -92,9 +92,13 @@ pub struct DeviceSnap {
     pub virtio_rng: VirtioMmio,
     pub virtio_9p: VirtioMmio,
     pub virtio_net: VirtioMmioMulti<2>,
+    pub virtio_gpu: VirtioMmioMulti<2>,
+    pub virtio_input: VirtioMmioMulti<2>,
     pub smp_reservations: [Option<u32>; MAX_HARTS],
+    pub smp_res_mask: u8,
     pub smp_reservations64: [Option<u64>; MAX_HARTS],
     pub smp_res64_mask: u8,
+    pub tohost_addr: Option<u32>,
     pub tohost_addr64: Option<u64>,
     pub tohost_value: Option<u32>,
     pub tohost_value64: Option<u64>,
@@ -109,10 +113,14 @@ impl DeviceSnap {
         let mut virtio_rng = bus.virtio_rng.mmio.clone();
         let mut virtio_9p = bus.virtio_9p.mmio.clone();
         let mut virtio_net = bus.virtio_net.mmio.clone();
+        let mut virtio_gpu = bus.virtio_gpu.mmio.clone();
+        let mut virtio_input = bus.virtio_input.mmio.clone();
         virtio_blk.dirty_dma.clear();
         virtio_rng.dirty_dma.clear();
         virtio_9p.dirty_dma.clear();
         virtio_net.dirty_dma.clear();
+        virtio_gpu.dirty_dma.clear();
+        virtio_input.dirty_dma.clear();
         Self {
             clint: bus.clint.clone(),
             plic: bus.plic.clone(),
@@ -122,9 +130,13 @@ impl DeviceSnap {
             virtio_rng,
             virtio_9p,
             virtio_net,
+            virtio_gpu,
+            virtio_input,
             smp_reservations: bus.smp_reservations,
+            smp_res_mask: bus.smp_res_mask,
             smp_reservations64: bus.smp_reservations64,
             smp_res64_mask: bus.smp_res64_mask,
+            tohost_addr: bus.tohost_addr,
             tohost_addr64: bus.tohost_addr64,
             tohost_value: bus.tohost_value,
             tohost_value64: bus.tohost_value64,
@@ -158,9 +170,19 @@ impl DeviceSnap {
         bus.virtio_net.mmio.record_dirty = track;
         bus.virtio_net.mmio.dirty_dma.clear();
 
+        bus.virtio_gpu.mmio = self.virtio_gpu.clone();
+        bus.virtio_gpu.mmio.record_dirty = track;
+        bus.virtio_gpu.mmio.dirty_dma.clear();
+
+        bus.virtio_input.mmio = self.virtio_input.clone();
+        bus.virtio_input.mmio.record_dirty = track;
+        bus.virtio_input.mmio.dirty_dma.clear();
+
         bus.smp_reservations = self.smp_reservations;
+        bus.smp_res_mask = self.smp_res_mask;
         bus.smp_reservations64 = self.smp_reservations64;
         bus.smp_res64_mask = self.smp_res64_mask;
+        bus.tohost_addr = self.tohost_addr;
         bus.tohost_addr64 = self.tohost_addr64;
         bus.syscon_action = None;
         bus.tohost_value = self.tohost_value;

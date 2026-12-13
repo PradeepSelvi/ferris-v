@@ -137,6 +137,10 @@ pub fn load_machine64_snapshot_from<R: Read>(machine: &mut Machine64, mut r: R) 
     };
     machine.bus.strict_align = read_u8(&mut r)? != 0;
     let smp_count = (read_u8(&mut r)? as usize).clamp(1, MAX_HARTS);
+    machine.bus.smp_reservations = [None; MAX_HARTS];
+    machine.bus.smp_res_mask = 0;
+    machine.bus.smp_reservations64 = [None; MAX_HARTS];
+    machine.bus.smp_res64_mask = 0;
     machine.harts.clear();
     for id in 0..smp_count {
         let mut hart = Hart64::new(id);
@@ -269,7 +273,7 @@ fn read_tail_devices_and_ram<R: Read>(
     }
 
     let ram_len = read_u64(&mut r)? as usize;
-    bus.ram.resize(ram_len, 0);
+    bus.resize_ram_metadata(ram_len);
     r.read_exact(&mut bus.ram)
 }
 
@@ -491,6 +495,10 @@ fn load_harts_snapshot_from<R: Read>(
     if version == 3 {
         bus.strict_align = read_u8(&mut r)? != 0;
         let smp_count = (read_u8(&mut r)? as usize).clamp(1, MAX_HARTS);
+        bus.smp_reservations = [None; MAX_HARTS];
+        bus.smp_res_mask = 0;
+        bus.smp_reservations64 = [None; MAX_HARTS];
+        bus.smp_res64_mask = 0;
         harts.clear();
         for id in 0..smp_count {
             let mut hart = Hart::new(id);

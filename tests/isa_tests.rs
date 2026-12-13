@@ -6535,3 +6535,309 @@ fn phase_n_aarch64_jit_sv32_straddle_and_align_guards() {
         .any(|c| c.len() == 4 && u32::from_le_bytes([c[0], c[1], c[2], c[3]]) == 0xA8C1_0BE3);
     assert!(has_stp_x0_x2 && has_ldp_x3_x2);
 }
+
+#[test]
+fn phase_o_mmu_pmp_csr_and_fpu_correctness() {
+    use ferris_v::cpu64::Hart64;
+    use ferris_v::csr::{addr as csr_addr, CsrFile, MIP_STIP};
+    use ferris_v::csr64::{Csr64File, MENVCFG_STCE};
+    use ferris_v::fpu::{self, FFLAGS_NX, FFLAGS_UF};
+    use ferris_v::mmu::{AccessType, Mmu};
+    use ferris_v::mmu64::Mmu64;
+    use ferris_v::pmp::Pmp;
+    use ferris_v::trap::{Trap, Trap64};
+
+    // 1. RV32 CSR SD bit on MSTATUS/SSTATUS when FS=Dirty.
+    let mut csr = CsrFile::new();
+    csr.write(csr_addr::FFLAGS, 1).unwrap();
+    assert_ne!(csr.read(csr_addr::MSTATUS, 0, 0).unwrap() & (1 << 31), 0);
+    assert_ne!(csr.read(csr_addr::SSTATUS, 0, 0).unwrap() & (1 << 31), 0);
+
+    // 2. RV64 CSR medeleg[11]==0, sip write mask (SSIP only), and menvcfg.STCE==0 MIP_STIP preservation.
+    let mut c64 = Csr64File::new();
+    c64.write(csr_addr::MEDELEG, u64::MAX).unwrap();
+    assert_eq!(c64.read(csr_addr::MEDELEG).unwrap() & (1 << 11), 0);
+    c64.write(csr_addr::MIDELEG, (1 << 1) | (1 << 5) | (1 << 9))
+        .unwrap();
+    c64.write(csr_addr::MENVCFG, 0).unwrap();
+    c64.write(csr_addr::SIP, (1 << 1) | (1 << 5) | (1 << 9))
+        .unwrap();
+    assert_eq!(c64.read(csr_addr::SIP).unwrap(), 1 << 1);
+    c64.write(csr_addr::MIP, MIP_STIP as u64).unwrap();
+    let mut h64 = Hart64::new(0);
+    let mut bus64 = Bus::with_ram_size(128 * 1024, Uart8250::new_headless(None, None));
+    h64.csr.write(csr_addr::MENVCFG, 0).unwrap();
+    h64.csr.write(csr_addr::MIP, MIP_STIP as u64).unwrap();
+    h64.step_with(&mut bus64, false); // calls refresh_hw_mip without wiping MIP_STIP when STCE==0
+    assert_ne!(h64.csr.read(csr_addr::MIP).unwrap() & (MIP_STIP as u64), 0);
+    h64.csr.write(csr_addr::MENVCFG, MENVCFG_STCE).unwrap();
+    h64.step_with(&mut bus64, false);
+
+    // 3. PMP RV64 NAPOT 0xFFFF_FFFF (~32 GiB ceiling) must NOT match address >= 32 GiB!
+    let mut pmp = Pmp::new();
+    pmp.write_addr64(0, u32::MAX as u64);
+    pmp.write_addr64(1, (1u64 << 54) - 1);
+    pmp.write_cfg64(0, (0x1F << 8) | 0x18); // entry 0: NAPOT no-RWX [0..32GiB), entry 1: NAPOT RWX all
+    assert!(!pmp.check_u64(RAM_BASE as u64, 4, AccessType::Load, 0));
+    assert!(pmp.check_u64(0x10_0000_0000u64, 4, AccessType::Load, 0));
+
+    // 4. FPU: shift == 1 | 2 exact integers have NX == 0; exp == 0 subnormal has UF | NX; FMV.X.W sign-extends on RV64.
+    let (i_sh1, f_sh1) = fpu::f32_to_i32(0, 0x4A80_0002); // 4194305.0 (2^22 + 1)
+    assert_eq!((i_sh1, f_sh1), (4194305, 0));
+    let (i_sh2, f_sh2) = fpu::f32_to_i32(0, 0x4A00_0004); // 2097153.0 (2^21 + 1)
+    assert_eq!((i_sh2, f_sh2), (2097153, 0));
+    let (_, uf_flags) = fpu::f32_mul(0, 0x0080_0001, 0x3F40_0000);
+    assert_eq!(uf_flags & (FFLAGS_UF | FFLAGS_NX), FFLAGS_UF | FFLAGS_NX);
+
+    // Hart64 FMV.X.W (-1.0f32 = 0xBF80_0000 -> 0xFFFF_FFFF_BF80_0000).
+    let mut h64_fmv = Hart64::new(0);
+    let mut b64_fmv = Bus::with_ram_size(64 * 1024, Uart8250::new_headless(None, None));
+    h64_fmv.set_enable_f(true);
+    h64_fmv.csr.mstatus |= 3 << 13;
+    h64_fmv.fprs[1] = 0xFFFF_FFFF_BF80_0000;
+    b64_fmv.write32(RAM_BASE, 0xE000_8553).unwrap(); // FMV.X.W x10, f1
+    h64_fmv.pc = RAM_BASE as u64;
+    h64_fmv.step_with(&mut b64_fmv, false);
+    assert_eq!(h64_fmv.reg(10), 0xFFFF_FFFF_BF80_0000u64);
+
+    // 5. MMU Sv32: (pte >> 30) != 0 rejects BEFORE writing A/D bits, and SFENCE.VMA invalidates superpage.
+    let mut mmu = Mmu::new();
+    let mut ram = vec![0u8; 64 * 1024];
+    let root_ppn = RAM_BASE >> 12;
+    let satp = (1u32 << 31) | root_ppn;
+    // L1[1] -> leaf superpage pointing to RAM_BASE (4 MiB aligned), valid, A=0, bit 30 set!
+    let bad_pte = (1u32 << 30) | ((RAM_BASE >> 12) << 10) | 0x07;
+    ram[4..8].copy_from_slice(&bad_pte.to_le_bytes());
+    let err = mmu.translate(0x0040_0000, AccessType::Load, 1, 0, satp, &mut ram);
+    assert!(matches!(err, Err(Trap::LoadAccessFault(0x0040_0000))));
+    let after_pte = u32::from_le_bytes(ram[4..8].try_into().unwrap());
+    assert_eq!(
+        after_pte & (1 << 6),
+        0,
+        "A bit must not be written before >32-bit PA check"
+    );
+
+    // Valid Sv32 superpage at L1[1] -> PPN_BASE RAM_BASE, A|D|R|W|V = 0xCF, then remap & sfence.vma on sibling VA.
+    let good_pte = ((RAM_BASE >> 12) << 10) | 0xCF;
+    ram[4..8].copy_from_slice(&good_pte.to_le_bytes());
+    let pa0 = mmu
+        .translate(0x0040_0010, AccessType::Load, 1, 0, satp, &mut ram)
+        .unwrap();
+    assert_eq!(pa0, RAM_BASE + 0x10);
+    let new_pte = (((RAM_BASE + 0x40_0000) >> 12) << 10) | 0xCF;
+    ram[4..8].copy_from_slice(&new_pte.to_le_bytes());
+    mmu.flush_sfence(Some(0x0040_2000), None);
+    let pa1 = mmu
+        .translate(0x0040_0010, AccessType::Load, 1, 0, satp, &mut ram)
+        .unwrap();
+    assert_eq!(pa1, RAM_BASE + 0x40_0010);
+
+    // 6. Mmu64 2 MiB superpage SFENCE.VMA invalidation across sibling 4 KiB pages.
+    let mut mmu64 = Mmu64::new();
+    let mut ram64 = vec![0u8; 256 * 1024];
+    let root64_pa = RAM_BASE as u64;
+    let l2_pa = root64_pa + 0x1000;
+    let satp64 = (8u64 << 60) | (root64_pa >> 12);
+    let pte_ptr = ((l2_pa >> 12) << 10) | 0x01; // non-leaf valid
+    ram64[0..8].copy_from_slice(&pte_ptr.to_le_bytes());
+    let sp_pte1 = (((RAM_BASE as u64) >> 12) << 10) | 0xCF;
+    ram64[0x1000..0x1008].copy_from_slice(&sp_pte1.to_le_bytes());
+    let g0 = mmu64
+        .translate_checked_fast(
+            0x0000_1020,
+            AccessType::Load,
+            1,
+            0,
+            satp64,
+            &mut ram64,
+            None,
+        )
+        .unwrap()
+        .0;
+    assert_eq!(g0, (RAM_BASE as u64) + 0x1020);
+    let sp_pte2 = ((((RAM_BASE as u64) + 0x20_0000) >> 12) << 10) | 0xCF;
+    ram64[0x1000..0x1008].copy_from_slice(&sp_pte2.to_le_bytes());
+    mmu64.flush_sfence(Some(0x0000_5000), None);
+    let g1 = mmu64
+        .translate_checked_fast(
+            0x0000_1020,
+            AccessType::Load,
+            1,
+            0,
+            satp64,
+            &mut ram64,
+            None,
+        )
+        .unwrap()
+        .0;
+    assert_eq!(g1, (RAM_BASE as u64) + 0x20_1020);
+    assert!(!matches!(
+        mmu64.translate_checked_fast(
+            0xFFFF_FFFF_8000_0000,
+            AccessType::Load,
+            1,
+            0,
+            satp64,
+            &mut ram64,
+            None
+        ),
+        Err(Trap64::InstructionPageFault(_))
+    ));
+}
+
+#[test]
+fn phase_o_bus_plic_rtc_slirp_and_virtio_net() {
+    use ferris_v::rtc::GoldfishRtc;
+    use ferris_v::slirp::{self, NetMode, GATEWAY_IP, GATEWAY_MAC, GUEST_IP, GUEST_MAC};
+    use ferris_v::virtio_net::VirtioNet;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    // 1. Subword PLIC reads must not claim interrupts; completion respects enable mask.
+    let mut bus = Bus::with_ram_size(256 * 1024, Uart8250::new_headless(None, None));
+    bus.write32(PLIC_BASE + 10 * 4, 2).unwrap();
+    bus.write32(PLIC_BASE + 0x2000, 1 << 10).unwrap();
+    bus.write32(PLIC_BASE + 0x20_0000, 0).unwrap();
+    bus.plic.set_source(10, true);
+    assert_eq!(bus.read8(PLIC_BASE + 10 * 4).unwrap(), 2);
+    let peek_b0 = bus.read8(PLIC_BASE + 0x20_0004).unwrap();
+    assert_eq!(peek_b0, 0);
+    assert_eq!(
+        bus.plic.snapshot_raw().2,
+        0,
+        "read8 must not claim PLIC IRQ"
+    );
+    let claim = bus.read32(PLIC_BASE + 0x20_0004).unwrap();
+    assert_eq!(claim, 10);
+    assert_ne!(bus.plic.snapshot_raw().2 & (1 << 10), 0);
+    bus.write32(PLIC_BASE + 0x2000, 0).unwrap(); // disable source 10
+    bus.write32(PLIC_BASE + 0x20_0004, 10).unwrap(); // attempt complete while disabled
+    assert_ne!(bus.plic.snapshot_raw().2 & (1 << 10), 0);
+    bus.write32(PLIC_BASE + 0x2000, 1 << 10).unwrap(); // re-enable source 10
+    bus.write32(PLIC_BASE + 0x20_0004, 10).unwrap(); // complete now succeeds
+    assert_eq!(bus.plic.snapshot_raw().2 & (1 << 10), 0);
+
+    // 2. GoldfishRtc subword write8_at on TIME_HIGH must use pending_high, not latched_high.
+    let mut rtc = GoldfishRtc::new();
+    let _ = rtc.read32_at(0x00, 0x0000_0005_0000_0000); // sets latched_high = 5, pending_high = 0
+    rtc.write8_at(0x04, 0x12, 0);
+    rtc.write32_at(0x00, 0x3456_7890, 0);
+    assert_eq!(rtc.read32_at(0x00, 0), 0x3456_7890);
+    assert_eq!(rtc.read32_at(0x04, 0), 0x0000_0012);
+
+    // 3. VirtioNet::deliver_rx_frame must requeue instead of dropping when RX buffer is undersized.
+    let mut bus_net = Bus::with_ram_size(256 * 1024, Uart8250::new_headless(None, None));
+    bus_net.virtio_net = VirtioNet::with_mode(NetMode::Loopback).unwrap();
+    let rx_q = RAM_BASE + 0x1000;
+    bus_net.write32(VIRTIO_NET_BASE + 0x030, 0).unwrap();
+    bus_net.write32(VIRTIO_NET_BASE + 0x038, 8).unwrap();
+    bus_net.write32(VIRTIO_NET_BASE + 0x080, rx_q).unwrap();
+    bus_net
+        .write32(VIRTIO_NET_BASE + 0x090, rx_q + 0x200)
+        .unwrap();
+    bus_net
+        .write32(VIRTIO_NET_BASE + 0x0A0, rx_q + 0x400)
+        .unwrap();
+    bus_net.write32(VIRTIO_NET_BASE + 0x044, 1).unwrap();
+    // Post undersized 8-byte descriptor for a 20-byte frame (+ 12-byte net hdr = 32 bytes needed)
+    let buf0 = RAM_BASE + 0x3000;
+    bus_net.write32(rx_q, buf0).unwrap();
+    bus_net.write32(rx_q + 8, 8).unwrap();
+    bus_net.write16(rx_q + 12, 2).unwrap();
+    bus_net.write16(rx_q + 0x204, 0).unwrap();
+    bus_net.write16(rx_q + 0x202, 1).unwrap();
+    bus_net
+        .virtio_net
+        .backend
+        .rx_queue
+        .push_back(vec![0xAA; 20]);
+    bus_net.write32(VIRTIO_NET_BASE + 0x050, 0).unwrap();
+    assert_eq!(
+        bus_net.read16(rx_q + 0x402).unwrap(),
+        0,
+        "undersized desc must not consume/drop frame"
+    );
+    assert_eq!(bus_net.virtio_net.backend.rx_queue.len(), 1);
+    // Now point avail[0] at a 64-byte descriptor at slot 1 and kick again
+    let buf1 = RAM_BASE + 0x3100;
+    bus_net.write32(rx_q + 16, buf1).unwrap();
+    bus_net.write32(rx_q + 24, 64).unwrap();
+    bus_net.write16(rx_q + 28, 2).unwrap();
+    bus_net.write16(rx_q + 0x204, 1).unwrap();
+    bus_net.write32(VIRTIO_NET_BASE + 0x050, 0).unwrap();
+    assert_eq!(bus_net.read16(rx_q + 0x402).unwrap(), 1);
+    assert!(bus_net.virtio_net.backend.rx_queue.is_empty());
+
+    // 4. SlirpBackend TCP half-close: guest sends FIN, server reads EOF then still replies before closing.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let srv_port = listener.local_addr().unwrap().port();
+    let srv_handle = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let mut req = Vec::new();
+        sock.read_to_end(&mut req).unwrap();
+        assert_eq!(&req, b"ask");
+        sock.write_all(b"half-close-reply").unwrap();
+    });
+
+    let mut slirp = slirp::SlirpBackend::new(NetMode::User {
+        hostfwd: Vec::new(),
+    })
+    .unwrap();
+    let build_tcp = |sport: u16, dport: u16, seq: u32, ack: u32, flags: u8, payload: &[u8]| {
+        let mut frame = vec![0u8; 14 + 20 + 20 + payload.len()];
+        frame[..6].copy_from_slice(&GATEWAY_MAC);
+        frame[6..12].copy_from_slice(&GUEST_MAC);
+        frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        frame[14] = 0x45;
+        frame[16..18].copy_from_slice(&((40 + payload.len()) as u16).to_be_bytes());
+        frame[23] = 6;
+        frame[26..30].copy_from_slice(&GUEST_IP);
+        frame[30..34].copy_from_slice(&GATEWAY_IP);
+        frame[34..36].copy_from_slice(&sport.to_be_bytes());
+        frame[36..38].copy_from_slice(&dport.to_be_bytes());
+        frame[38..42].copy_from_slice(&seq.to_be_bytes());
+        frame[42..46].copy_from_slice(&ack.to_be_bytes());
+        frame[46] = 0x50;
+        frame[47] = flags;
+        frame[48..50].copy_from_slice(&65535u16.to_be_bytes());
+        frame[54..].copy_from_slice(payload);
+        frame
+    };
+
+    slirp.tx_frame(&build_tcp(45123, srv_port, 500, 0, 0x02, &[])); // SYN
+    let mut host_isn = None;
+    for _ in 0..100 {
+        slirp.poll();
+        if let Some(pkt) = slirp.next_rx() {
+            if pkt.len() >= 54 && pkt[47] == 0x12 {
+                host_isn = Some(u32::from_be_bytes(pkt[38..42].try_into().unwrap()));
+                break;
+            }
+        }
+        thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let h_seq = host_isn.expect("SYN-ACK").wrapping_add(1);
+    slirp.tx_frame(&build_tcp(45123, srv_port, 501, h_seq, 0x18, b"ask"));
+    slirp.tx_frame(&build_tcp(45123, srv_port, 504, h_seq, 0x11, &[])); // FIN+ACK (half-close)
+    let mut got_data = Vec::new();
+    let mut got_fin = false;
+    for _ in 0..150 {
+        slirp.poll();
+        while let Some(pkt) = slirp.next_rx() {
+            if pkt.len() > 54 && (pkt[47] & 0x08) != 0 {
+                got_data.extend_from_slice(&pkt[54..]);
+            }
+            if pkt.len() >= 54 && (pkt[47] & 0x01) != 0 {
+                got_fin = true;
+            }
+        }
+        if !got_data.is_empty() && got_fin {
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(&got_data, b"half-close-reply");
+    assert!(got_fin);
+    srv_handle.join().unwrap();
+}

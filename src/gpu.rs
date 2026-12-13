@@ -310,25 +310,47 @@ impl VirtioGpu {
         }
     }
 
-    pub fn write8(&mut self, offset: u32, val: u8, ram: &mut [u8], display: &mut DisplayState) {
+    pub fn write8(
+        &mut self,
+        offset: u32,
+        val: u8,
+        ram: &mut [u8],
+        display: &mut DisplayState,
+    ) -> bool {
         if (offset & 0x3) == 0 {
-            self.write32(offset, val as u32, ram, display);
+            self.write32(offset, val as u32, ram, display)
+        } else {
+            false
         }
     }
 
-    pub fn write16(&mut self, offset: u32, val: u16, ram: &mut [u8], display: &mut DisplayState) {
+    pub fn write16(
+        &mut self,
+        offset: u32,
+        val: u16,
+        ram: &mut [u8],
+        display: &mut DisplayState,
+    ) -> bool {
         if (offset & 0x3) == 0 {
-            self.write32(offset, val as u32, ram, display);
+            self.write32(offset, val as u32, ram, display)
+        } else {
+            false
         }
     }
 
-    pub fn write32(&mut self, offset: u32, val: u32, ram: &mut [u8], display: &mut DisplayState) {
+    pub fn write32(
+        &mut self,
+        offset: u32,
+        val: u32,
+        ram: &mut [u8],
+        display: &mut DisplayState,
+    ) -> bool {
         if !self.mmio.attached {
-            return;
+            return false;
         }
         if offset == 0x104 {
             self.events_read &= !val;
-            return;
+            return false;
         }
         let was_reset = offset == 0x070 && val == 0;
         let Some(kicked) = self.mmio.write_common(offset, val) else {
@@ -341,7 +363,7 @@ impl VirtioGpu {
                 self.cursor_res = 0;
                 self.events_read = 0;
             }
-            return;
+            return false;
         };
         if kicked == 0 || kicked == 1 {
             let resources = &mut self.resources;
@@ -350,7 +372,7 @@ impl VirtioGpu {
             let cursor_x = &mut self.cursor_x;
             let cursor_y = &mut self.cursor_y;
             let cursor_res = &mut self.cursor_res;
-            self.mmio.process_avail(kicked, ram, |ram, segs| {
+            return self.mmio.process_avail(kicked, ram, |ram, segs| {
                 handle_gpu_cmd(
                     ram,
                     segs,
@@ -364,6 +386,7 @@ impl VirtioGpu {
                 )
             });
         }
+        false
     }
 }
 

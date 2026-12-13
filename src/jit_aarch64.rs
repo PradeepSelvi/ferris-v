@@ -768,6 +768,16 @@ impl A64Buf {
             self.patch_branch(&align_ok, after_align);
         }
 
+        if size > 1 && is_store {
+            // Bail on store page-straddling so SMC & dirty_bitmap cover both pages cleanly.
+            self.ubfx32_low(X1, X0, 12);
+            self.mov_u32(X2, 4096 - (size as u32));
+            self.cmp32(X1, X2);
+            let in_page = self.emit_bcc_placeholder(CC_LS);
+            let b_cross = self.emit_b_placeholder();
+            self.bail(b_cross, inst_idx, rel_pc);
+            self.patch_branch(&in_page, self.pos());
+        }
         let mmu_off = if is_store {
             CTX_MMU_STORE
         } else {
@@ -792,7 +802,7 @@ impl A64Buf {
 
         // MMU Sv32 fast-TLB path
         self.patch_branch(&mmu_branch, self.pos());
-        if size > 1 {
+        if size > 1 && !is_store {
             // Never read/write past the translated 4 KiB page under Sv32; bail to interpreter on straddle.
             self.ubfx32_low(X1, X0, 12);
             self.mov_u32(X2, 4096 - (size as u32));
