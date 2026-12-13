@@ -19,8 +19,10 @@ const PTE_A: u64 = 1 << 6;
 const PTE_D: u64 = 1 << 7;
 const PTE_RESERVED_MASK: u64 = 0xFFC0_0000_0000_0000; // bits 63:54 (Svpbmt/N reserved=0)
 
-pub const TLB_SIZE: usize = 1024;
-const TLB_MASK: usize = TLB_SIZE - 1;
+const TLB_WAYS: usize = 4;
+const TLB_SETS: usize = 256;
+const TLB_SET_MASK: usize = TLB_SETS - 1;
+pub const TLB_SIZE: usize = TLB_SETS * TLB_WAYS;
 
 #[cfg(feature = "jit")]
 pub const JIT64_TLB_SIZE: usize = 1024;
@@ -73,9 +75,10 @@ impl FastTlb64 {
     }
 }
 
-/// Direct-mapped software TLB with 3-slot inline micro-TLB for `Sv39` and `Sv48`.
+/// 4-way set-associative software TLB with 3-slot inline micro-TLB for `Sv39` and `Sv48`.
 pub struct Mmu64 {
     tlb: Vec<Tlb64Entry>,
+    tlb_next_way: [u8; TLB_SETS],
     fast_fetch: FastTlb64,
     fast_load: FastTlb64,
     fast_store: FastTlb64,
@@ -88,6 +91,8 @@ pub struct Mmu64 {
     jit_store_tlb: Vec<JitTlb64Slot>,
     #[cfg(feature = "jit")]
     jit_epoch: u8,
+    #[cfg(feature = "jit")]
+    jit_has_superpage: bool,
 }
 
 impl Default for Mmu64 {
@@ -111,6 +116,7 @@ impl Mmu64 {
                 };
                 TLB_SIZE
             ],
+            tlb_next_way: [0; TLB_SETS],
             fast_fetch: FastTlb64::empty(),
             fast_load: FastTlb64::empty(),
             fast_store: FastTlb64::empty(),
@@ -123,12 +129,15 @@ impl Mmu64 {
             jit_store_tlb: vec![JitTlb64Slot::default(); JIT64_TLB_SIZE],
             #[cfg(feature = "jit")]
             jit_epoch: 1,
+            #[cfg(feature = "jit")]
+            jit_has_superpage: false,
         }
     }
 
     #[cfg(feature = "jit")]
     #[inline]
     pub fn bump_jit_epoch(&mut self) {
+        self.jit_has_superpage = false;
         self.jit_epoch = self.jit_epoch.wrapping_add(1);
         if self.jit_epoch == 0 || self.jit_epoch >= 128 {
             self.jit_epoch = 1;
@@ -197,7 +206,20 @@ impl Mmu64 {
     #[inline]
     pub fn flush_sfence(&mut self, vaddr: Option<u64>, asid: Option<u16>) {
         #[cfg(feature = "jit")]
-        self.bump_jit_epoch();
+        {
+            if !self.jit_has_superpage {
+                if let Some(va) = vaddr {
+                    let slot = ((va >> 12) as usize) & JIT64_TLB_MASK;
+                    self.jit_fetch_tlb[slot] = JitTlb64Slot::default();
+                    self.jit_load_tlb[slot] = JitTlb64Slot::default();
+                    self.jit_store_tlb[slot] = JitTlb64Slot::default();
+                } else {
+                    self.bump_jit_epoch();
+                }
+            } else {
+                self.bump_jit_epoch();
+            }
+        }
         for slot in [
             &mut self.fast_fetch,
             &mut self.fast_load,
@@ -347,55 +369,62 @@ impl Mmu64 {
         }
 
         let asid = ((satp >> SATP64_ASID_SHIFT) & 0xFFFF) as u16;
-        let slot_idx = ((vpn ^ (asid as u64)) as usize) & TLB_MASK;
-        let entry = self.tlb[slot_idx];
-        if entry.valid
-            && entry.vpn == vpn
-            && entry.mode == mode as u8
-            && (entry.asid == asid || ((entry.pte_flags as u64) & PTE_G) != 0)
-            && check_leaf_perm(entry.pte_flags as u64, access, eff_priv, mstatus, true)
-        {
-            let pa_page = entry.ppn_base;
-            let pa = pa_page | (va & 0xFFF);
-            let pmp_page_ok = match pmp {
-                None => true,
-                Some(p) => !p.is_active() || p.check_u64(pa_page, 4096, access, eff_priv),
-            };
-            let slot = match access {
-                AccessType::Fetch => &mut self.fast_fetch,
-                AccessType::Load => &mut self.fast_load,
-                AccessType::Store => &mut self.fast_store,
-            };
-            *slot = FastTlb64 {
-                vpn,
-                vpn_mask: entry.vpn_mask,
-                satp,
-                mstatus_flags,
-                ppn_base: pa_page,
-                eff_priv,
-                global: ((entry.pte_flags as u64) & PTE_G) != 0,
-                pmp_page_ok,
-            };
-            #[cfg(feature = "jit")]
-            if pmp_page_ok
-                && (pa_page as usize) >= (RAM_BASE as usize)
-                && ((pa_page as usize) - (RAM_BASE as usize) + 4096) <= ram.len()
+        let set_idx = ((vpn ^ (asid as u64)) as usize) & TLB_SET_MASK;
+        let set_base = set_idx * TLB_WAYS;
+        for way in 0..TLB_WAYS {
+            let entry = self.tlb[set_base + way];
+            if entry.valid
+                && entry.vpn == vpn
+                && entry.mode == mode as u8
+                && (entry.asid == asid || ((entry.pte_flags as u64) & PTE_G) != 0)
+                && check_leaf_perm(entry.pte_flags as u64, access, eff_priv, mstatus, true)
             {
-                let jtag =
-                    self.jit_tag_prefix(access, eff_priv, mstatus, satp) | (vpn & 0xF_FFFF_FFFF);
-                let ppn_off = pa_page - (RAM_BASE as u64);
-                let jslot = (vpn as usize) & JIT64_TLB_MASK;
-                let arr = match access {
-                    AccessType::Fetch => &mut self.jit_fetch_tlb,
-                    AccessType::Load => &mut self.jit_load_tlb,
-                    AccessType::Store => &mut self.jit_store_tlb,
+                let pa_page = entry.ppn_base;
+                let pa = pa_page | (va & 0xFFF);
+                let pmp_page_ok = match pmp {
+                    None => true,
+                    Some(p) => !p.is_active() || p.check_u64(pa_page, 4096, access, eff_priv),
                 };
-                arr[jslot] = JitTlb64Slot { tag: jtag, ppn_off };
+                let slot = match access {
+                    AccessType::Fetch => &mut self.fast_fetch,
+                    AccessType::Load => &mut self.fast_load,
+                    AccessType::Store => &mut self.fast_store,
+                };
+                *slot = FastTlb64 {
+                    vpn,
+                    vpn_mask: entry.vpn_mask,
+                    satp,
+                    mstatus_flags,
+                    ppn_base: pa_page,
+                    eff_priv,
+                    global: ((entry.pte_flags as u64) & PTE_G) != 0,
+                    pmp_page_ok,
+                };
+                #[cfg(feature = "jit")]
+                if pmp_page_ok
+                    && (pa_page as usize) >= (RAM_BASE as usize)
+                    && ((pa_page as usize) - (RAM_BASE as usize) + 4096) <= ram.len()
+                {
+                    if entry.vpn_mask != !0 {
+                        self.jit_has_superpage = true;
+                    }
+                    let jtag = self.jit_tag_prefix(access, eff_priv, mstatus, satp)
+                        | (vpn & 0xF_FFFF_FFFF);
+                    let ppn_off = pa_page - (RAM_BASE as u64);
+                    let jslot = (vpn as usize) & JIT64_TLB_MASK;
+                    let arr = match access {
+                        AccessType::Fetch => &mut self.jit_fetch_tlb,
+                        AccessType::Load => &mut self.jit_load_tlb,
+                        AccessType::Store => &mut self.jit_store_tlb,
+                    };
+                    arr[jslot] = JitTlb64Slot { tag: jtag, ppn_off };
+                }
+                return Ok((pa, pmp_page_ok));
             }
-            return Ok((pa, pmp_page_ok));
         }
 
-        let pa = self.translate_slow(va, access, eff_priv, mstatus, satp, mode, ram, pmp)?;
+        let (pa, vpn_mask, global) =
+            self.translate_slow(va, access, eff_priv, mstatus, satp, mode, ram, pmp)?;
         let pa_page = pa & !0xFFF;
         let pmp_page_ok = match pmp {
             None => true,
@@ -408,12 +437,12 @@ impl Mmu64 {
         };
         *slot = FastTlb64 {
             vpn,
-            vpn_mask: self.tlb[slot_idx].vpn_mask,
+            vpn_mask,
             satp,
             mstatus_flags,
             ppn_base: pa_page,
             eff_priv,
-            global: ((self.tlb[slot_idx].pte_flags as u64) & PTE_G) != 0,
+            global,
             pmp_page_ok,
         };
         #[cfg(feature = "jit")]
@@ -463,7 +492,7 @@ impl Mmu64 {
         mode: u64,
         ram: &mut [u8],
         pmp: Option<&Pmp>,
-    ) -> Result<u64, Trap64> {
+    ) -> Result<(u64, u64, bool), Trap64> {
         let levels: usize = if mode == SATP64_MODE_SV48 { 4 } else { 3 };
         let asid = ((satp >> SATP64_ASID_SHIFT) & 0xFFFF) as u16;
         let mut a = (satp & SATP64_PPN_MASK) << 12;
@@ -546,9 +575,21 @@ impl Mmu64 {
         } else {
             !((1u64 << low_bits) - 1)
         };
+        #[cfg(feature = "jit")]
+        if low_bits > 0 {
+            self.jit_has_superpage = true;
+        }
 
-        let slot_idx = ((vpn ^ (asid as u64)) as usize) & TLB_MASK;
-        self.tlb[slot_idx] = Tlb64Entry {
+        let set_idx = ((vpn ^ (asid as u64)) as usize) & TLB_SET_MASK;
+        let set_base = set_idx * TLB_WAYS;
+        let victim = (0..TLB_WAYS)
+            .find(|&w| !self.tlb[set_base + w].valid)
+            .unwrap_or_else(|| {
+                let w = self.tlb_next_way[set_idx] as usize;
+                self.tlb_next_way[set_idx] = ((w + 1) & (TLB_WAYS - 1)) as u8;
+                w
+            });
+        self.tlb[set_base + victim] = Tlb64Entry {
             vpn,
             vpn_mask,
             asid,
@@ -558,7 +599,7 @@ impl Mmu64 {
             valid: true,
         };
 
-        Ok(ppn_base | (va & 0xFFF))
+        Ok((ppn_base | (va & 0xFFF), vpn_mask, (pte & PTE_G) != 0))
     }
 }
 

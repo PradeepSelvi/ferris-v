@@ -14,8 +14,10 @@ const PTE_G: u32 = 1 << 5;
 const PTE_A: u32 = 1 << 6;
 const PTE_D: u32 = 1 << 7;
 
-const TLB_SIZE: usize = 1024;
-const TLB_MASK: usize = TLB_SIZE - 1;
+const TLB_WAYS: usize = 4;
+const TLB_SETS: usize = 256;
+const TLB_SET_MASK: usize = TLB_SETS - 1;
+const TLB_SIZE: usize = TLB_SETS * TLB_WAYS;
 
 /// Memory access type for Sv32 permission & A/D bit checking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,9 +78,10 @@ pub struct JitTlbSlot {
     pub _pad: u32,
 }
 
-/// Direct-mapped software TLB with 3-slot inline micro-TLB for Sv32 translation.
+/// 4-way set-associative software TLB with 3-slot inline micro-TLB for Sv32 translation.
 pub struct Mmu {
     tlb: Vec<TlbEntry>,
+    tlb_next_way: [u8; TLB_SETS],
     fast_fetch: FastTlbEntry,
     fast_load: FastTlbEntry,
     fast_store: FastTlbEntry,
@@ -91,6 +94,8 @@ pub struct Mmu {
     jit_store_tlb: Vec<JitTlbSlot>,
     #[cfg(feature = "jit")]
     jit_epoch: u8,
+    #[cfg(feature = "jit")]
+    jit_has_superpage: bool,
 }
 
 impl Default for Mmu {
@@ -114,6 +119,7 @@ impl Mmu {
                 };
                 TLB_SIZE
             ],
+            tlb_next_way: [0; TLB_SETS],
             fast_fetch: FastTlbEntry::empty(),
             fast_load: FastTlbEntry::empty(),
             fast_store: FastTlbEntry::empty(),
@@ -126,12 +132,15 @@ impl Mmu {
             jit_store_tlb: vec![JitTlbSlot::default(); JIT_TLB_SIZE],
             #[cfg(feature = "jit")]
             jit_epoch: 1,
+            #[cfg(feature = "jit")]
+            jit_has_superpage: false,
         }
     }
 
     #[cfg(feature = "jit")]
     #[inline]
     pub fn bump_jit_epoch(&mut self) {
+        self.jit_has_superpage = false;
         self.jit_epoch = self.jit_epoch.wrapping_add(1);
         if self.jit_epoch == 0 {
             self.jit_epoch = 1;
@@ -210,6 +219,14 @@ impl Mmu {
             ppn_off: off as u32,
             _pad: 0,
         };
+        let is_superpage = match access {
+            AccessType::Fetch => self.fast_fetch.vpn_mask != !0,
+            AccessType::Load => self.fast_load.vpn_mask != !0,
+            AccessType::Store => self.fast_store.vpn_mask != !0,
+        };
+        if is_superpage {
+            self.jit_has_superpage = true;
+        }
         match access {
             AccessType::Fetch => self.jit_fetch_tlb[slot] = entry,
             AccessType::Load => self.jit_load_tlb[slot] = entry,
@@ -234,7 +251,20 @@ impl Mmu {
     #[inline]
     pub fn flush_sfence(&mut self, vaddr: Option<u32>, asid: Option<u16>) {
         #[cfg(feature = "jit")]
-        self.bump_jit_epoch();
+        {
+            if !self.jit_has_superpage {
+                if let Some(va) = vaddr {
+                    let slot = ((va >> 12) as usize) & JIT_TLB_MASK;
+                    self.jit_fetch_tlb[slot] = JitTlbSlot::default();
+                    self.jit_load_tlb[slot] = JitTlbSlot::default();
+                    self.jit_store_tlb[slot] = JitTlbSlot::default();
+                } else {
+                    self.bump_jit_epoch();
+                }
+            } else {
+                self.bump_jit_epoch();
+            }
+        }
         for slot in [
             &mut self.fast_fetch,
             &mut self.fast_load,
@@ -398,31 +428,39 @@ impl Mmu {
         pmp: Option<&Pmp>,
     ) -> Result<u32, Trap> {
         let asid = ((satp >> 22) & 0x1FF) as u16;
-        let idx = (vpn as usize) & TLB_MASK;
-        let cached = self.tlb[idx];
-        if cached.valid
-            && cached.vpn == vpn
-            && (cached.asid == asid || (cached.pte_flags as u32 & PTE_G) != 0)
-            && check_perm(cached.pte_flags as u32, access, eff_priv, mstatus)
-            && (access != AccessType::Store || (cached.pte_flags as u32 & PTE_D) != 0)
-        {
-            let pmp_page_ok = pmp.is_some_and(|p| p.check(cached.ppn_base, 4096, access, eff_priv));
-            let entry = FastTlbEntry {
-                vpn,
-                vpn_mask: cached.vpn_mask,
-                satp,
-                mstatus_flags,
-                ppn_base: cached.ppn_base,
-                eff_priv,
-                global: (cached.pte_flags as u32 & PTE_G) != 0,
-                pmp_page_ok,
-            };
-            match access {
-                AccessType::Fetch => self.fast_fetch = entry,
-                AccessType::Load => self.fast_load = entry,
-                AccessType::Store => self.fast_store = entry,
+        let set_idx = (vpn as usize) & TLB_SET_MASK;
+        let set_base = set_idx * TLB_WAYS;
+        for way in 0..TLB_WAYS {
+            let cached = self.tlb[set_base + way];
+            if cached.valid
+                && cached.vpn == vpn
+                && (cached.asid == asid || (cached.pte_flags as u32 & PTE_G) != 0)
+                && check_perm(cached.pte_flags as u32, access, eff_priv, mstatus)
+                && (access != AccessType::Store || (cached.pte_flags as u32 & PTE_D) != 0)
+            {
+                let pmp_page_ok =
+                    pmp.is_some_and(|p| p.check(cached.ppn_base, 4096, access, eff_priv));
+                #[cfg(feature = "jit")]
+                if cached.vpn_mask != !0 {
+                    self.jit_has_superpage = true;
+                }
+                let entry = FastTlbEntry {
+                    vpn,
+                    vpn_mask: cached.vpn_mask,
+                    satp,
+                    mstatus_flags,
+                    ppn_base: cached.ppn_base,
+                    eff_priv,
+                    global: (cached.pte_flags as u32 & PTE_G) != 0,
+                    pmp_page_ok,
+                };
+                match access {
+                    AccessType::Fetch => self.fast_fetch = entry,
+                    AccessType::Load => self.fast_load = entry,
+                    AccessType::Store => self.fast_store = entry,
+                }
+                return Ok(cached.ppn_base | (va & 0xFFF));
             }
-            return Ok(cached.ppn_base | (va & 0xFFF));
         }
 
         let page_fault = || match access {
@@ -473,8 +511,19 @@ impl Mmu {
 
         let ppn_base = leaf_ppn_base(va, pte, is_superpage);
         let vpn_mask = if is_superpage { !0x3FFu32 } else { !0u32 };
+        #[cfg(feature = "jit")]
+        if is_superpage {
+            self.jit_has_superpage = true;
+        }
 
-        self.tlb[idx] = TlbEntry {
+        let victim = (0..TLB_WAYS)
+            .find(|&w| !self.tlb[set_base + w].valid)
+            .unwrap_or_else(|| {
+                let w = self.tlb_next_way[set_idx] as usize;
+                self.tlb_next_way[set_idx] = ((w + 1) & (TLB_WAYS - 1)) as u8;
+                w
+            });
+        self.tlb[set_base + victim] = TlbEntry {
             vpn,
             vpn_mask,
             asid,

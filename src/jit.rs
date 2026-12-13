@@ -152,6 +152,17 @@ mod imp {
         if pmp.is_active() && !pmp_ok {
             return u64::MAX;
         }
+        (*h.mmu).record_jit_tlb(
+            va,
+            pa,
+            access,
+            h.priv_mode,
+            h.mstatus,
+            h.satp,
+            h.ram_len,
+            Some(pmp),
+            pmp_ok,
+        );
         let ad_pa = (*h.mmu).last_ad_write_pa;
         if ad_pa != 0 {
             (*h.mmu).last_ad_write_pa = 0;

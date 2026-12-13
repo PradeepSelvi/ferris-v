@@ -6841,3 +6841,149 @@ fn phase_o_bus_plic_rtc_slirp_and_virtio_net() {
     assert!(got_fin);
     srv_handle.join().unwrap();
 }
+
+#[test]
+fn phase_p_pmp64_cache_4way_tlb_jit_refill_and_cow_arc() {
+    use ferris_v::cow_snap::CowSnapshot64;
+    use ferris_v::cpu64::{Hart64, Machine64};
+    use ferris_v::csr::addr as csr_addr;
+    use ferris_v::mmu::{AccessType, Mmu};
+    use ferris_v::mmu64::Mmu64;
+
+    // 1. Hart64 executes block/JIT batches with PMP active and skips CowSnapshot64 cache wipe when ISA is unchanged.
+    let mut m = Machine64::new(
+        Bus::with_ram_size(256 * 1024, Uart8250::new_headless(None, None)),
+        1,
+    );
+    // addi a0, a0, -1 ; bnez a0, -4 ; ebreak
+    m.bus.write32(RAM_BASE, 0xFFF5_0513).unwrap();
+    m.bus.write32(RAM_BASE + 4, 0xFE05_1EE3).unwrap();
+    m.bus.write32(RAM_BASE + 8, 0x0010_0073).unwrap();
+    m.harts[0].pc = RAM_BASE as u64;
+    m.harts[0].priv_mode = 1; // S-mode so PMP checks apply actively
+    m.harts[0].set_reg(10, 5);
+    m.harts[0]
+        .csr
+        .write(csr_addr::PMPADDR0, (1u64 << 54) - 1)
+        .unwrap();
+    m.harts[0].csr.write(csr_addr::PMPCFG0, 0x1F).unwrap(); // NAPOT RWX all
+
+    let ran = m.harts[0].step_block_batch(&mut m.bus, 64, false);
+    assert!(
+        ran > 2,
+        "Hart64 step_block_batch should run with active PMP"
+    );
+    assert_eq!(m.harts[0].reg(10), 0);
+    assert!(m.harts[0].block_cache_has_pa(RAM_BASE as u64));
+
+    // Partial-page PMP fetch denial at RAM_BASE must fall back and trap instead of running block batch.
+    m.harts[0].pc = RAM_BASE as u64;
+    m.harts[0].set_reg(10, 2);
+    m.harts[0]
+        .csr
+        .write(csr_addr::PMPADDR0, ((RAM_BASE as u64) + 0x800) >> 2)
+        .unwrap();
+    m.harts[0]
+        .csr
+        .write(csr_addr::PMPADDR0 + 1, (1u64 << 54) - 1)
+        .unwrap();
+    m.harts[0]
+        .csr
+        .write(csr_addr::PMPCFG0, (0x1F << 8) | 0x0B)
+        .unwrap(); // entry 0 TOR RW no-X
+    assert_eq!(m.harts[0].step_block_batch(&mut m.bus, 64, false), 0);
+    m.harts[0].step_with(&mut m.bus, false);
+    assert_eq!(m.harts[0].csr.mcause, 1); // InstructionAccessFault
+
+    // 2. CowSnapshot64 restore preserves block_cache when ISA flags didn't change, and shared Arc<[u8]> clones restore dirty RAM.
+    m.harts[0].priv_mode = 3;
+    m.harts[0].pc = RAM_BASE as u64;
+    let snap64 = CowSnapshot64::capture_machine(&mut m);
+    let mut worker_bus = Bus::with_ram_size(256 * 1024, Uart8250::new_headless(None, None));
+    worker_bus.ram.copy_from_slice(&m.bus.ram);
+    let worker_harts = vec![Hart64::new(0)];
+    let worker_snap64 = snap64.capture_with_shared_base(&worker_harts, &mut worker_bus);
+    worker_bus
+        .write64((RAM_BASE as u64) + 0x2000, 0xDEAD_BEEF_CAFE_BABE)
+        .unwrap();
+    let restored_pages = worker_snap64.restore_harts(&mut [Hart64::new(0)], &mut worker_bus);
+    assert_eq!(restored_pages, 1);
+    assert_eq!(worker_bus.read64((RAM_BASE as u64) + 0x2000).unwrap(), 0);
+
+    m.bus.write64((RAM_BASE as u64) + 0x3000, 42).unwrap();
+    snap64.restore_machine(&mut m);
+    assert_eq!(m.bus.read64((RAM_BASE as u64) + 0x3000).unwrap(), 0);
+    assert!(
+        m.harts[0].block_cache_has_pa(RAM_BASE as u64),
+        "CowSnapshot64::restore must not wipe block_cache when ISA flags are unchanged"
+    );
+
+    // 3. 4-way set-associative TLBs in Mmu and Mmu64 keep all 4 colliding set entries hot.
+    let mut mmu = Mmu::new();
+    let mut ram32 = vec![0u8; 64 * 1024];
+    let satp32 = (1u32 << 31) | (RAM_BASE >> 12);
+    // L1[0] -> L0 at RAM_BASE + 0x1000
+    let l0_pa = RAM_BASE + 0x1000;
+    let l1_pte = ((l0_pa >> 12) << 10) | 0x01;
+    ram32[0..4].copy_from_slice(&l1_pte.to_le_bytes());
+    let vpns32 = [1u32, 257, 513, 769];
+    for (i, &vpn) in vpns32.iter().enumerate() {
+        let pte_off = 0x1000 + (vpn as usize) * 4;
+        let target_pa = RAM_BASE + 0x4000 + ((i as u32) << 12);
+        let pte = ((target_pa >> 12) << 10) | 0xCF;
+        ram32[pte_off..pte_off + 4].copy_from_slice(&pte.to_le_bytes());
+        assert_eq!(
+            mmu.translate(vpn << 12, AccessType::Load, 1, 0, satp32, &mut ram32)
+                .unwrap(),
+            target_pa
+        );
+    }
+    // Zero out all L0 PTEs in RAM; all 4 colliding set-1 entries must still hit in 4-way TLB!
+    ram32[0x1000..0x2000].fill(0);
+    for (i, &vpn) in vpns32.iter().enumerate() {
+        assert_eq!(
+            mmu.translate(vpn << 12, AccessType::Load, 1, 0, satp32, &mut ram32)
+                .unwrap(),
+            RAM_BASE + 0x4000 + ((i as u32) << 12)
+        );
+    }
+
+    let mut mmu64 = Mmu64::new();
+    let mut ram64 = vec![0u8; 256 * 1024];
+    let satp64 = (8u64 << 60) | ((RAM_BASE as u64) >> 12);
+    // L2[0] -> L1 at +0x1000; L1[0] -> L0_a at +0x2000; L1[1] -> L0_b at +0x3000
+    let l2_ptr = (((RAM_BASE as u64 + 0x1000) >> 12) << 10) | 0x01;
+    let l1_0_ptr = (((RAM_BASE as u64 + 0x2000) >> 12) << 10) | 0x01;
+    let l1_1_ptr = (((RAM_BASE as u64 + 0x3000) >> 12) << 10) | 0x01;
+    ram64[0..8].copy_from_slice(&l2_ptr.to_le_bytes());
+    ram64[0x1000..0x1008].copy_from_slice(&l1_0_ptr.to_le_bytes());
+    ram64[0x1008..0x1010].copy_from_slice(&l1_1_ptr.to_le_bytes());
+    let vpns64 = [1u64, 257, 513, 769];
+    for (i, &vpn) in vpns64.iter().enumerate() {
+        let pte_off = if vpn < 512 {
+            0x2000 + (vpn as usize) * 8
+        } else {
+            0x3000 + ((vpn - 512) as usize) * 8
+        };
+        let target_pa = (RAM_BASE as u64) + 0x8000 + ((i as u64) << 12);
+        let pte = ((target_pa >> 12) << 10) | 0xCF;
+        ram64[pte_off..pte_off + 8].copy_from_slice(&pte.to_le_bytes());
+        assert_eq!(
+            mmu64
+                .translate_checked_fast(vpn << 12, AccessType::Load, 1, 0, satp64, &mut ram64, None)
+                .unwrap()
+                .0,
+            target_pa
+        );
+    }
+    ram64[0x2000..0x4000].fill(0);
+    for (i, &vpn) in vpns64.iter().enumerate() {
+        assert_eq!(
+            mmu64
+                .translate_checked_fast(vpn << 12, AccessType::Load, 1, 0, satp64, &mut ram64, None)
+                .unwrap()
+                .0,
+            (RAM_BASE as u64) + 0x8000 + ((i as u64) << 12)
+        );
+    }
+}

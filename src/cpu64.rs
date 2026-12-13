@@ -341,7 +341,17 @@ impl Hart64 {
         }
     }
 
+    pub fn block_cache_has_pa(&self, pa: u64) -> bool {
+        let slot = ((pa >> 1) as usize) & BLOCK_CACHE_MASK;
+        let b = &self.block_cache[slot];
+        b.tag_pa == pa && b.len > 0
+    }
+
     pub fn set_enable_c(&mut self, enable: bool) {
+        let was = (self.csr.misa & MISA_BIT_C) != 0;
+        if was == enable {
+            return;
+        }
         if enable {
             self.csr.misa |= MISA_BIT_C;
         } else {
@@ -351,29 +361,51 @@ impl Hart64 {
     }
 
     pub fn set_enable_f(&mut self, enable: bool) {
+        let was_f = (self.csr.misa & MISA_BIT_F) != 0;
+        let was_d = (self.csr.misa & MISA_BIT_D) != 0;
         if enable {
+            if was_f {
+                return;
+            }
             self.csr.misa |= MISA_BIT_F;
         } else {
+            if !was_f && !was_d {
+                return;
+            }
             self.csr.misa &= !(MISA_BIT_F | MISA_BIT_D);
         }
         self.invalidate_caches();
     }
 
     pub fn set_enable_d(&mut self, enable: bool) {
+        let was_f = (self.csr.misa & MISA_BIT_F) != 0;
+        let was_d = (self.csr.misa & MISA_BIT_D) != 0;
         if enable {
+            if was_f && was_d {
+                return;
+            }
             self.csr.misa |= MISA_BIT_F | MISA_BIT_D;
         } else {
+            if !was_d {
+                return;
+            }
             self.csr.misa &= !MISA_BIT_D;
         }
         self.invalidate_caches();
     }
 
     pub fn set_enable_b(&mut self, enable: bool) {
+        if self.enable_b == enable {
+            return;
+        }
         self.enable_b = enable;
         self.invalidate_caches();
     }
 
     pub fn set_enable_zicond(&mut self, enable: bool) {
+        if self.enable_zicond == enable {
+            return;
+        }
         self.enable_zicond = enable;
         self.invalidate_caches();
     }
@@ -861,7 +893,13 @@ impl Hart64 {
                     self.csr.mstatus,
                     self.csr.satp,
                 )
-                && !self.csr.pmp.is_active()
+                && (!self.csr.pmp.is_active()
+                    || self.csr.pmp.check_u64(
+                        cur_pc,
+                        c.len as u64,
+                        AccessType::Fetch,
+                        self.priv_mode,
+                    ))
             {
                 let p_ok = cur_pc.checked_sub(RAM_BASE as u64).is_some_and(|off| {
                     let pidx = (off >> 12) as usize;
@@ -894,7 +932,7 @@ impl Hart64 {
                 if let Some(off) = pa.checked_sub(RAM_BASE as u64) {
                     let pidx = (off >> 12) as usize;
                     if let Some(&pg) = bus.block_page_gen.get(pidx) {
-                        bus.mark_code_page(pa as u32);
+                        bus.mark_code_page_u64(pa);
                         let slot = ((cur_pc >> 1) as usize) & ICACHE_MASK;
                         self.icache[slot] = CachedInst64 {
                             tag_pa: cur_pc,
@@ -963,7 +1001,6 @@ impl Hart64 {
             || self.no_cache
             || self.trace
             || !self.watchpoints.is_empty()
-            || self.csr.pmp.is_active()
             || (self.csr.mcountinhibit & 0x5) != 0
             || self.break_on_ebreak
         {
@@ -1003,11 +1040,27 @@ impl Hart64 {
 
         let mut executed = 0usize;
         let isa_flags = self.isa_flags();
+        let ialign_mask = if (isa_flags & 1) != 0 {
+            !0x1u64
+        } else {
+            !0x3u64
+        };
+        if (self.pc & !ialign_mask) != 0 {
+            return 0;
+        }
         let mut page_va = self.pc & !0xFFF;
         let mut page_pa = match self.fetch_checked(bus, self.pc, false) {
             Ok(pa) => pa & !0xFFF,
             Err(_) => return 0,
         };
+        if self.csr.pmp.is_active()
+            && !self
+                .csr
+                .pmp
+                .check_u64(page_pa, 4096, AccessType::Fetch, self.priv_mode)
+        {
+            return 0;
+        }
         let mut page_idx = match page_pa.checked_sub(RAM_BASE as u64) {
             Some(off) if (off as usize) < bus.ram.len() => (off >> 12) as usize,
             _ => return 0,
@@ -1022,12 +1075,23 @@ impl Hart64 {
             && bus.syscon_action.is_none()
         {
             let pc = self.pc;
+            if (pc & !ialign_mask) != 0 {
+                break;
+            }
             if (pc & !0xFFF) != page_va {
                 page_va = pc & !0xFFF;
                 let Ok(pa) = self.fetch_checked(bus, pc, false) else {
                     break;
                 };
                 page_pa = pa & !0xFFF;
+                if self.csr.pmp.is_active()
+                    && !self
+                        .csr
+                        .pmp
+                        .check_u64(page_pa, 4096, AccessType::Fetch, self.priv_mode)
+                {
+                    break;
+                }
                 match page_pa.checked_sub(RAM_BASE as u64) {
                     Some(off) if (off as usize) < bus.ram.len() => {
                         page_idx = (off >> 12) as usize;

@@ -211,9 +211,15 @@ impl SlirpBackend {
         if !matches!(self.mode, NetMode::User { .. }) {
             return;
         }
-        self.poll_hostfwd();
-        self.poll_udp();
-        self.poll_tcp();
+        if !self.fwd_listeners.is_empty() {
+            self.poll_hostfwd();
+        }
+        if !self.udp_sessions.is_empty() {
+            self.poll_udp();
+        }
+        if !self.tcp_sessions.is_empty() {
+            self.poll_tcp();
+        }
     }
 
     fn next_ip_id(&mut self) -> u16 {
