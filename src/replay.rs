@@ -525,10 +525,19 @@ impl TimeTravelEngine {
         }
         let target_hart_id = 0usize;
         let smp = harts.len() > 1;
+        let max_guard = target_instret
+            .saturating_sub(ckpt_ins)
+            .saturating_mul(4)
+            .saturating_add(1024);
+        let mut guard = 0u64;
         while harts[target_hart_id].instret < target_instret
             && !harts[target_hart_id].halted
+            && !harts[target_hart_id].wfi
+            && (harts[target_hart_id].csr.mcountinhibit & 0x4) == 0
             && bus.tohost_value.is_none()
+            && guard < max_guard
         {
+            guard += 1;
             if smp {
                 for (h, hart) in harts.iter_mut().enumerate() {
                     hart.step_with(bus, false);
@@ -665,10 +674,19 @@ impl TimeTravelEngine64 {
             return true;
         }
         let smp = harts.len() > 1;
+        let max_guard = target_instret
+            .saturating_sub(ckpt_ins)
+            .saturating_mul(4)
+            .saturating_add(1024);
+        let mut guard = 0u64;
         while harts[0].csr.minstret < target_instret
             && !harts[0].halted
+            && !harts[0].wfi
+            && (harts[0].csr.mcountinhibit & 0x4) == 0
             && bus.tohost_value64.is_none()
+            && guard < max_guard
         {
+            guard += 1;
             if smp {
                 for (h, hart) in harts.iter_mut().enumerate() {
                     hart.step_with(bus, false);

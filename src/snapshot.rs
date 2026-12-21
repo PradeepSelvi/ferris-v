@@ -136,7 +136,14 @@ pub fn load_machine64_snapshot_from<R: Read>(machine: &mut Machine64, mut r: R) 
         _ => MachineKind::Mini,
     };
     machine.bus.strict_align = read_u8(&mut r)? != 0;
-    let smp_count = (read_u8(&mut r)? as usize).clamp(1, MAX_HARTS);
+    let smp_raw = read_u8(&mut r)? as usize;
+    if smp_raw == 0 || smp_raw > MAX_HARTS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Invalid RV64 snapshot smp_count: {smp_raw}"),
+        ));
+    }
+    let smp_count = smp_raw;
     machine.bus.smp_reservations = [None; MAX_HARTS];
     machine.bus.smp_res_mask = 0;
     machine.bus.smp_reservations64 = [None; MAX_HARTS];
@@ -272,8 +279,17 @@ fn read_tail_devices_and_ram<R: Read>(
         read_virtio_multi(&mut r, &mut bus.virtio_net.mmio)?;
     }
 
-    let ram_len = read_u64(&mut r)? as usize;
+    let ram_len_u64 = read_u64(&mut r)?;
+    const MAX_SNAPSHOT_RAM: u64 = 2 * 1024 * 1024 * 1024;
+    if ram_len_u64 > MAX_SNAPSHOT_RAM {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Snapshot RAM length exceeds 2 GiB limit: {ram_len_u64}"),
+        ));
+    }
+    let ram_len = ram_len_u64 as usize;
     bus.resize_ram_metadata(ram_len);
+    bus.dirty_bitmap.fill(0);
     r.read_exact(&mut bus.ram)
 }
 
@@ -428,6 +444,7 @@ fn read_hart64<R: Read>(r: &mut R, hart: &mut Hart64) -> io::Result<()> {
     for slot in &mut c.pmp.addr {
         *slot = read_u32(r)?;
     }
+    c.pmp.refresh_configured();
     Ok(())
 }
 
@@ -494,7 +511,14 @@ fn load_harts_snapshot_from<R: Read>(
 
     if version == 3 {
         bus.strict_align = read_u8(&mut r)? != 0;
-        let smp_count = (read_u8(&mut r)? as usize).clamp(1, MAX_HARTS);
+        let smp_raw = read_u8(&mut r)? as usize;
+        if smp_raw == 0 || smp_raw > MAX_HARTS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Invalid snapshot smp_count: {smp_raw}"),
+            ));
+        }
+        let smp_count = smp_raw;
         bus.smp_reservations = [None; MAX_HARTS];
         bus.smp_res_mask = 0;
         bus.smp_reservations64 = [None; MAX_HARTS];

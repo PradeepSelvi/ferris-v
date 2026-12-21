@@ -6987,3 +6987,133 @@ fn phase_p_pmp64_cache_4way_tlb_jit_refill_and_cow_arc() {
         );
     }
 }
+
+#[test]
+fn phase_q_csr64_write_masked_and_wfi_sret_and_sc_misaligned() {
+    use ferris_v::cpu64::Cpu64;
+
+    // 1. CSRRS/CSRRC on MIP with write_mask=0 must NOT latch hw_seip into csr.mip.
+    let bus = Bus::with_ram_size(512 * 1024, Uart8250::new_headless(None, None));
+    let mut cpu = Cpu64::new(bus);
+    cpu.csr.mip = 0;
+    cpu.csr.hw_seip = true;
+    cpu.csr.write_masked(0x344, 1 << 9, 0).unwrap();
+    assert_eq!(cpu.csr.mip, 0, "write_masked with mask=0 latched MIP.SEIP");
+
+    // 2. WFI in U-mode traps as illegal instruction even when mstatus.TW == 0.
+    let pc = RAM_BASE as u64;
+    cpu.pc = pc;
+    cpu.priv_mode = 0; // U-mode
+    cpu.csr.mstatus &= !(1u64 << 21); // TW = 0
+    cpu.csr.mtvec = pc + 0x100;
+    cpu.bus.write32(RAM_BASE, 0x1050_0073).unwrap(); // wfi
+    cpu.hart.step_with(&mut cpu.bus, false);
+    assert_eq!(cpu.csr.mcause, 2, "WFI in U-mode must trap illegal inst");
+
+    // 3. SRET in M-mode does NOT trap even when mstatus.TSR == 1.
+    cpu.priv_mode = 3; // M-mode
+    cpu.csr.mstatus |= 1u64 << 22; // TSR = 1
+    cpu.csr.sepc = pc + 0x200;
+    cpu.pc = pc + 4;
+    cpu.bus.write32(RAM_BASE + 4, 0x1020_0073).unwrap(); // sret
+    cpu.hart.step_with(&mut cpu.bus, false);
+    assert_eq!(
+        cpu.pc,
+        pc + 0x200,
+        "SRET in M-mode should succeed with TSR=1"
+    );
+
+    // 4. Misaligned SC.D clears local + bus reservation.
+    let bus2 = Bus::with_ram_size(512 * 1024, Uart8250::new_headless(None, None));
+    let mut cpu2 = Cpu64::new(bus2);
+    cpu2.priv_mode = 3;
+    cpu2.pc = pc;
+    cpu2.csr.mtvec = pc + 0x100;
+    let res_pa = (RAM_BASE + 0x2000) as u64;
+    cpu2.reservation = Some((res_pa, true));
+    cpu2.bus.set_hart_reservation64(0, res_pa);
+    cpu2.set_reg(6, res_pa + 1); // misaligned rs1
+                                 // sc.d a0, x0, (t1) -> f5=0x03, rs2=0, rs1=6, f3=3, rd=10, op=0x2F
+    let sc_d = (0x03u32 << 27) | (6 << 15) | (3 << 12) | (10 << 7) | 0x2F;
+    cpu2.bus.write32(RAM_BASE, sc_d).unwrap();
+    cpu2.hart.step_with(&mut cpu2.bus, false);
+    assert_eq!(
+        cpu2.csr.mcause, 6,
+        "misaligned SC.D must raise StoreAddressMisaligned"
+    );
+    assert!(cpu2.reservation.is_none());
+    assert!(cpu2.bus.smp_reservations64[0].is_none());
+}
+
+#[test]
+fn phase_q_mmu_sv32_high_ppn_and_nonleaf_dau_faults() {
+    use ferris_v::mmu::{AccessType, Mmu};
+    use ferris_v::trap::Trap;
+
+    let mut mmu = Mmu::new();
+    let mut ram = vec![0u8; 64 * 1024];
+
+    // 1. root_ppn with bits 33:32 set must raise access fault, not truncate.
+    let bad_satp = (1u32 << 31) | (1u32 << 20);
+    let res = mmu.translate(0x1000, AccessType::Load, 1, 0, bad_satp, &mut ram);
+    assert!(matches!(res, Err(Trap::LoadAccessFault(0x1000))));
+
+    // 2. Non-leaf PTE1 with D/A/U set must raise page fault.
+    let satp_ok = (1u32 << 31) | (RAM_BASE >> 12);
+    let bad_nonleaf = (((RAM_BASE + 0x1000) >> 12) << 10) | 0x01 | (1 << 4); // V | U
+    ram[0..4].copy_from_slice(&bad_nonleaf.to_le_bytes());
+    let res2 = mmu.translate(0x1000, AccessType::Load, 1, 0, satp_ok, &mut ram);
+    assert!(matches!(res2, Err(Trap::LoadPageFault(0x1000))));
+
+    // 3. Non-leaf PTE1 with l0_ppn bits 33:32 set must raise access fault.
+    let bad_l0 = (1u32 << 30) | 0x01; // l0_ppn >> 20 != 0
+    ram[0..4].copy_from_slice(&bad_l0.to_le_bytes());
+    mmu.flush_all();
+    let res3 = mmu.translate(0x1000, AccessType::Load, 1, 0, satp_ok, &mut ram);
+    assert!(matches!(res3, Err(Trap::LoadAccessFault(0x1000))));
+}
+
+#[test]
+fn phase_q_aarch64_fence_and_snapshot_invalid_smp() {
+    use ferris_v::block::DecodedBlock;
+    use ferris_v::bus::CachedInst;
+    use ferris_v::cpu::DecodedOp;
+    use ferris_v::cpu64::Machine64;
+    use ferris_v::jit_aarch64::compile_block_aarch64;
+
+    // AArch64 JIT accepts DecodedOp::Fence as a no-op inside a block.
+    let mut blk = DecodedBlock::empty();
+    blk.len = 2;
+    blk.insts[0] = CachedInst {
+        ir: 0x0FF0_000F,
+        len: 4,
+        op: DecodedOp::Fence,
+    };
+    blk.insts[1] = CachedInst {
+        ir: 0,
+        len: 4,
+        op: DecodedOp::Addi {
+            rd: 10,
+            rs1: 10,
+            imm: 1,
+        },
+    };
+    let compiled = compile_block_aarch64(&blk);
+    assert!(
+        compiled.is_some(),
+        "AArch64 JIT should accept DecodedOp::Fence"
+    );
+
+    // Snapshot loader rejects out-of-range smp_count instead of silently clamping.
+    let bus = Bus::with_ram_size(128 * 1024, Uart8250::new_headless(None, None));
+    let mut m64 = Machine64::new(bus, 1);
+    let path = std::env::temp_dir().join("ferris_v_phase_q_bad_smp.snap");
+    ferris_v::snapshot::save_machine64_snapshot(&m64, path.to_str().unwrap()).unwrap();
+    let mut data = std::fs::read(&path).unwrap();
+    // Magic(8) + machine(1) + strict_align(1) + smp_count(1) -> index 10
+    data[10] = 0;
+    std::fs::write(&path, &data).unwrap();
+    let err = ferris_v::snapshot::load_machine64_snapshot(&mut m64, path.to_str().unwrap());
+    let _ = std::fs::remove_file(&path);
+    assert!(err.is_err(), "expected InvalidData on smp_count=0");
+}
