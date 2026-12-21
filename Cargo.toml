@@ -1,6 +1,6 @@
 [package]
 name = "ferris-v"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Zero-dependency, pure-Rust RISC-V full-system emulator (RV32IMAFDC + RV64IMAFDC, Sv32/Sv39/Sv48, VirtIO, CoW fuzzing, and time-travel GDB/Web UI)"
 license = "MIT"
