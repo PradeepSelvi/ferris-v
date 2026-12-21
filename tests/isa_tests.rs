@@ -7117,3 +7117,61 @@ fn phase_q_aarch64_fence_and_snapshot_invalid_smp() {
     let _ = std::fs::remove_file(&path);
     assert!(err.is_err(), "expected InvalidData on smp_count=0");
 }
+
+#[test]
+fn phase_r_profiler_u64_no_aliasing_and_parallel_clint_accounting() {
+    use ferris_v::cpu64::Machine64;
+    use ferris_v::elf::ElfSymbol;
+    use ferris_v::profile::{CallProfiler, ProfFlow};
+
+    // 1. High-half RV64 kernel PC must NOT collide with low-half 32-bit PC or match 32-bit ELF symbol.
+    let low_pc = 0x8000_0000u64;
+    let high_pc = 0xFFFF_FFFF_8000_0000u64;
+    let syms = [ElfSymbol {
+        addr: 0x8000_0000,
+        size: 0x100,
+        name: "low_entry".to_string(),
+    }];
+    let mut prof = CallProfiler::new(1);
+    prof.record(
+        low_pc,
+        ProfFlow::Call {
+            callee: high_pc + 0x10,
+        },
+    );
+    prof.record(high_pc + 0x10, ProfFlow::Step);
+    prof.record(high_pc + 0x10, ProfFlow::Ret);
+
+    let hotspots = prof.top_hotspots(&syms, 10);
+    assert_eq!(
+        hotspots.len(),
+        2,
+        "64-bit PCs must not alias in CallProfiler"
+    );
+    assert!(hotspots
+        .iter()
+        .any(|h| h.addr == high_pc + 0x10 && h.name == "0xffffffff80000010"));
+    assert!(hotspots
+        .iter()
+        .any(|h| h.addr == low_pc && h.name == "low_entry"));
+
+    let folded = prof.export_folded(&syms);
+    assert!(
+        folded.contains("low_entry;0xffffffff80000010"),
+        "expected distinct 64-bit folded stack, got: {folded}"
+    );
+
+    // 2. Machine64::run_round_parallel must tick CLINT by max executed steps, not full quantum,
+    //    when all harts are already halted or exit early.
+    let bus = Bus::with_ram_size(128 * 1024, Uart8250::new_headless(None, None));
+    let mut m = Machine64::new(bus, 2);
+    for h in &mut m.harts {
+        h.halted = true;
+    }
+    let mtime_before = m.bus.clint.mtime;
+    m.run_round_parallel(1000);
+    assert_eq!(
+        m.bus.clint.mtime, mtime_before,
+        "halted SMP harts must not advance CLINT mtime"
+    );
+}

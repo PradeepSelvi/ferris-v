@@ -979,7 +979,7 @@ impl Hart64 {
         let retired = match self.execute_op(bus, op, ir, len as u64) {
             Ok(next_pc) => {
                 if let Some(prof) = &mut self.profiler {
-                    prof.record(cur_pc as u32, prof_flow64(op, next_pc));
+                    prof.record(cur_pc, prof_flow64(op, next_pc));
                 }
                 self.pc = next_pc;
                 true
@@ -1289,7 +1289,7 @@ impl Hart64 {
                 match self.execute_op(bus, ci.op, ci.ir, ci.len as u64) {
                     Ok(next_pc) => {
                         if let Some(prof) = &mut self.profiler {
-                            prof.record(cur_pc as u32, prof_flow64(ci.op, next_pc));
+                            prof.record(cur_pc, prof_flow64(ci.op, next_pc));
                         }
                         self.pc = next_pc;
                         executed += 1;
@@ -2628,18 +2628,14 @@ fn prof_flow64(op: DecodedOp64, next_pc: u64) -> ProfFlow {
     match op {
         DecodedOp64::Jal { rd, .. } => {
             if rd == 1 || rd == 5 {
-                ProfFlow::Call {
-                    callee: next_pc as u32,
-                }
+                ProfFlow::Call { callee: next_pc }
             } else {
                 ProfFlow::Step
             }
         }
         DecodedOp64::Jalr { rd, rs1, .. } => {
             if rd == 1 || rd == 5 {
-                ProfFlow::Call {
-                    callee: next_pc as u32,
-                }
+                ProfFlow::Call { callee: next_pc }
             } else if rd == 0 && (rs1 == 1 || rs1 == 5) {
                 ProfFlow::Ret
             } else {
@@ -2844,13 +2840,14 @@ impl Machine64 {
         }
         let bus_mutex = std::sync::Mutex::new(&mut self.bus);
         let chunk_max = quantum.clamp(16, 256);
+        let mut max_done = 0usize;
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(self.harts.len());
             for (h, hart) in self.harts.iter_mut().enumerate() {
                 let bus_ref = &bus_mutex;
-                handles.push(scope.spawn(move || {
+                handles.push(scope.spawn(move || -> usize {
                     if hart.halted {
-                        return;
+                        return 0;
                     }
                     let mut done = 0usize;
                     while done < quantum {
@@ -2883,15 +2880,20 @@ impl Machine64 {
                         }
                         drop(bus);
                     }
+                    done
                 }));
             }
             for handle in handles {
-                let _ = handle.join();
+                if let Ok(done) = handle.join() {
+                    max_done = max_done.max(done);
+                }
             }
         });
-        self.bus.clint.tick(quantum as u64);
-        for h in &mut self.harts {
-            h.csr.clint_mtime = self.bus.clint.mtime;
+        if max_done > 0 {
+            self.bus.clint.tick(max_done as u64);
+            for h in &mut self.harts {
+                h.csr.clint_mtime = self.bus.clint.mtime;
+            }
         }
     }
 }

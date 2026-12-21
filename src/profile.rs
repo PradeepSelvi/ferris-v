@@ -1,7 +1,7 @@
 //! Lightweight live call-stack and PC cycle/instruction profiler with Flamegraph export.
 //!
 //! Tracks shadow call frames on `JAL`/`JALR` link calls and aggregates folded stack samples
-//! purely by integer `u32` addresses during execution, resolving ELF symbols lazily on export.
+//! purely by integer `u64` addresses during execution, resolving ELF symbols lazily on export.
 
 use std::collections::HashMap;
 
@@ -15,14 +15,14 @@ const MAX_UNIQUE_STACKS: usize = 16_384;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProfFlow {
     Step,
-    Call { callee: u32 },
+    Call { callee: u64 },
     Ret,
 }
 
 /// Top self-time PC/function entry returned to CLI stats or Web UI.
 #[derive(Debug, Clone)]
 pub struct HotspotEntry {
-    pub addr: u32,
+    pub addr: u64,
     pub name: String,
     pub samples: u64,
     pub pct: f64,
@@ -34,7 +34,7 @@ pub struct FlameNode {
     pub depth: usize,
     pub x0: f64,
     pub width: f64,
-    pub addr: u32,
+    pub addr: u64,
     pub name: String,
     pub samples: u64,
 }
@@ -46,10 +46,10 @@ pub struct CallProfiler {
     pub steps_seen: u64,
     pub sample_stride: u64,
     stride_rem: u64,
-    call_stack: Vec<u32>,
-    self_counts: HashMap<u32, u64>,
-    stack_counts: HashMap<Vec<u32>, u64>,
-    entry_pc: u32,
+    call_stack: Vec<u64>,
+    self_counts: HashMap<u64, u64>,
+    stack_counts: HashMap<Vec<u64>, u64>,
+    entry_pc: u64,
 }
 
 impl Default for CallProfiler {
@@ -86,7 +86,7 @@ impl CallProfiler {
 
     /// Records an executed instruction at `pc` with control-flow hint `flow`.
     #[inline]
-    pub fn record(&mut self, pc: u32, flow: ProfFlow) {
+    pub fn record(&mut self, pc: u64, flow: ProfFlow) {
         if self.entry_pc == 0 {
             self.entry_pc = pc;
             self.call_stack.push(pc);
@@ -130,11 +130,14 @@ impl CallProfiler {
     }
 
     /// Resolves `addr` to a function label (ELF symbol name or hex PC).
-    pub fn label_for_addr(syms: &[ElfSymbol], addr: u32) -> (String, u32) {
-        if let Some((name, _off, base)) = resolve_symbol(syms, addr) {
-            (name.to_string(), base)
+    pub fn label_for_addr(syms: &[ElfSymbol], addr: u64) -> (String, u64) {
+        if let Ok(addr32) = u32::try_from(addr) {
+            if let Some((name, _off, base)) = resolve_symbol(syms, addr32) {
+                return (name.to_string(), base as u64);
+            }
+            (format!("{addr32:#010x}"), addr)
         } else {
-            (format!("{addr:#010x}"), addr)
+            (format!("{addr:#018x}"), addr)
         }
     }
 
@@ -144,14 +147,10 @@ impl CallProfiler {
         if self.total_samples == 0 || limit == 0 {
             return Vec::new();
         }
-        let mut merged: HashMap<(u32, String), u64> = HashMap::new();
+        let mut merged: HashMap<(u64, String), u64> = HashMap::new();
         for (&pc, &cnt) in &self.self_counts {
-            let key = if let Some((name, _off, base)) = resolve_symbol(syms, pc) {
-                (base, name.to_string())
-            } else {
-                (pc, format!("{pc:#010x}"))
-            };
-            *merged.entry(key).or_insert(0) += cnt;
+            let (name, base) = Self::label_for_addr(syms, pc);
+            *merged.entry((base, name)).or_insert(0) += cnt;
         }
         let mut entries: Vec<HotspotEntry> = merged
             .into_iter()
@@ -197,7 +196,7 @@ impl CallProfiler {
         }
         #[derive(Default)]
         struct TrieNode {
-            addr: u32,
+            addr: u64,
             total: u64,
             children: HashMap<String, TrieNode>,
         }
