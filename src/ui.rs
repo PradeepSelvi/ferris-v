@@ -2392,7 +2392,7 @@ fn append_disasm_json(
         ));
         push_json_escaped(out, &text);
         out.push_str(&format!("\",\"is_pc\":{is_pc},\"bp\":{has_bp}"));
-        if let Some((sym_name, off, _)) = crate::elf::resolve_symbol(syms, cur_addr) {
+        if let Some((sym_name, off, _)) = crate::elf::resolve_symbol(syms, cur_addr as u64) {
             out.push_str(",\"sym\":\"");
             if off == 0 {
                 push_json_escaped(out, sym_name);

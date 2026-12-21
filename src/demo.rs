@@ -178,14 +178,14 @@ impl Asm {
             .labels
             .iter()
             .map(|(&name, &word_idx)| crate::elf::ElfSymbol {
-                addr: RAM_BASE.wrapping_add((word_idx * 4) as u32),
+                addr: RAM_BASE.wrapping_add((word_idx * 4) as u32) as u64,
                 size: 0,
                 name: name.to_string(),
             })
             .collect();
         syms.sort_by_key(|s| s.addr);
         for k in 0..syms.len() {
-            let end = syms.get(k + 1).map_or(ro_base, |next| next.addr);
+            let end = syms.get(k + 1).map_or(ro_base as u64, |next| next.addr);
             syms[k].size = end.saturating_sub(syms[k].addr).max(4);
         }
 

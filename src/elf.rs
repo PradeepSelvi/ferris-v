@@ -10,11 +10,11 @@ const EM_RISCV: u16 = 0xF3;
 const PT_LOAD: u32 = 1;
 const SHT_SYMTAB: u32 = 2;
 
-/// Function or object symbol extracted from an ELF32 symbol table or `System.map`.
+/// Function or object symbol extracted from an ELF32/ELF64 symbol table or `System.map`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ElfSymbol {
-    pub addr: u32,
-    pub size: u32,
+    pub addr: u64,
+    pub size: u64,
     pub name: String,
 }
 
@@ -423,8 +423,8 @@ pub fn extract_symbols64(data: &[u8]) -> Vec<ElfSymbol> {
                     let name = String::from_utf8_lossy(&tail[..end]).into_owned();
                     if !name.starts_with('$') {
                         out.push(ElfSymbol {
-                            addr: st_value as u32,
-                            size: st_size as u32,
+                            addr: st_value,
+                            size: st_size,
                             name,
                         });
                     }
@@ -582,8 +582,8 @@ pub fn extract_symbols(data: &[u8]) -> Vec<ElfSymbol> {
                     let name = String::from_utf8_lossy(&tail[..end]).into_owned();
                     if !name.starts_with('$') {
                         out.push(ElfSymbol {
-                            addr: st_value,
-                            size: st_size,
+                            addr: st_value as u64,
+                            size: st_size as u64,
                             name,
                         });
                     }
@@ -605,7 +605,7 @@ pub fn parse_symbol_map(text: &str) -> Vec<ElfSymbol> {
             continue;
         }
         let hex = parts[0].trim_start_matches("0x").trim_start_matches("0X");
-        let Ok(addr) = u32::from_str_radix(hex, 16) else {
+        let Ok(addr) = u64::from_str_radix(hex, 16) else {
             continue;
         };
         let name = parts[parts.len() - 1];
@@ -630,7 +630,7 @@ pub fn parse_symbol_map(text: &str) -> Vec<ElfSymbol> {
 }
 
 /// Resolves guest PC `addr` against a sorted `ElfSymbol` slice, returning `(name, offset, entry_addr)`.
-pub fn resolve_symbol(syms: &[ElfSymbol], addr: u32) -> Option<(&str, u32, u32)> {
+pub fn resolve_symbol(syms: &[ElfSymbol], addr: u64) -> Option<(&str, u64, u64)> {
     if syms.is_empty() {
         return None;
     }
