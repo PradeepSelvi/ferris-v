@@ -2130,7 +2130,11 @@ fn append_prof_json_opt(
         if i > 0 {
             out.push(',');
         }
-        out.push_str(&format!("{{\"addr\":\"{:#010x}\",\"name\":\"", h.addr));
+        if h.addr > u32::MAX as u64 {
+            out.push_str(&format!("{{\"addr\":\"{:#018x}\",\"name\":\"", h.addr));
+        } else {
+            out.push_str(&format!("{{\"addr\":\"{:#010x}\",\"name\":\"", h.addr));
+        }
         push_json_escaped(out, &h.name);
         out.push_str(&format!(
             "\",\"samples\":{},\"pct\":{:.2}}}",
@@ -2142,10 +2146,17 @@ fn append_prof_json_opt(
         if i > 0 {
             out.push(',');
         }
-        out.push_str(&format!(
-            "{{\"d\":{},\"x\":{:.2},\"w\":{:.2},\"addr\":\"{:#010x}\",\"name\":\"",
-            f.depth, f.x0, f.width, f.addr
-        ));
+        if f.addr > u32::MAX as u64 {
+            out.push_str(&format!(
+                "{{\"d\":{},\"x\":{:.2},\"w\":{:.2},\"addr\":\"{:#018x}\",\"name\":\"",
+                f.depth, f.x0, f.width, f.addr
+            ));
+        } else {
+            out.push_str(&format!(
+                "{{\"d\":{},\"x\":{:.2},\"w\":{:.2},\"addr\":\"{:#010x}\",\"name\":\"",
+                f.depth, f.x0, f.width, f.addr
+            ));
+        }
         push_json_escaped(out, &f.name);
         out.push_str(&format!("\",\"s\":{}}}", f.samples));
     }

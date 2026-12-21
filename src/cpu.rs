@@ -914,7 +914,7 @@ impl Hart {
                         Ok(next_pc) => {
                             if check_prof {
                                 if let Some(prof) = &mut self.profiler {
-                                    prof.record(cur_pc, prof_flow_for_op(inst.op, next_pc));
+                                    prof.record(cur_pc as u64, prof_flow_for_op(inst.op, next_pc));
                                 }
                             }
                             self.pc = next_pc;
@@ -923,7 +923,7 @@ impl Hart {
                         Err(trap) => {
                             if check_prof {
                                 if let Some(prof) = &mut self.profiler {
-                                    prof.record(cur_pc, ProfFlow::Step);
+                                    prof.record(cur_pc as u64, ProfFlow::Step);
                                 }
                             }
                             self.take_trap(trap, self.pc);
@@ -1125,14 +1125,14 @@ impl Hart {
         let retired = match self.execute_op(bus, op, ir, inst_len as u32) {
             Ok(next_pc) => {
                 if let Some(prof) = &mut self.profiler {
-                    prof.record(cur_pc, prof_flow_for_op(op, next_pc));
+                    prof.record(cur_pc as u64, prof_flow_for_op(op, next_pc));
                 }
                 self.pc = next_pc;
                 true
             }
             Err(trap) => {
                 if let Some(prof) = &mut self.profiler {
-                    prof.record(cur_pc, ProfFlow::Step);
+                    prof.record(cur_pc as u64, ProfFlow::Step);
                 }
                 self.take_trap(trap, self.pc);
                 bus.clear_hart_reservation(self.hart_id);
@@ -2986,8 +2986,12 @@ pub(crate) fn decode_op(ir: u32) -> DecodedOp {
 #[inline(always)]
 fn prof_flow_for_op(op: DecodedOp, next_pc: u32) -> ProfFlow {
     match op {
-        DecodedOp::Jal { rd, .. } if rd == 1 || rd == 5 => ProfFlow::Call { callee: next_pc },
-        DecodedOp::Jalr { rd, .. } if rd == 1 || rd == 5 => ProfFlow::Call { callee: next_pc },
+        DecodedOp::Jal { rd, .. } if rd == 1 || rd == 5 => ProfFlow::Call {
+            callee: next_pc as u64,
+        },
+        DecodedOp::Jalr { rd, .. } if rd == 1 || rd == 5 => ProfFlow::Call {
+            callee: next_pc as u64,
+        },
         DecodedOp::Jalr { rd: 0, rs1, .. } if rs1 == 1 || rs1 == 5 => ProfFlow::Ret,
         _ => ProfFlow::Step,
     }
