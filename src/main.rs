@@ -1569,6 +1569,19 @@ pub fn main() -> ExitCode {
         }
 
         if let Some(tohost) = machine.bus.tohost_value {
+            if cfg.disk_rw && machine.bus.virtio.dirty {
+                let _ = machine.bus.virtio.sync();
+            }
+            if let Err(e) = save_runtime_outputs(&machine, &cfg) {
+                eprintln!("{e}");
+                return ExitCode::from(1);
+            }
+            if let Some(save_path) = &cfg.save_path {
+                if let Err(e) = snapshot::save_machine_snapshot(&machine, save_path) {
+                    eprintln!("Failed to save snapshot '{save_path}': {e}");
+                    return ExitCode::from(1);
+                }
+            }
             if tohost == 1 {
                 return ExitCode::SUCCESS;
             }
@@ -1771,6 +1784,14 @@ fn load_machine64(
             .map_err(|e| format!("failed to load RV64 snapshot '{snap_path}': {e}"))?;
         if machine.bus.machine == MachineKind::Virt && !machine.bus.virtio_rng.mmio.attached {
             machine.bus.virtio_rng = VirtioRng::new();
+        }
+        for hart in &mut machine.harts {
+            if cfg.coverage_path.is_some() {
+                hart.coverage = Some(CoverageMap::new());
+            }
+            if cfg.profile_path.is_some() {
+                hart.profiler = Some(CallProfiler::new(cfg.profile_stride));
+            }
         }
         return Ok(machine);
     }
@@ -2101,6 +2122,19 @@ fn run_rv64(
         }
 
         if let Some(tohost) = machine.bus.tohost_value64 {
+            if cfg.disk_rw && machine.bus.virtio.dirty {
+                let _ = machine.bus.virtio.sync();
+            }
+            if let Err(e) = save_runtime_outputs64(&machine, cfg) {
+                eprintln!("{e}");
+                return ExitCode::from(1);
+            }
+            if let Some(save_path) = &cfg.save_path {
+                if let Err(e) = snapshot::save_machine64_snapshot(&machine, save_path) {
+                    eprintln!("Failed to save RV64 snapshot '{save_path}': {e}");
+                    return ExitCode::from(1);
+                }
+            }
             if tohost == 1 {
                 return ExitCode::SUCCESS;
             }

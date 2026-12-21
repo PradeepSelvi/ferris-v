@@ -594,6 +594,9 @@ fn leaf_ppn_base(va: u32, pte: u32, is_superpage: bool) -> u32 {
 /// Walks the Sv32 L1/L0 page table for `va`. Returns `Err(true)` for access fault, `Err(false)` for page fault.
 fn walk_pte(va: u32, satp: u32, ram: &[u8], pmp: Option<&Pmp>) -> Result<(u32, u32, bool), bool> {
     let root_ppn = satp & 0x3F_FFFF;
+    if (root_ppn >> 20) != 0 {
+        return Err(true);
+    }
     let vpn1 = (va >> 22) & 0x3FF;
     let pte1_pa = root_ppn
         .checked_shl(12)
@@ -616,7 +619,13 @@ fn walk_pte(va: u32, satp: u32, ram: &[u8], pmp: Option<&Pmp>) -> Result<(u32, u
         }
         Ok((pte1_pa, pte1, true))
     } else {
+        if (pte1 & (PTE_D | PTE_A | PTE_U)) != 0 {
+            return Err(false);
+        }
         let l0_ppn = (pte1 >> 10) & 0x3F_FFFF;
+        if (l0_ppn >> 20) != 0 {
+            return Err(true);
+        }
         let vpn0 = (va >> 12) & 0x3FF;
         let pte0_pa = l0_ppn
             .checked_shl(12)

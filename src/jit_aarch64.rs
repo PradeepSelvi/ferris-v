@@ -955,6 +955,7 @@ pub fn compile_block_aarch64(blk: &DecodedBlock) -> Option<(Vec<u8>, usize)> {
                 ..
             } => {}
             DecodedOp::Store { f3, .. } if f3 <= 2 => {}
+            DecodedOp::Fence => {}
             _ => return None,
         }
     }
@@ -1532,6 +1533,7 @@ pub fn compile_block_aarch64(blk: &DecodedBlock) -> Option<(Vec<u8>, usize)> {
                 cb.add_ctx_u32(CTX_EXECUTED, inst_idx + 1);
                 break;
             }
+            DecodedOp::Fence => {}
             DecodedOp::Jal { rd, offset } => {
                 ended_with_terminator = true;
                 let target_delta = rel_pc.wrapping_add(offset);

@@ -506,15 +506,7 @@ impl<const N: usize> VirtioMmioMulti<N> {
             return false;
         };
         let Some(segs) = collect_chain(ram, desc_base, qsize, head) else {
-            let used_idx = read_u16(ram, used_base.wrapping_add(2)).unwrap_or(0);
-            let used_slot = (used_idx % qsize) as u32;
-            let elem_addr = used_base.wrapping_add(4 + used_slot * 8);
-            let _ = write_u32(ram, elem_addr, head as u32);
-            let _ = write_u32(ram, elem_addr.wrapping_add(4), 0);
-            let _ = write_u16(ram, used_base.wrapping_add(2), used_idx.wrapping_add(1));
-            q.last_avail_idx = q.last_avail_idx.wrapping_add(1);
-            self.interrupt_status |= 1;
-            return true;
+            return false;
         };
         let Some(written) = handler(ram, &segs) else {
             return false;

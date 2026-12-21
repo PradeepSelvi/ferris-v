@@ -724,26 +724,34 @@ impl Hart {
                 {
                     let compiled = bus.jit_cache.get_or_compile(slot, &bus.block_cache[slot]);
                     if let Some(func) = compiled {
-                        let (mmu_load_active, load_tag_prefix, load_tlb) = self.mmu.jit_tlb_meta(
-                            AccessType::Load,
-                            self.priv_mode,
-                            self.csr.mstatus,
-                            self.csr.satp,
-                        );
-                        let (mmu_store_active, store_tag_prefix, store_tlb) =
-                            self.mmu.jit_tlb_meta(
+                        let mmu_ptr = &mut self.mmu as *mut Mmu;
+                        let (mmu_load_active, load_tag_prefix, load_tlb) = unsafe {
+                            (*mmu_ptr).jit_tlb_meta(
+                                AccessType::Load,
+                                self.priv_mode,
+                                self.csr.mstatus,
+                                self.csr.satp,
+                            )
+                        };
+                        let (mmu_store_active, store_tag_prefix, store_tlb) = unsafe {
+                            (*mmu_ptr).jit_tlb_meta(
                                 AccessType::Store,
                                 self.priv_mode,
                                 self.csr.mstatus,
                                 self.csr.satp,
-                            );
-                        let (mmu_fetch_active, fetch_tag_prefix, fetch_tlb) =
-                            self.mmu.jit_tlb_meta(
+                            )
+                        };
+                        let (mmu_fetch_active, fetch_tag_prefix, fetch_tlb) = unsafe {
+                            (*mmu_ptr).jit_tlb_meta(
                                 AccessType::Fetch,
                                 self.priv_mode,
                                 self.csr.mstatus,
                                 self.csr.satp,
-                            );
+                            )
+                        };
+                        let ram_ptr = bus.ram.as_mut_ptr();
+                        let ram_len = bus.ram.len();
+                        let dirty_ptr = bus.dirty_bitmap.as_mut_ptr();
                         let (cov_bitmap, cov_prev_loc, cov_unique_edges, cov_total_edges) =
                             if let Some(cov) = &mut self.coverage {
                                 (
@@ -761,10 +769,10 @@ impl Hart {
                                 )
                             };
                         let mut host32 = crate::jit::JitHost32 {
-                            mmu: &mut self.mmu as *mut Mmu,
-                            ram_ptr: bus.ram.as_mut_ptr(),
-                            ram_len: bus.ram.len(),
-                            dirty_bitmap: bus.dirty_bitmap.as_mut_ptr(),
+                            mmu: mmu_ptr,
+                            ram_ptr,
+                            ram_len,
+                            dirty_bitmap: dirty_ptr,
                             dirty_tracking: bus.dirty_tracking as u8,
                             pmp: &self.csr.pmp as *const crate::pmp::Pmp,
                             priv_mode: self.priv_mode,
@@ -774,9 +782,9 @@ impl Hart {
                         let tlb_refill_addr = crate::jit::jit_tlb_refill32 as *const () as usize;
                         let mut jctx = crate::jit::JitCtx {
                             regs: self.regs.as_mut_ptr(),
-                            ram_base: bus.ram.as_mut_ptr(),
+                            ram_base: ram_ptr,
                             code_bitmap: bus.code_page_bitmap.as_ptr(),
-                            dirty_bitmap: bus.dirty_bitmap.as_mut_ptr(),
+                            dirty_bitmap: dirty_ptr,
                             load_tlb,
                             store_tlb,
                             fetch_tlb,
@@ -790,7 +798,7 @@ impl Hart {
                             load_tag_prefix,
                             store_tag_prefix,
                             fetch_tag_prefix,
-                            ram_limit_u32: bus.ram.len().min(u32::MAX as usize) as u32,
+                            ram_limit_u32: ram_len.min(u32::MAX as usize) as u32,
                             pc: self.pc,
                             executed: 0,
                             budget: (budget - executed) as u32,
@@ -848,7 +856,6 @@ impl Hart {
                                     Err(trap) => {
                                         self.take_trap(trap, self.pc);
                                         bus.clear_hart_reservation(self.hart_id);
-                                        executed += 1;
                                         return commit_block_batch(
                                             self,
                                             bus,
@@ -976,7 +983,9 @@ fn commit_block_batch(
     tick_clint: bool,
 ) -> usize {
     if executed > 0 {
-        hart.poll_tick = hart.poll_tick.wrapping_add(executed as u8);
+        let next_poll = (hart.poll_tick as usize).saturating_add(executed);
+        let crossed_poll = next_poll >= 256;
+        hart.poll_tick = if crossed_poll { 255 } else { next_poll as u8 };
         if !inhibit_instret {
             hart.instret = hart.instret.wrapping_add(executed as u64);
         }
@@ -986,9 +995,8 @@ fn commit_block_batch(
         }
         if tick_clint {
             bus.clint.tick(executed as u64);
-            if executed >= 256 {
+            if crossed_poll {
                 bus.sync_irqs(true);
-                hart.poll_tick = 255;
             }
         }
         if let Some(action) = bus.syscon_action {

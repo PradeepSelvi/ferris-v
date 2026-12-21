@@ -711,6 +711,35 @@ pub fn serve_machine_ui_listener_with_fuzz_cfg(
         } else {
             let (cmds, queries) = hub.wait_for_work(Duration::from_millis(40));
             if machine.bus.uart.host_exit_requested() {
+                for env in cmds {
+                    let _ = env.ack.send(());
+                }
+                for q in queries {
+                    match q {
+                        QueryPayload::State { reply, .. } => {
+                            let _ = reply.send("{}".to_string());
+                        }
+                        QueryPayload::ProfileFolded { reply } => {
+                            let _ = reply.send(String::new());
+                        }
+                        QueryPayload::Snapshot { reply } => {
+                            let _ = reply.send(Err(io::Error::new(
+                                io::ErrorKind::Interrupted,
+                                "emulator exiting",
+                            )));
+                        }
+                        QueryPayload::Framebuffer { reply, .. } => {
+                            let _ = reply.send(FrameReply {
+                                enabled: false,
+                                width: 0,
+                                height: 0,
+                                seq: 0,
+                                frames: 0,
+                                rgba: Vec::new(),
+                            });
+                        }
+                    }
+                }
                 break;
             }
             if process_batch(machine, &mut session, &hub, cmds, queries) {
@@ -1362,14 +1391,21 @@ fn handle_http_client(
             }
         };
 
+    let mut last_activity = Instant::now();
+    let idle_limit = Duration::from_secs(60);
     while !shutdown.load(Ordering::Relaxed) {
         let mut req_line = String::new();
         match read_capped_line(&mut reader, &mut req_line) {
             Ok(0) => break,
-            Ok(_) => {}
+            Ok(_) => {
+                last_activity = Instant::now();
+            }
             Err(e)
                 if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
             {
+                if last_activity.elapsed() >= idle_limit {
+                    break;
+                }
                 continue;
             }
             Err(_) => break,
@@ -1390,12 +1426,14 @@ fn handle_http_client(
             let mut h = String::new();
             match read_capped_line(&mut reader, &mut h) {
                 Ok(0) => return Ok(()),
-                Ok(_) => {}
+                Ok(_) => {
+                    last_activity = Instant::now();
+                }
                 Err(e)
                     if e.kind() == io::ErrorKind::WouldBlock
                         || e.kind() == io::ErrorKind::TimedOut =>
                 {
-                    if shutdown.load(Ordering::Relaxed) {
+                    if shutdown.load(Ordering::Relaxed) || last_activity.elapsed() >= idle_limit {
                         return Ok(());
                     }
                     continue;
@@ -1414,7 +1452,21 @@ fn handle_http_client(
                 let kl = k.trim().to_ascii_lowercase();
                 let vl = v.trim();
                 if kl == "content-length" {
-                    content_len = vl.parse::<usize>().unwrap_or(0).min(65536);
+                    let parsed = match vl.parse::<usize>() {
+                        Ok(n) if n <= 65536 => n,
+                        _ => {
+                            let body = b"payload too large";
+                            let hdr = format!(
+                                "HTTP/1.1 413 Payload Too Large\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            let _ = stream.write_all(body);
+                            let _ = stream.flush();
+                            return Ok(());
+                        }
+                    };
+                    content_len = parsed;
                 } else if kl == "connection" && vl.eq_ignore_ascii_case("close") {
                     want_close = true;
                 }
@@ -2841,19 +2893,22 @@ pub fn serve_machine64_ui_listener_with_fuzz_cfg(
     let shutdown = Arc::new(AtomicBool::new(false));
     let _ = listener.set_nonblocking(true);
 
+    let active_clients = Arc::new(AtomicUsize::new(0));
     let accept_hub = Arc::clone(&hub);
     let accept_tap = Arc::clone(&tap);
     let accept_shut = Arc::clone(&shutdown);
+    let accept_clients = Arc::clone(&active_clients);
     let accept_thread = thread::spawn(move || {
         while !accept_shut.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((stream, _)) => {
-                    let c_hub = Arc::clone(&accept_hub);
-                    let c_tap = Arc::clone(&accept_tap);
-                    let c_shut = Arc::clone(&accept_shut);
-                    thread::spawn(move || {
-                        let _ = handle_http_client(stream, &c_hub, &c_tap, &c_shut);
-                    });
+                    spawn_ui_client(
+                        &accept_clients,
+                        stream,
+                        Arc::clone(&accept_hub),
+                        Arc::clone(&accept_tap),
+                        Arc::clone(&accept_shut),
+                    );
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(15));
@@ -2957,6 +3012,35 @@ pub fn serve_machine64_ui_listener_with_fuzz_cfg(
         } else {
             let (cmds, queries) = hub.wait_for_work(Duration::from_millis(40));
             if machine.bus.uart.host_exit_requested() {
+                for env in cmds {
+                    let _ = env.ack.send(());
+                }
+                for q in queries {
+                    match q {
+                        QueryPayload::State { reply, .. } => {
+                            let _ = reply.send("{}".to_string());
+                        }
+                        QueryPayload::ProfileFolded { reply } => {
+                            let _ = reply.send(String::new());
+                        }
+                        QueryPayload::Snapshot { reply } => {
+                            let _ = reply.send(Err(io::Error::new(
+                                io::ErrorKind::Interrupted,
+                                "emulator exiting",
+                            )));
+                        }
+                        QueryPayload::Framebuffer { reply, .. } => {
+                            let _ = reply.send(FrameReply {
+                                enabled: false,
+                                width: 0,
+                                height: 0,
+                                seq: 0,
+                                frames: 0,
+                                rgba: Vec::new(),
+                            });
+                        }
+                    }
+                }
                 break;
             }
             if process_batch64(machine, &mut session, &hub, cmds, queries, &should_stop) {
@@ -3074,7 +3158,16 @@ fn process_batch64(
                         continue;
                     }
                     let mut seg_hit = None;
-                    while machine.harts[0].csr.minstret < e {
+                    let guard_limit = e.saturating_sub(s).saturating_mul(4).saturating_add(1024);
+                    let mut guard = 0u64;
+                    while machine.harts[0].csr.minstret < e && guard < guard_limit {
+                        guard += 1;
+                        if machine.harts[0].halted
+                            || machine.harts[0].wfi
+                            || (machine.harts[0].csr.mcountinhibit & 0x4) != 0
+                        {
+                            break;
+                        }
                         machine.run_round(1);
                         let ins = machine.harts[0].csr.minstret;
                         if ins < cur {

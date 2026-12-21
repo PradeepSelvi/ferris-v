@@ -349,6 +349,15 @@ impl Csr64File {
     }
 
     pub fn write(&mut self, addr: u32, val: u64) -> Result<(), CsrWriteError> {
+        self.write_masked(addr, val, !0u64)
+    }
+
+    pub fn write_masked(
+        &mut self,
+        addr: u32,
+        val: u64,
+        write_mask: u64,
+    ) -> Result<(), CsrWriteError> {
         match addr {
             csr_addr::FFLAGS => {
                 self.fcsr = (self.fcsr & !0x1F) | ((val as u32) & 0x1F);
@@ -385,7 +394,7 @@ impl Csr64File {
             csr_addr::SCAUSE => self.scause = val,
             csr_addr::STVAL => self.stval = val,
             csr_addr::SIP => {
-                let mask = (1u64 << 1) & self.mideleg;
+                let mask = (1u64 << 1) & self.mideleg & write_mask;
                 self.mip = (self.mip & !mask) | (val & mask);
             }
             csr_addr::STIMECMP => self.stimecmp = val,
@@ -430,6 +439,7 @@ impl Csr64File {
                 if (self.menvcfg & MENVCFG_STCE) == 0 {
                     mask |= 1u64 << 5;
                 }
+                mask &= write_mask;
                 self.mip = (self.mip & !mask) | (val & mask);
             }
             csr_addr::PMPCFG0 => self.pmp.write_cfg64(0, val),

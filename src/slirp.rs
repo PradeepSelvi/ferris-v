@@ -27,8 +27,11 @@ const TCP_ACK: u8 = 0x10;
 
 const MAX_UDP_SESSIONS: usize = 256;
 const MAX_TCP_SESSIONS: usize = 256;
+const MAX_TCP_CONNECTING: usize = 32;
+const MAX_RX_QUEUE: usize = 1024;
 const TCP_MSS: usize = 1460;
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const TCP_RTX_INTERVAL: Duration = Duration::from_millis(250);
 const TCP_MAX_RETRIES: u8 = 4;
@@ -196,7 +199,7 @@ impl SlirpBackend {
         match self.mode {
             NetMode::None => {}
             NetMode::Loopback => {
-                if !frame.is_empty() {
+                if !frame.is_empty() && self.rx_queue.len() < MAX_RX_QUEUE {
                     self.rx_queue.push_back(frame.to_vec());
                 }
             }
@@ -296,7 +299,9 @@ impl SlirpBackend {
         reply.extend_from_slice(&tpa);
         reply.extend_from_slice(&guest_mac);
         reply.extend_from_slice(&spa);
-        self.rx_queue.push_back(reply);
+        if self.rx_queue.len() < MAX_RX_QUEUE {
+            self.rx_queue.push_back(reply);
+        }
     }
 
     fn handle_ipv4(&mut self, pkt: &[u8]) {
@@ -349,7 +354,9 @@ impl SlirpBackend {
         frame[ip_start + 10..ip_start + 12].copy_from_slice(&csum.to_be_bytes());
 
         frame.extend_from_slice(payload);
-        self.rx_queue.push_back(frame);
+        if self.rx_queue.len() < MAX_RX_QUEUE {
+            self.rx_queue.push_back(frame);
+        }
     }
 
     fn handle_icmp(&mut self, src_ip: [u8; 4], dst_ip: [u8; 4], icmp: &[u8]) {
@@ -803,8 +810,33 @@ impl SlirpBackend {
                 .enumerate()
                 .min_by_key(|(_, s)| s.last_active)
             {
-                self.tcp_sessions.swap_remove(oldest_idx);
+                let evicted = self.tcp_sessions.swap_remove(oldest_idx);
+                self.push_tcp_segment(
+                    (evicted.remote_ip, evicted.remote_port),
+                    (evicted.guest_ip, evicted.guest_port),
+                    evicted.host_seq,
+                    evicted.guest_seq,
+                    TCP_RST | TCP_ACK,
+                    &[],
+                );
             }
+        }
+
+        let connecting_count = self
+            .tcp_sessions
+            .iter()
+            .filter(|s| matches!(s.state, TcpState::Connecting { .. }))
+            .count();
+        if connecting_count >= MAX_TCP_CONNECTING {
+            self.push_tcp_segment(
+                (dst_ip, dst_port),
+                (src_ip, src_port),
+                0,
+                seq.wrapping_add(1),
+                TCP_RST | TCP_ACK,
+                &[],
+            );
+            return;
         }
 
         let real_ip = self.real_target_ip(dst_ip, dst_port);
@@ -838,14 +870,19 @@ impl SlirpBackend {
     fn poll_hostfwd(&mut self) {
         let mut accepted = Vec::new();
         for (guest_port, listener) in &self.fwd_listeners {
+            while self.tcp_sessions.len() + accepted.len() < MAX_TCP_SESSIONS {
+                match listener.accept() {
+                    Ok((stream, peer)) => {
+                        if stream.set_nonblocking(true).is_ok() {
+                            let rport = peer.port();
+                            accepted.push((*guest_port, rport, stream));
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
             if self.tcp_sessions.len() + accepted.len() >= MAX_TCP_SESSIONS {
                 break;
-            }
-            while let Ok((stream, peer)) = listener.accept() {
-                if stream.set_nonblocking(true).is_ok() {
-                    let rport = peer.port();
-                    accepted.push((*guest_port, rport, stream));
-                }
             }
         }
         for (guest_port, rport, stream) in accepted {
@@ -944,7 +981,9 @@ impl SlirpBackend {
                     fin_from_guest,
                     fin_from_host,
                 } => {
-                    if flush_pending_tx(stream, pending_tx, *fin_from_guest).is_err() {
+                    if s.last_active.elapsed() >= TCP_IDLE_TIMEOUT
+                        || flush_pending_tx(stream, pending_tx, *fin_from_guest).is_err()
+                    {
                         reset_close = true;
                     }
                     if !reset_close {

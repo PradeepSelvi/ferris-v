@@ -813,8 +813,13 @@ impl Hart64 {
             false
         };
 
+        let ialign_mask = if (self.csr.misa & MISA_BIT_C) != 0 {
+            !0x1u64
+        } else {
+            !0x3u64
+        };
         if deleg {
-            self.csr.sepc = current_pc;
+            self.csr.sepc = current_pc & ialign_mask;
             self.csr.scause = cause;
             self.csr.stval = trap.mtval();
             let sie = (self.csr.mstatus & MSTATUS_SIE) != 0;
@@ -834,7 +839,7 @@ impl Hart64 {
                 base
             };
         } else {
-            self.csr.mepc = current_pc;
+            self.csr.mepc = current_pc & ialign_mask;
             self.csr.mcause = cause;
             self.csr.mtval = trap.mtval();
             let mie = (self.csr.mstatus & MSTATUS_MIE) != 0;
@@ -928,7 +933,15 @@ impl Hart64 {
                 }
             };
             let op = self.decode_inst(ir, len);
-            if !self.no_cache && (cur_pc & 0xFFF) + (len as u64) <= 4096 {
+            if !self.no_cache
+                && !Mmu64::is_active(
+                    AccessType::Fetch,
+                    self.priv_mode,
+                    self.csr.mstatus,
+                    self.csr.satp,
+                )
+                && (cur_pc & 0xFFF) + (len as u64) <= 4096
+            {
                 if let Some(off) = pa.checked_sub(RAM_BASE as u64) {
                     let pidx = (off >> 12) as usize;
                     if let Some(&pg) = bus.block_page_gen.get(pidx) {
@@ -1123,27 +1136,34 @@ impl Hart64 {
             {
                 let compiled = self.jit64.get_or_compile(slot, &self.block_cache[slot]);
                 if let Some(func) = compiled {
-                    let (mmu_load_active, canon_load, load_prefix, load_tlb) =
-                        self.mmu.jit_tlb_meta(
+                    let mmu_ptr = &mut self.mmu as *mut Mmu64;
+                    let (mmu_load_active, canon_load, load_prefix, load_tlb) = unsafe {
+                        (*mmu_ptr).jit_tlb_meta(
                             AccessType::Load,
                             self.priv_mode,
                             self.csr.mstatus,
                             self.csr.satp,
-                        );
-                    let (mmu_store_active, canon_store, store_prefix, store_tlb) =
-                        self.mmu.jit_tlb_meta(
+                        )
+                    };
+                    let (mmu_store_active, canon_store, store_prefix, store_tlb) = unsafe {
+                        (*mmu_ptr).jit_tlb_meta(
                             AccessType::Store,
                             self.priv_mode,
                             self.csr.mstatus,
                             self.csr.satp,
-                        );
-                    let (mmu_fetch_active, canon_fetch, fetch_prefix, fetch_tlb) =
-                        self.mmu.jit_tlb_meta(
+                        )
+                    };
+                    let (mmu_fetch_active, canon_fetch, fetch_prefix, fetch_tlb) = unsafe {
+                        (*mmu_ptr).jit_tlb_meta(
                             AccessType::Fetch,
                             self.priv_mode,
                             self.csr.mstatus,
                             self.csr.satp,
-                        );
+                        )
+                    };
+                    let ram_ptr = bus.ram.as_mut_ptr();
+                    let ram_len = bus.ram.len();
+                    let dirty_ptr = bus.dirty_bitmap.as_mut_ptr();
                     let canon_shift = canon_load.max(canon_store).max(canon_fetch);
                     let (cov_bitmap, cov_prev_loc, cov_unique_edges, cov_total_edges) =
                         if let Some(cov) = self.coverage.as_mut() {
@@ -1162,10 +1182,10 @@ impl Hart64 {
                             )
                         };
                     let mut host64 = crate::jit64::JitHost64 {
-                        mmu: &mut self.mmu as *mut Mmu64,
-                        ram_ptr: bus.ram.as_mut_ptr(),
-                        ram_len: bus.ram.len(),
-                        dirty_bitmap: bus.dirty_bitmap.as_mut_ptr(),
+                        mmu: mmu_ptr,
+                        ram_ptr,
+                        ram_len,
+                        dirty_bitmap: dirty_ptr,
                         dirty_tracking: bus.dirty_tracking as u8,
                         pmp: &self.csr.pmp as *const crate::pmp::Pmp,
                         priv_mode: self.priv_mode,
@@ -1174,16 +1194,16 @@ impl Hart64 {
                     };
                     let mut jctx = crate::jit64::Jit64Ctx {
                         regs: self.regs.as_mut_ptr(),
-                        ram_base: bus.ram.as_mut_ptr(),
+                        ram_base: ram_ptr,
                         code_bitmap: bus.code_page_bitmap.as_ptr(),
-                        dirty_bitmap: bus.dirty_bitmap.as_mut_ptr(),
+                        dirty_bitmap: dirty_ptr,
                         load_tlb,
                         store_tlb,
                         fetch_tlb,
                         entries: self.jit64.entries.as_ptr(),
                         page_gen_ptr: &bus.block_page_gen[page_idx] as *const u32,
                         page_gen_base: bus.block_page_gen.as_ptr(),
-                        ram_limit: bus.ram.len() as u64,
+                        ram_limit: ram_len as u64,
                         pc: self.pc,
                         page_va,
                         page_pa,
@@ -1313,7 +1333,13 @@ impl Hart64 {
         }
         if executed > 0 {
             let ex = executed as u64;
-            self.poll_tick = self.poll_tick.wrapping_add(executed as u8);
+            let next_poll = (self.poll_tick as usize).saturating_add(executed);
+            if next_poll >= 256 {
+                bus.sync_irqs(true);
+                self.poll_tick = 255;
+            } else {
+                self.poll_tick = next_poll as u8;
+            }
             self.csr.minstret = self.csr.minstret.wrapping_add(ex);
             if advance_time {
                 if (self.csr.mcountinhibit & 0x1) == 0 {
@@ -1880,6 +1906,10 @@ impl Hart64 {
 
         if f3 == 2 {
             if (va & align) != 0 {
+                if is_sc {
+                    self.reservation = None;
+                    bus.clear_hart_reservation64(self.hart_id);
+                }
                 return Err(if is_lr {
                     Trap64::LoadAddressMisaligned(va)
                 } else {
@@ -1946,6 +1976,10 @@ impl Hart64 {
             Ok(())
         } else {
             if (va & align) != 0 {
+                if is_sc {
+                    self.reservation = None;
+                    bus.clear_hart_reservation64(self.hart_id);
+                }
                 return Err(if is_lr {
                     Trap64::LoadAddressMisaligned(va)
                 } else {
@@ -2058,7 +2092,10 @@ impl Hart64 {
                     }
                 }
                 0x1050_0073 => {
-                    if self.priv_mode < PRIV_MACHINE && (self.csr.mstatus & MSTATUS_TW) != 0 {
+                    if self.priv_mode < PRIV_SUPERVISOR
+                        || (self.priv_mode == PRIV_SUPERVISOR
+                            && (self.csr.mstatus & MSTATUS_TW) != 0)
+                    {
                         return Err(Trap64::IllegalInstruction(ir as u64));
                     }
                     self.wfi = true;
@@ -2077,10 +2114,18 @@ impl Hart64 {
                         self.csr.mstatus &= !MSTATUS_MPRV;
                     }
                     self.priv_mode = mpp;
-                    Ok(self.csr.mepc)
+                    let ialign_mask = if (self.csr.misa & MISA_BIT_C) != 0 {
+                        !0x1u64
+                    } else {
+                        !0x3u64
+                    };
+                    Ok(self.csr.mepc & ialign_mask)
                 }
                 0x1020_0073 => {
-                    if self.priv_mode < PRIV_SUPERVISOR || (self.csr.mstatus & MSTATUS_TSR) != 0 {
+                    if self.priv_mode < PRIV_SUPERVISOR
+                        || (self.priv_mode == PRIV_SUPERVISOR
+                            && (self.csr.mstatus & MSTATUS_TSR) != 0)
+                    {
                         return Err(Trap64::IllegalInstruction(ir as u64));
                     }
                     let spp = ((self.csr.mstatus & MSTATUS_SPP) != 0) as u8;
@@ -2090,7 +2135,12 @@ impl Hart64 {
                         | MSTATUS_SPIE;
                     self.csr.mstatus &= !MSTATUS_MPRV;
                     self.priv_mode = spp;
-                    Ok(self.csr.sepc)
+                    let ialign_mask = if (self.csr.misa & MISA_BIT_C) != 0 {
+                        !0x1u64
+                    } else {
+                        !0x3u64
+                    };
+                    Ok(self.csr.sepc & ialign_mask)
                 }
                 _ => Err(Trap64::IllegalInstruction(ir as u64)),
             };
@@ -2123,15 +2173,15 @@ impl Hart64 {
             self.reg(rs1 as usize)
         };
         if need_write {
-            let new_val = match op_type {
-                1 => src,
-                2 => old | src,
-                3 => old & !src,
+            let (new_val, write_mask) = match op_type {
+                1 => (src, !0u64),
+                2 => (old | src, src),
+                3 => (old & !src, src),
                 _ => unreachable!(),
             };
             let prev_satp = self.csr.satp;
             self.csr
-                .write(csr, new_val)
+                .write_masked(csr, new_val, write_mask)
                 .map_err(|_| Trap64::IllegalInstruction(ir as u64))?;
             if (csr == csr_addr::SATP && self.csr.satp != prev_satp)
                 || csr == csr_addr::PMPCFG0
@@ -2267,7 +2317,9 @@ impl Hart64 {
                         _ => return Err(Trap64::IllegalInstruction(ir as u64)),
                     };
                     self.set_reg(rd as usize, r as u64);
-                    self.csr.add_fflags(f);
+                    if f != 0 {
+                        self.csr.add_fflags(f);
+                    }
                 }
                 0x18 => {
                     let (r, f) = match rs2 {
@@ -2284,7 +2336,9 @@ impl Hart64 {
                         _ => return Err(Trap64::IllegalInstruction(ir as u64)),
                     };
                     self.set_reg(rd as usize, r);
-                    self.csr.add_fflags(f);
+                    if f != 0 {
+                        self.csr.add_fflags(f);
+                    }
                 }
                 0x1A => {
                     let iv = self.reg(rs1 as usize);
@@ -2359,7 +2413,9 @@ impl Hart64 {
                         _ => return Err(Trap64::IllegalInstruction(ir as u64)),
                     };
                     self.set_reg(rd as usize, r as u64);
-                    self.csr.add_fflags(f);
+                    if f != 0 {
+                        self.csr.add_fflags(f);
+                    }
                 }
                 0x18 => {
                     let (r, f) = match rs2 {
@@ -2376,7 +2432,9 @@ impl Hart64 {
                         _ => return Err(Trap64::IllegalInstruction(ir as u64)),
                     };
                     self.set_reg(rd as usize, r);
-                    self.csr.add_fflags(f);
+                    if f != 0 {
+                        self.csr.add_fflags(f);
+                    }
                 }
                 0x1A => {
                     let iv = self.reg(rs1 as usize);
@@ -2568,12 +2626,21 @@ fn orc_b64(val: u64) -> u64 {
 #[inline(always)]
 fn prof_flow64(op: DecodedOp64, next_pc: u64) -> ProfFlow {
     match op {
-        DecodedOp64::Jal { rd, .. } | DecodedOp64::Jalr { rd, .. } => {
+        DecodedOp64::Jal { rd, .. } => {
             if rd == 1 || rd == 5 {
                 ProfFlow::Call {
                     callee: next_pc as u32,
                 }
-            } else if rd == 0 {
+            } else {
+                ProfFlow::Step
+            }
+        }
+        DecodedOp64::Jalr { rd, rs1, .. } => {
+            if rd == 1 || rd == 5 {
+                ProfFlow::Call {
+                    callee: next_pc as u32,
+                }
+            } else if rd == 0 && (rs1 == 1 || rs1 == 5) {
                 ProfFlow::Ret
             } else {
                 ProfFlow::Step
@@ -2705,16 +2772,20 @@ impl Machine64 {
         if n == 1 {
             let mut done = 0usize;
             while done < quantum {
-                if self.harts[0].halted || self.bus.tohost_value64.is_some() {
+                if self.harts[0].halted
+                    || self.bus.tohost_value64.is_some()
+                    || self.bus.syscon_action.is_some()
+                {
                     break;
                 }
+                let prev_wfi = self.harts[0].wfi;
                 let ran = self.harts[0].step_block_batch(&mut self.bus, quantum - done, true);
                 if ran > 0 {
                     done += ran;
                 } else {
                     self.harts[0].step_with(&mut self.bus, true);
                     done += 1;
-                    if self.harts[0].wfi && !self.harts[0].halted && done < quantum {
+                    if prev_wfi && self.harts[0].wfi && !self.harts[0].halted && done < quantum {
                         let until_poll = 255usize.saturating_sub(self.harts[0].poll_tick as usize);
                         let skip = (quantum - done).min(until_poll);
                         if skip > 0 && self.harts[0].csr.mie == 0 {
@@ -2724,17 +2795,24 @@ impl Machine64 {
                             self.harts[0].csr.clint_mtime = self.bus.clint.mtime;
                             self.harts[0].poll_tick =
                                 self.harts[0].poll_tick.wrapping_add(skip as u8);
+                            done += skip;
                         }
                     }
                 }
             }
+            if self.bus.smp_reservations64[0].is_none() {
+                self.harts[0].reservation = None;
+            }
             return;
         }
         let mut ticks = 0usize;
-        for hart in &mut self.harts {
+        for (i, hart) in self.harts.iter_mut().enumerate() {
             let mut done = 0usize;
             while done < quantum {
-                if hart.halted || self.bus.tohost_value64.is_some() {
+                if hart.halted
+                    || self.bus.tohost_value64.is_some()
+                    || self.bus.syscon_action.is_some()
+                {
                     break;
                 }
                 let ran = hart.step_block_batch(&mut self.bus, quantum - done, false);
@@ -2745,6 +2823,9 @@ impl Machine64 {
                     done += 1;
                 }
                 ticks = ticks.max(done);
+            }
+            if self.bus.smp_reservations64[i].is_none() {
+                hart.reservation = None;
             }
         }
         if ticks > 0 {

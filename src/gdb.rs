@@ -925,7 +925,20 @@ fn reverse_continue_harts(
         }
 
         let mut last_hit: Option<(u64, usize, ReverseHitKind)> = None;
-        while harts[0].instret < seg_end {
+        let max_guard = seg_end
+            .saturating_sub(seg_start)
+            .saturating_mul(4)
+            .saturating_add(1024);
+        let mut guard = 0u64;
+        while harts[0].instret < seg_end && guard < max_guard {
+            guard += 1;
+            if c_hart.is_some_and(|h| h != 0)
+                || harts[0].halted
+                || harts[0].wfi
+                || (harts[0].csr.mcountinhibit & 0x4) != 0
+            {
+                break;
+            }
             for hart in harts.iter_mut() {
                 hart.hit_watchpoint = None;
             }
@@ -1015,17 +1028,38 @@ fn continue_harts(
 
     let result = loop {
         let all_wfi = match c_hart {
-            Some(h) => harts[h].wfi,
+            Some(h) => harts[h].wfi || harts[h].halted,
             None => harts.iter().all(|h| h.wfi || h.halted),
         };
         if all_wfi {
             thread::sleep(Duration::from_millis(1));
             bus.clint.tick(1000);
-            if let Some(h) = c_hart {
-                harts[h].step_with(bus, false);
-            } else {
-                for hart in harts.iter_mut() {
-                    hart.step_with(bus, false);
+            if let Some(ref mut engine) = tt {
+                engine.sync_mode_for_forward(harts, bus);
+            }
+            let (start, end) = match c_hart {
+                Some(h) => (h, h + 1),
+                None => (0, harts.len()),
+            };
+            for (h, hart) in harts.iter_mut().enumerate().take(end).skip(start) {
+                if hart.halted {
+                    continue;
+                }
+                hart.step_with(bus, false);
+                if let Some(wp) = hart.hit_watchpoint.take() {
+                    hit_hart = h;
+                    watch_hit = Some(wp);
+                    break;
+                }
+                if hart.halted || bus.tohost_value.is_some() {
+                    hit_hart = h;
+                    exited = true;
+                    break;
+                }
+                if breakpoint_matches(breakpoints, hart) {
+                    hit_hart = h;
+                    hit_bp = true;
+                    break;
                 }
             }
         } else {
@@ -1887,7 +1921,20 @@ fn reverse_continue_harts64(
         }
 
         let mut last_hit: Option<(u64, usize, ReverseHitKind)> = None;
-        while harts[0].csr.minstret < seg_end {
+        let max_guard = seg_end
+            .saturating_sub(seg_start)
+            .saturating_mul(4)
+            .saturating_add(1024);
+        let mut guard = 0u64;
+        while harts[0].csr.minstret < seg_end && guard < max_guard {
+            guard += 1;
+            if c_hart.is_some_and(|h| h != 0)
+                || harts[0].halted
+                || harts[0].wfi
+                || (harts[0].csr.mcountinhibit & 0x4) != 0
+            {
+                break;
+            }
             for hart in harts.iter_mut() {
                 hart.hit_watchpoint = None;
             }
@@ -1980,17 +2027,35 @@ fn continue_harts64(
 
     let result = loop {
         let all_wfi = match c_hart {
-            Some(h) => harts[h].wfi,
+            Some(h) => harts[h].wfi || harts[h].halted,
             None => harts.iter().all(|h| h.wfi || h.halted),
         };
         if all_wfi {
             thread::sleep(Duration::from_millis(1));
             bus.clint.tick(1000);
-            if let Some(h) = c_hart {
-                harts[h].step_with(bus, false);
-            } else {
-                for h in harts.iter_mut() {
-                    h.step_with(bus, false);
+            let (start, end) = match c_hart {
+                Some(h) => (h, h + 1),
+                None => (0, harts.len()),
+            };
+            for (h, hart) in harts.iter_mut().enumerate().take(end).skip(start) {
+                if hart.halted {
+                    continue;
+                }
+                hart.step_with(bus, false);
+                if let Some(wp) = hart.hit_watchpoint.take() {
+                    hit_hart = h;
+                    watch_hit = Some(wp);
+                    break;
+                }
+                if hart.halted || bus.tohost_value64.is_some() {
+                    hit_hart = h;
+                    exited = true;
+                    break;
+                }
+                if breakpoint_matches64(breakpoints, hart) {
+                    hit_hart = h;
+                    hit_bp = true;
+                    break;
                 }
             }
         } else {
