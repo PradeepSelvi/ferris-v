@@ -131,11 +131,11 @@ impl CallProfiler {
 
     /// Resolves `addr` to a function label (ELF symbol name or hex PC).
     pub fn label_for_addr(syms: &[ElfSymbol], addr: u64) -> (String, u64) {
-        if let Ok(addr32) = u32::try_from(addr) {
-            if let Some((name, _off, base)) = resolve_symbol(syms, addr32) {
-                return (name.to_string(), base as u64);
-            }
-            (format!("{addr32:#010x}"), addr)
+        if let Some((name, _off, base)) = resolve_symbol(syms, addr) {
+            return (name.to_string(), base);
+        }
+        if addr <= u32::MAX as u64 {
+            (format!("{addr:#010x}"), addr)
         } else {
             (format!("{addr:#018x}"), addr)
         }

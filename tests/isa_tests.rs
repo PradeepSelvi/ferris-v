@@ -7175,3 +7175,49 @@ fn phase_r_profiler_u64_no_aliasing_and_parallel_clint_accounting() {
         "halted SMP harts must not advance CLINT mtime"
     );
 }
+
+#[test]
+fn phase_s_elf64_symbol_resolution_and_system_map_u64() {
+    use ferris_v::elf::{parse_symbol_map, resolve_symbol};
+    use ferris_v::profile::{CallProfiler, ProfFlow};
+
+    let map = "\
+0000000080000000 T low_boot
+ffffffff80001000 T kernel_entry
+ffffffff80001040 t kernel_helper
+ffffffff80002000 D kernel_data
+";
+    let syms = parse_symbol_map(map);
+    assert_eq!(
+        syms.len(),
+        3,
+        "expected 3 text symbols from 64-bit System.map"
+    );
+    assert_eq!(
+        resolve_symbol(&syms, 0xFFFF_FFFF_8000_1010),
+        Some(("kernel_entry", 0x10, 0xFFFF_FFFF_8000_1000))
+    );
+    assert_eq!(
+        resolve_symbol(&syms, 0xFFFF_FFFF_8000_1044),
+        Some(("kernel_helper", 0x4, 0xFFFF_FFFF_8000_1040))
+    );
+    assert_eq!(
+        resolve_symbol(&syms, 0x8000_0008),
+        Some(("low_boot", 0x8, 0x8000_0000))
+    );
+
+    // CallProfiler resolves full 64-bit RV64 kernel symbols in folded stacks!
+    let mut prof = CallProfiler::new(1);
+    prof.record(
+        0xFFFF_FFFF_8000_1000,
+        ProfFlow::Call {
+            callee: 0xFFFF_FFFF_8000_1040,
+        },
+    );
+    prof.record(0xFFFF_FFFF_8000_1044, ProfFlow::Ret);
+    let folded = prof.export_folded(&syms);
+    assert!(
+        folded.contains("kernel_entry;kernel_helper"),
+        "expected resolved 64-bit folded stack, got: {folded}"
+    );
+}
